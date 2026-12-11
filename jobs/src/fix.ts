@@ -31,18 +31,25 @@ import {
   writeJson,
 } from "./lib.ts";
 import { loadMessage } from "./load.ts";
-import { assemblePrompt, type Followup, type PromptTicket, type Redo } from "./prompt.ts";
+import {
+  assemblePrompt,
+  type Followup,
+  iphoneReport,
+  type PromptTicket,
+  type Redo,
+  reportViewport,
+} from "./prompt.ts";
 import { plansOn } from "./report.ts";
 
 // A Slack user id, checked before it goes into an environment name.
 export const PLAN_OWNER_ID = /^U[A-Z0-9]{8,12}$/;
 
-import { measure } from "./shot.ts";
+import { measure, serve } from "./shot.ts";
 
 export const branchName = (section: string, summary: string, id: string) =>
   `hotfix/${slug(section, 20)}-${slug(summary, 28)}-${id}`;
 
-export function runAgentStep(o: {
+export async function runAgentStep(o: {
   target: Target;
   area: Area;
   ticket: PromptTicket;
@@ -55,16 +62,24 @@ export function runAgentStep(o: {
   transcript: string;
 }) {
   mkdirSync(join(o.reportDir, "shots"), { recursive: true });
-  const prompt = assemblePrompt({ ...o, reportDir: o.reportDir });
-  writeFileSync(join(o.reportDir, "prompt.md"), prompt);
-  return runAgent({
-    prompt,
-    cwd: o.cwd,
-    reportDir: o.reportDir,
-    budgetUsd: o.target.budgets.per_job_usd,
-    transcript: o.transcript,
-    buildEnv: o.area.build.env,
-  });
+  const { url, server } = await serve(join(o.cwd, o.area.build.out));
+  try {
+    const prompt = assemblePrompt({ ...o, reportDir: o.reportDir, localUrl: url });
+    writeFileSync(join(o.reportDir, "prompt.md"), prompt);
+    return await runAgent({
+      prompt,
+      cwd: o.cwd,
+      reportDir: o.reportDir,
+      budgetUsd: o.target.budgets.per_job_usd,
+      transcript: o.transcript,
+      buildEnv: o.area.build.env,
+      iphone: iphoneReport(o.ticket),
+    });
+  } finally {
+    server.close();
+    // chromium keeps its sockets open
+    server.closeAllConnections();
+  }
 }
 
 // Hashes of every image the ticket came with, so the gate can refuse a fix that copies one in.
@@ -488,7 +503,7 @@ const toPrompt = (j: Job): PromptTicket => ({
 async function sendShots(dir: string, job: Job) {
   const url = need("WORKER_URL");
   const { shots } = collect(dir);
-  const [main] = shotPairs(shots, job.ticket.viewport);
+  const [main] = shotPairs(shots, reportViewport(job.ticket.viewport));
   const set = [
     ...(job.frame ? [{ path: job.frame.path, title: `Design (${job.frame.label})` }] : []),
     ...(main?.before ? [{ path: main.before, title: `Before ${main.size}` }] : []),

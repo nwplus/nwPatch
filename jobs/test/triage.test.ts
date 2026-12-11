@@ -184,6 +184,7 @@ describe("triage JSON", () => {
       target,
       area: target.areas[0] as Area,
       reportDir: "/r",
+      localUrl: "http://127.0.0.1:1",
       images: [],
       frame: null,
       ticket: {
@@ -209,6 +210,7 @@ describe("triage JSON", () => {
       target,
       area: target.areas[0] as Area,
       reportDir: "/r",
+      localUrl: "http://127.0.0.1:1",
       images: [],
       frame: null,
       ticket: {

@@ -37,6 +37,12 @@ export function viewports(ticket: PromptTicket, frameWidth?: number) {
   return [...new Set(list.filter((v): v is string => !!v))];
 }
 
+export const reportViewport = (viewport: string | null) => viewport ?? "393x852";
+
+export const iphoneReport = (t: Pick<PromptTicket, "browser" | "text" | "device">) =>
+  /iphone|ios|safari/i.test(`${t.browser} ${t.text}`) ||
+  (t.device === "phone" && !/android|chrome/i.test(t.browser ?? ""));
+
 const fill = (text: string, vars: Record<string, string>) =>
   text.replace(/\{\{([A-Z_]+)\}\}/g, (m, k: string) => vars[k] ?? m);
 
@@ -46,18 +52,18 @@ export function assemblePrompt(o: {
   area: Area;
   ticket: PromptTicket;
   reportDir: string;
+  localUrl: string;
   images: string[];
   frame: { path: string; width: number; label: string } | null;
   followup?: Followup;
   redo?: Redo;
 }) {
   const { target, area, ticket, frame } = o;
-  const viewport = ticket.viewport ?? "393x852";
-  const iphone =
-    /iphone|ios|safari/i.test(`${ticket.browser} ${ticket.text}`) ||
-    (ticket.device === "phone" && !/android|chrome/i.test(ticket.browser ?? ""));
+  const viewport = reportViewport(ticket.viewport);
+  const iphone = iphoneReport(ticket);
   const vars: Record<string, string> = {
     REPORT_DIR: o.reportDir,
+    LOCAL_URL: o.localUrl,
     URLS: [area.urls.staging, area.urls.prod].join(", "),
     PATHS: area.paths.join(", "),
     MAX_FILES: String(area.max_diff.files),
