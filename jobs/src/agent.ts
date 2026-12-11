@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, fstatSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runClaude } from "./model.ts";
 
@@ -46,12 +46,13 @@ export function agentEnv(
     HOTFIX_AGENT_SHELL: "1",
   };
   for (const k of keep) if (base[k]) env[k] = base[k] as string;
-  // On a lead's own plan Claude Code talks to Anthropic directly with their token; it never goes
-  // through the Worker, and no API key or proxy is set. Otherwise, in Actions, the agent uses the
-  // Worker's proxy with this ticket's grant, and locally the logged-in claude CLI.
+  // On a lead's own plan Claude Code talks to Anthropic directly with their token, which comes on
+  // fd 3 and never in an env; it never goes through the Worker, and no API key or proxy is set.
+  // Otherwise, in Actions, the agent uses the Worker's proxy with this ticket's grant, and locally
+  // the logged-in claude CLI.
   if (base.HOTFIX_AUTH === "subscription") {
     delete env.ANTHROPIC_BASE_URL;
-    if (base.CLAUDE_CODE_OAUTH_TOKEN) env.CLAUDE_CODE_OAUTH_TOKEN = base.CLAUDE_CODE_OAUTH_TOKEN;
+    env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR = "3";
     env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
   } else if (base.ANTHROPIC_BASE_URL && grant) {
     env.ANTHROPIC_API_KEY = grant;
@@ -91,6 +92,12 @@ export function usageLimit(text: string): { resets: string | null } | null {
   return { resets: text.match(/resets?\s+(?:at\s+)?([^.\n"\\]{1,60})/i)?.[1]?.trim() ?? null };
 }
 
+// The plan token arrives on stdin and goes to Claude Code unread, so no process env ever holds it.
+export function tokenPipe(fd = 0) {
+  if (!fstatSync(fd).isFIFO()) throw new Error("the plan token has to come in on a pipe");
+  return fd;
+}
+
 export async function runAgent(o: {
   prompt: string;
   cwd: string;
@@ -101,6 +108,7 @@ export async function runAgent(o: {
   timeoutMs?: number;
   buildEnv?: string;
 }): Promise<AgentRun> {
+  const fd3 = process.env.HOTFIX_AUTH === "subscription" ? tokenPipe() : undefined;
   const args = [
     "-p",
     "--output-format",
@@ -133,6 +141,7 @@ export async function runAgent(o: {
       cwd: o.cwd,
       timeoutMs: o.timeoutMs ?? 40 * 60_000,
       env: agentEnv(process.env, undefined, o.buildEnv),
+      fd3,
     });
   } catch (e) {
     const text = `${(e as { stdout?: string }).stdout ?? ""} ${e instanceof Error ? e.message : ""}`;

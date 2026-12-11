@@ -302,8 +302,9 @@ jobs:
           HOTFIX_AUTH: subscription
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           HOTFIX_BUILD_ENV: ${{ vars[needs.prepare.outputs.build_env] }}
+        # The token goes in on stdin, which fix.ts hands to Claude Code unread as fd 3, so it's in no env.
         run: |
-          sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI,PLAYWRIGHT_BROWSERS_PATH,HOTFIX_AUTH,HOTFIX_BUILD_ENV,CLAUDE_CODE_OAUTH_TOKEN \
+          printf '%s' "$CLAUDE_CODE_OAUTH_TOKEN" | sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI,PLAYWRIGHT_BROWSERS_PATH,HOTFIX_AUTH,HOTFIX_BUILD_ENV \
             RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts agent "$REPORT" "$GITHUB_WORKSPACE/target"
       # The gate runs the target's lint and tests, and git on a tree the agent wrote, so it runs as that user too.
       - name: Gate, as the agent user

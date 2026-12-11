@@ -283,4 +283,15 @@ describe("workflow secrets", () => {
       }
     }
   });
+
+  it("sends the plan token to the agent on a pipe, never through sudo's env", () => {
+    const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
+    const steps = (ticket.jobs[PLAN_JOB]?.steps ?? []) as { run?: string }[];
+    const agent = steps.find((s) => /fix\.ts agent\b/.test(s.run ?? ""));
+    expect(agent?.run).toMatch(
+      /^printf '%s' "\$CLAUDE_CODE_OAUTH_TOKEN" \| sudo -n -H -u "\$AGENT_USER" /,
+    );
+    for (const s of steps)
+      expect(s.run?.match(/--preserve-env=(\S+)/)?.[1] ?? "").not.toContain(PLAN_TOKEN);
+  });
 });

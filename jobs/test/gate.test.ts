@@ -236,7 +236,8 @@ describe("job plumbing", () => {
       CLAUDE_CODE_OAUTH_TOKEN: "oauth-dummy",
     };
     const plan = agentEnv({ ...base, HOTFIX_AUTH: "subscription" }, "g".repeat(48));
-    expect(plan.CLAUDE_CODE_OAUTH_TOKEN).toBe("oauth-dummy");
+    expect(plan.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    expect(plan.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR).toBe("3");
     expect(plan.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe("1");
     expect(plan.ANTHROPIC_API_KEY).toBeUndefined();
     expect(plan.ANTHROPIC_BASE_URL).toBeUndefined();

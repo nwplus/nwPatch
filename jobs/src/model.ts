@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
 import Anthropic from "@anthropic-ai/sdk";
@@ -97,14 +97,14 @@ async function viaSdk<T>(a: Ask, client: Anthropic): Promise<Answer<T>> {
 export function runClaude(
   args: string[],
   input: string,
-  opts: { cwd?: string; timeoutMs?: number; env?: Record<string, string> } = {},
+  opts: { cwd?: string; timeoutMs?: number; env?: Record<string, string>; fd3?: number } = {},
 ) {
   return new Promise<string>((resolve, reject) => {
     const child = spawn("claude", args, {
       cwd: opts.cwd,
       env: opts.env ?? process.env,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+      stdio: opts.fd3 === undefined ? ["pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe", opts.fd3],
+    }) as ChildProcessWithoutNullStreams;
     let out = "";
     let err = "";
     const timer = setTimeout(() => child.kill("SIGTERM"), opts.timeoutMs ?? 300_000);
