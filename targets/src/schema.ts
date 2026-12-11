@@ -49,7 +49,7 @@ const area = z.strictObject({
   binary_max_kb: z.int().positive().default(200),
   // Hosts the agent's build and screenshots need on a run on the owner's plan, where the agent's
   // traffic is limited to an allowlist. Anthropic, the Worker, npm, GitHub and the site's own
-  // URLs are always on it.
+  // URLs are always on it. Each entry covers its subdomains too (github.com allows api.github.com).
   egress: z.array(z.string().regex(/^[a-z0-9.-]+\.[a-z]{2,}$/)).default([]),
   content: z
     .strictObject({

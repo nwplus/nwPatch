@@ -14,27 +14,60 @@ if sudo -l -U "$user" 2>/dev/null | grep -q "may run"; then
 fi
 uid="$(id -u "$user")"
 
+# dnsmasq answers the user's DNS, and puts the IPs of every listed host (and its subdomains) into
+# an ipset as it answers, so hosts whose IPs rotate stay reachable. Everything else is NXDOMAIN.
+conf="$(mktemp)"
+upstream="$(awk '/^nameserver/ { print $2; exit }' /etc/resolv.conf)"
+{
+  echo "listen-address=127.0.0.2"
+  echo "port=53"
+  echo "bind-interfaces"
+  echo "no-resolv"
+  echo "no-hosts"
+  echo "filter-AAAA"
+  echo "address=/#/"
+  while read -r host; do
+    [[ -z "$host" ]] && continue
+    echo "server=/$host/$upstream"
+    echo "ipset=/$host/hotfix-agent"
+  done < "$hosts"
+} > "$conf"
+sudo ipset create hotfix-agent hash:ip family inet -exist
+sudo dnsmasq --conf-file="$conf" --pid-file=/tmp/hotfix-dnsmasq.pid >/dev/null 2>&1
+
+# Its DNS goes to dnsmasq, whatever resolver it asks. Inserted so rules already on the runner can't match first.
+for proto in udp tcp; do
+  sudo iptables -t nat -I OUTPUT -m owner --uid-owner "$uid" -p "$proto" --dport 53 -j DNAT --to-destination 127.0.0.2:53
+done
+
 for t in iptables ip6tables; do
-  sudo "$t" -A OUTPUT -o lo -m owner --uid-owner "$uid" -j ACCEPT
-  sudo "$t" -A OUTPUT -m owner --uid-owner "$uid" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  sudo "$t" -N HOTFIX_AGENT
+  sudo "$t" -A HOTFIX_AGENT -o lo -j ACCEPT
+  sudo "$t" -A HOTFIX_AGENT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 done
-# DNS only to the configured resolvers.
-for ns in $(awk '/^nameserver/ { print $2 }' /etc/resolv.conf); do
-  t=iptables; [[ "$ns" == *:* ]] && t=ip6tables
-  sudo "$t" -A OUTPUT -m owner --uid-owner "$uid" -d "$ns" -p udp --dport 53 -j ACCEPT
-  sudo "$t" -A OUTPUT -m owner --uid-owner "$uid" -d "$ns" -p tcp --dport 53 -j ACCEPT
+# shortcut: the set holds IPs, and CDN frontends (Google, Firebase Hosting, Cloudflare) serve other
+# sites on them by SNI. Upgrade to an SNI-checking proxy if egress has to stop a hostile agent.
+sudo iptables -A HOTFIX_AGENT -p tcp -m multiport --dports 80,443 -m set --match-set hotfix-agent dst -j ACCEPT
+for t in iptables ip6tables; do
+  sudo "$t" -A HOTFIX_AGENT -j REJECT
+  sudo "$t" -I OUTPUT -m owner --uid-owner "$uid" -j HOTFIX_AGENT
 done
-# shortcut: hosts are resolved to IPs once, here; a CDN that rotates addresses mid-run can get
-# blocked. Upgrade to a DNS-aware egress proxy if that starts failing builds.
-while read -r host; do
-  [[ -z "$host" ]] && continue
-  for ip in $(getent ahostsv4 "$host" | awk '{ print $1 }' | sort -u); do
-    sudo iptables -A OUTPUT -m owner --uid-owner "$uid" -d "$ip" -p tcp -m multiport --dports 80,443 -j ACCEPT
-  done
-  for ip in $(getent ahostsv6 "$host" | awk '$1 ~ /:/ { print $1 }' | sort -u); do
-    sudo ip6tables -A OUTPUT -m owner --uid-owner "$uid" -d "$ip" -p tcp -m multiport --dports 80,443 -j ACCEPT
-  done
-done < "$hosts"
-sudo iptables -A OUTPUT -m owner --uid-owner "$uid" -j REJECT
-sudo ip6tables -A OUTPUT -m owner --uid-owner "$uid" -j REJECT
+
+# systemd-resolved answers any name over its own sockets, which the DNAT can't see.
+for sock in /run/systemd/resolve/io.systemd.Resolve /run/dbus/system_bus_socket; do
+  [[ -S "$sock" ]] && sudo setfacl -m "u:$user:---" "$sock"
+done
+
+# Output is thrown away so a failure can't print a host name.
+as_user() { sudo -u "$user" "$@" >/dev/null 2>&1; }
+first="$(head -n 1 "$hosts")"
+fail() { echo "egress self-check failed: $1" >&2; exit 1; }
+as_user getent ahostsv4 "$first" || fail "a listed host doesn't resolve"
+as_user curl -sS -o /dev/null --max-time 10 "https://$first" || fail "a listed host doesn't connect"
+as_user getent ahostsv4 example.com && fail "an unlisted name resolves"
+as_user curl -sS -o /dev/null --max-time 5 https://9.9.9.9 && fail "an unlisted ip connects"
+for sock in /run/systemd/resolve/io.systemd.Resolve /run/dbus/system_bus_socket; do
+  [[ -S "$sock" ]] && as_user socat -u OPEN:/dev/null "UNIX-CONNECT:$sock" && fail "the agent user can reach systemd-resolved"
+done
+[[ "$(sysctl -n kernel.yama.ptrace_scope 2>/dev/null || echo 0)" -ge 1 ]] || fail "the agent can ptrace the runner"
 echo "sandbox ready for $user"
