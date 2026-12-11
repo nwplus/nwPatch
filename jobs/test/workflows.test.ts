@@ -209,6 +209,14 @@ describe("workflow secrets", () => {
     expect(set).toEqual([]);
   });
 
+  it("installs the browser's own Chromium and WebKit wherever the agent runs", () => {
+    const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
+    for (const name of ["fix", PLAN_JOB])
+      expect(JSON.stringify(ticket.jobs[name])).toMatch(
+        /playwright-mcp install-browser chromium webkit/,
+      );
+  });
+
   it("installs dnsmasq and ipset for the plan job's egress allowlist", () => {
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
     expect(JSON.stringify(ticket.jobs[PLAN_JOB])).toMatch(

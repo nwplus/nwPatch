@@ -1,6 +1,8 @@
 import { existsSync, fstatSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
 import { runClaude } from "./model.ts";
+import { browserEnv } from "./shot.ts";
 
 export const ALLOWED_TOOLS = [
   "Read",
@@ -14,6 +16,85 @@ export const ALLOWED_TOOLS = [
   "Bash(git status*)",
   "Bash(git diff*)",
 ];
+
+export const BROWSER_TOOLS = [
+  "navigate",
+  "navigate_back",
+  "click",
+  "hover",
+  "drag",
+  "type",
+  "press_key",
+  "select_option",
+  "fill_form",
+  "handle_dialog",
+  "snapshot",
+  "find",
+  "take_screenshot",
+  "resize",
+  "evaluate",
+  "wait_for",
+  "console_messages",
+  "network_requests",
+  "network_request",
+  "tabs",
+  "close",
+  "emulate_media",
+].map((t) => `mcp__browser__browser_${t}`);
+
+// Code execution, file reads and drops in the page stay with the shell's own sandbox.
+export const DENIED_TOOLS = [
+  "mcp__browser__browser_run_code_unsafe",
+  "mcp__browser__browser_file_upload",
+  "mcp__browser__browser_drop",
+  "Read(//proc/**)",
+];
+
+// Claude Code starts MCP servers outside its shell sandbox, so this one gets a clean env.
+// Its cwd and output dir are both the report folder itself: the shell can't swap that folder, and
+// a subfolder could be swapped for a link, which would move the MCP's write root.
+// shortcut: a link planted in the report folder to a missing file outside lets the browser create it
+// there, and a race can overwrite one; fine, the gate runs agent code anyway. Upgrade: an MCP folder
+// the shell can't write, shots copied over after.
+export function browserServer(
+  reportDir: string,
+  iphone: boolean,
+  env: NodeJS.ProcessEnv = process.env,
+) {
+  const set = {
+    ...browserEnv(env),
+    ...(env.PLAYWRIGHT_BROWSERS_PATH
+      ? { PLAYWRIGHT_BROWSERS_PATH: env.PLAYWRIGHT_BROWSERS_PATH }
+      : {}),
+  };
+  // The package only exports "." and "./package.json".
+  const cli = join(
+    dirname(createRequire(import.meta.url).resolve("@playwright/mcp/package.json")),
+    "cli.js",
+  );
+  return {
+    type: "stdio" as const,
+    command: "/usr/bin/env",
+    args: [
+      "-i",
+      "-C",
+      reportDir,
+      ...Object.entries(set).map(([k, v]) => `${k}=${v}`),
+      process.execPath,
+      cli,
+      "--headless",
+      "--isolated",
+      "--sandbox",
+      "--ignore-roots",
+      "--no-webmcp",
+      "--output-dir",
+      reportDir,
+      "--file-paths",
+      "absolute",
+      ...(iphone ? ["--browser", "webkit", "--device", "iPhone 15"] : ["--browser", "chromium"]),
+    ],
+  };
+}
 
 function readGrant(base: NodeJS.ProcessEnv) {
   const f = base.RUNNER_TEMP ? join(base.RUNNER_TEMP, "hotfix-grant") : "";
@@ -107,6 +188,7 @@ export async function runAgent(o: {
   maxTurns?: number;
   timeoutMs?: number;
   buildEnv?: string;
+  iphone?: boolean;
 }): Promise<AgentRun> {
   const fd3 = process.env.HOTFIX_AUTH === "subscription" ? tokenPipe() : undefined;
   const args = [
@@ -126,6 +208,9 @@ export async function runAgent(o: {
     "Read,Edit,Write,Glob,Grep,Bash",
     "--allowedTools",
     ...ALLOWED_TOOLS,
+    ...BROWSER_TOOLS,
+    "--disallowedTools",
+    ...DENIED_TOOLS,
     "--permission-mode",
     "dontAsk",
     "--add-dir",
@@ -133,6 +218,8 @@ export async function runAgent(o: {
     "--setting-sources",
     "project",
     "--strict-mcp-config",
+    "--mcp-config",
+    JSON.stringify({ mcpServers: { browser: browserServer(o.reportDir, !!o.iphone) } }),
     "--no-session-persistence",
   ];
   let raw: string;

@@ -11,6 +11,7 @@
   "dependencies": {
     "@anthropic-ai/sdk": "1.7.0",
     "@nwplus/hotfix-targets": "workspace:*",
+    "@playwright/mcp": "0.0.86",
     "playwright": "1.65.0",
     "pngjs": "7.0.0",
     "zod": "4.6.7"

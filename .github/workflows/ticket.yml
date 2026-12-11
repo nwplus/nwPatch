@@ -197,6 +197,7 @@ jobs:
       - run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           pnpm --filter @nwplus/hotfix-jobs exec playwright install --with-deps chromium webkit
+          pnpm --filter @nwplus/hotfix-jobs exec playwright-mcp install-browser chromium webkit
           sudo apt-get install -y --no-install-recommends bubblewrap socat > /dev/null
       # First, before anything runs target code: this run's one grant goes to this ticket.
       - name: Grant and inputs
@@ -266,6 +267,7 @@ jobs:
           sudo mkdir -p "$PLAYWRIGHT_BROWSERS_PATH" && sudo chown "$USER" "$PLAYWRIGHT_BROWSERS_PATH"
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           pnpm --filter @nwplus/hotfix-jobs exec playwright install --with-deps chromium webkit
+          pnpm --filter @nwplus/hotfix-jobs exec playwright-mcp install-browser chromium webkit
           sudo apt-get install -y --no-install-recommends bubblewrap socat dnsmasq-base ipset acl > /dev/null
           npm install -g "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION" "pnpm@11.28.11" > /dev/null
           chmod o+x "$HOME" "$HOME/work" "$GITHUB_WORKSPACE/.."
