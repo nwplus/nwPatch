@@ -1701,7 +1701,7 @@ describe("OIDC grants", () => {
 
   describe("Anthropic proxy", () => {
     const stream = (inTok: number, outTok: number, model = "claude-opus-5-5", end = true) =>
-      `event: message_start\ndata: {"type":"message_start","message":{"model":"${model}","usage":{"input_tokens":${inTok},"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}}\n\n` +
+      `event: message_start\ndata: {"type":"message_start","message":{"model":"${model}","stop_reason":null,"usage":{"input_tokens":${inTok},"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}}\n\n` +
       (end
         ? `event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":${outTok}}}\n\n`
         : "");
@@ -1754,6 +1754,16 @@ describe("OIDC grants", () => {
       await settle();
       const g = (await env.DB.prepare("select spent from grants").first()) as { spent: number };
       // 10k max tokens at $20/M plus the body's bytes / 3 at $4/M.
+      expect(g.spent).toBeGreaterThan(0.2);
+    });
+
+    it("charges the whole reservation for a stream cut off after message_start and a few pings", async () => {
+      const { app, grant, settle, setSse } = await setup();
+      const ping = 'event: ping\ndata: {"type": "ping"}\n\n';
+      setSse(stream(1000, 0, "claude-opus-5-5", false) + ping.repeat(3));
+      await (await call(app, await grant(), { max_tokens: 10_000 })).text();
+      await settle();
+      const g = (await env.DB.prepare("select spent from grants").first()) as { spent: number };
       expect(g.spent).toBeGreaterThan(0.2);
     });
 
@@ -1833,6 +1843,45 @@ describe("OIDC grants", () => {
       expect((await call(app, token)).status).toBe(403);
     });
 
+    it("refuses a max_tokens that isn't a positive integer and leaves the grant's spend alone", async () => {
+      const { app, grant, setSse } = await setup();
+      setSse(stream(10, 10));
+      const token = await grant();
+      for (const max_tokens of [-1_000_000_000, 0, 1.5, "1000", null])
+        expect((await call(app, token, { max_tokens })).status, String(max_tokens)).toBe(400);
+      const g = (await env.DB.prepare("select spent, inflight from grants").first()) as {
+        spent: number;
+        inflight: number;
+      };
+      expect(g).toEqual({ spent: 0, inflight: 0 });
+    });
+
+    it("refuses fields that raise the price or hide what's billed, and lets their defaults through", async () => {
+      const { app, grant, setSse } = await setup();
+      setSse(stream(10, 10));
+      const token = await grant();
+      for (const extra of [
+        { speed: "fast" },
+        { inference_geo: "us" },
+        { fallbacks: "default" },
+        { fallbacks: [{ model: "claude-opus-4-8", max_tokens: 128_000 }] },
+        { thread: { type: "create" } },
+      ])
+        expect((await call(app, token, extra)).status, JSON.stringify(extra)).toBe(400);
+      for (const extra of [{ speed: "standard" }, { inference_geo: "global" }]) {
+        const res = await call(app, token, extra);
+        expect(res.status, JSON.stringify(extra)).toBe(200);
+        await res.text();
+      }
+    });
+
+    it("refuses a plan run's grant, since those runs call Anthropic on the lead's own plan", async () => {
+      const { s, t, app, grant, setSse } = await setup();
+      setSse(stream(10, 10));
+      await s.setAuth(t.id, "subscription");
+      expect((await call(app, await grant())).status).toBe(403);
+    });
+
     it("stops while paused or past the day's budget", async () => {
       const { s, app, grant, setSse } = await setup();
       setSse(stream(10, 10));
@@ -1842,6 +1891,25 @@ describe("OIDC grants", () => {
       await s.setSetting(`paused:${T}`, "0");
       await s.addCost("x", T, 40);
       expect((await call(app, token)).status).toBe(403);
+    });
+
+    it("counts a call in flight against the day's budget, then settles the day to what it cost", async () => {
+      const { s, app, grant, settle, setSse } = await setup();
+      setSse(stream(100, 100));
+      const token = await grant();
+      await s.addCost("x", T, 39.7);
+      // About $0.20 reserved each, so a second one doesn't fit while the first is out.
+      const first = await call(app, token, { max_tokens: 10_000 });
+      expect(first.status).toBe(200);
+      expect((await call(app, token, { max_tokens: 10_000 })).status).toBe(403);
+      await first.text();
+      await settle();
+      const again = await call(app, token, { max_tokens: 10_000 });
+      expect(again.status).toBe(200);
+      await again.text();
+      await settle();
+      // Each cost 100 in at $4/M and 100 out at $20/M.
+      expect(await s.spentToday(T)).toBeCloseTo(39.7 + 2 * 0.0024, 6);
     });
 
     it("answers 529 when Anthropic can't be reached, so Claude Code waits and retries", async () => {

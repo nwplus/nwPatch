@@ -170,7 +170,8 @@ export function metered(body: ReadableStream<Uint8Array>, done: (cost: number | 
     readUsage(tailText, u);
     const model = head.match(/"model":\s*"([^"]+)"/)?.[1];
     // No final usage block (a dropped stream): the caller keeps the whole reservation.
-    const final = /"stop_reason"/.test(tailText) && /"output_tokens"/.test(tailText);
+    // message_start's stop_reason is null, so only the final one is a string.
+    const final = /"stop_reason":\s*"/.test(tailText);
     done(final ? usageCost(u, model) : null);
   };
   return new ReadableStream<Uint8Array>({
@@ -214,6 +215,10 @@ type Body = {
   tools?: { type?: unknown }[];
   mcp_servers?: unknown;
   messages?: unknown;
+  speed?: unknown;
+  inference_geo?: unknown;
+  fallbacks?: unknown;
+  thread?: unknown;
 };
 
 // The most one image costs on the proxy's models (Opus 5.5's high-res tier caps at 4784), rounded up.
@@ -379,6 +384,8 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
         status,
       );
     if (!x) return error(401, "no valid hotfix grant");
+    // A plan run calls Anthropic with the lead's own token, never through here.
+    if (x.t.auth === "subscription") return error(403, "plan runs don't use the club's key");
     const target = d.targets.find((t) => t.id === x.t.target);
     if (!x.t.force && (await d.store.getSetting(`paused:${x.t.target}`)) === "1")
       return error(403, "the bot is paused");
@@ -398,6 +405,24 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
       (body.tools ?? []).some((t) => t.type !== undefined && t.type !== "custom")
     ) {
       return error(400, "server tools aren't allowed");
+    }
+    // Priced past what the reservation sees: fast mode bills 2x and US-only inference 1.1x,
+    // fallbacks rerun on other models with their own max_tokens, and a thread sends only the new
+    // messages while the whole conversation is billed.
+    if (
+      (body.speed ?? "standard") !== "standard" ||
+      (body.inference_geo ?? "global") !== "global" ||
+      body.fallbacks !== undefined ||
+      body.thread !== undefined
+    ) {
+      return error(400, "fields that change the price aren't allowed");
+    }
+    // A negative one would make the reservation negative and lower the grant's spend.
+    if (
+      body.max_tokens !== undefined &&
+      !(Number.isInteger(body.max_tokens) && Number(body.max_tokens) > 0)
+    ) {
+      return error(400, "max_tokens must be a positive integer");
     }
     let forward = text;
     let maxTokens = typeof body.max_tokens === "number" ? body.max_tokens : d.proxy.maxTokens;
@@ -435,11 +460,14 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
         403,
         `this job's budget ($${x.g.cap}) is used up, or two calls are already running`,
       );
+    // In today's spend from now, so the calls in flight can't all check against the same total.
+    await d.store.addCost(x.t.id, x.t.target, reserved);
     let upstream: Response;
     try {
       upstream = await send();
     } catch {
       await d.store.settle(x.g.hash, reserved, 0);
+      await d.store.addCost(x.t.id, x.t.target, -reserved);
       // Overloaded, not a bad request: Claude Code waits and retries a 529, and gives up on a 400.
       return Response.json(
         { type: "error", error: { type: "overloaded_error", message: "couldn't reach Anthropic" } },
@@ -449,6 +477,7 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
     // Anthropic doesn't bill errors, so those give the whole reservation back.
     if (!upstream.body || !upstream.ok) {
       await d.store.settle(x.g.hash, reserved, 0);
+      await d.store.addCost(x.t.id, x.t.target, -reserved);
       return passThrough(upstream);
     }
     let settle: (cost: number | null) => void = () => {};
@@ -458,7 +487,7 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
       }).then(async (cost) => {
         const charged = cost ?? reserved;
         await d.store.settle(x.g.hash, reserved, charged);
-        if (charged > 0) await d.store.addCost(x.t.id, x.t.target, charged);
+        if (charged !== reserved) await d.store.addCost(x.t.id, x.t.target, charged - reserved);
       }),
     );
     return passThrough(
