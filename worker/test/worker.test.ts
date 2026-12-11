@@ -1647,6 +1647,62 @@ describe("OIDC grants", () => {
       expect(g.spent).toBeGreaterThan(0.2);
     });
 
+    it("reserves a fixed amount per screenshot, not its base64's length", async () => {
+      const { app, grant, settle, setSse } = await setup();
+      // No final usage, so the whole reservation is what gets charged.
+      setSse(stream(1000, 0, "claude-opus-5-5", false));
+      const image = {
+        type: "image",
+        source: { type: "base64", media_type: "image/png", data: "A".repeat(300_000) },
+      };
+      await (
+        await call(app, await grant(), {
+          max_tokens: 1000,
+          messages: [
+            {
+              role: "user",
+              content: [image, { type: "tool_result", tool_use_id: "t1", content: [image] }],
+            },
+          ],
+        })
+      ).text();
+      await settle();
+      const g = (await env.DB.prepare("select spent from grants").first()) as { spent: number };
+      // By length the two images alone reserve 200k tokens ($0.80). At 5000 each it's $0.04, plus $0.02 of output.
+      expect(g.spent).toBeGreaterThan(0.06);
+      expect(g.spent).toBeLessThan(0.1);
+    });
+
+    it("still proxies a body whose messages are malformed", async () => {
+      const { app, grant, setSse } = await setup();
+      setSse(stream(10, 10));
+      const token = await grant();
+      const bad = [
+        "nope",
+        null,
+        { x: 1 },
+        [
+          null,
+          "a",
+          { content: "a" },
+          { content: [null, { type: "image" }, { type: "image", source: null }] },
+        ],
+        [
+          {
+            content: [
+              { type: "tool_result", content: "text" },
+              { type: "tool_result", content: null },
+            ],
+          },
+        ],
+      ];
+      for (const messages of bad) {
+        const res = await call(app, token, { messages });
+        expect(res.status).toBe(200);
+        await res.text();
+      }
+    });
+
     it("refuses calls that would pass the cap, a third concurrent call, and unknown models or server tools", async () => {
       const { app, grant, setSse } = await setup();
       setSse(stream(10, 10));

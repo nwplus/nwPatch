@@ -213,7 +213,34 @@ type Body = {
   max_tokens?: unknown;
   tools?: { type?: unknown }[];
   mcp_servers?: unknown;
+  messages?: unknown;
 };
+
+// The most one image costs on the proxy's models (Opus 5.5's high-res tier caps at 4784), rounded up.
+const IMAGE_TOKENS = 5000;
+
+// Base64 screenshots, counted and sized so the reservation can price them apart from their length.
+function imageBlocks(v: unknown, depth = 0): { count: number; chars: number } {
+  const sum = { count: 0, chars: 0 };
+  if (!v || typeof v !== "object" || depth > 8) return sum;
+  const b = v as {
+    type?: unknown;
+    source?: { type?: unknown; data?: unknown } | null;
+    content?: unknown;
+  };
+  if (Array.isArray(v)) {
+    for (const x of v) {
+      const r = imageBlocks(x, depth + 1);
+      sum.count += r.count;
+      sum.chars += r.chars;
+    }
+    return sum;
+  }
+  if (b.type === "image" && b.source?.type === "base64" && typeof b.source.data === "string") {
+    return { count: 1, chars: b.source.data.length };
+  }
+  return imageBlocks(b.content, depth + 1);
+}
 
 export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
   const lookup = async (token: string | undefined): Promise<{ g: Grant; t: Ticket } | null> => {
@@ -393,7 +420,9 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
     if (path !== "/v1/messages") return passThrough(await send());
 
     const [inp, out] = priceOf(body.model);
-    const reserved = (maxTokens * out + (forward.length / 3) * inp) / 1e6;
+    const img = imageBlocks(body.messages);
+    const reserved =
+      (maxTokens * out + ((forward.length - img.chars) / 3 + img.count * IMAGE_TOKENS) * inp) / 1e6;
     if (
       target &&
       (await d.store.spentToday(target.id)) + reserved > target.budgets.per_day_usd &&
