@@ -165,6 +165,21 @@ describe("workflow secrets", () => {
     }
   });
 
+  // The press carries the commit the lead read, so a branch that moved since doesn't go out.
+  it("checks the commit from the press and hands it to Push to the PR and Open the PR", () => {
+    const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
+    for (const [job, script] of [
+      ["push-followup", "push"],
+      ["open-pr", "open"],
+    ]) {
+      const def = ticket.jobs[job as string] as { env: object; steps: { run?: string }[] };
+      expect(def.env).toMatchObject({ COMMIT: expr("github.event.client_payload.commit") });
+      const runs = def.steps.map((s) => s.run ?? "");
+      expect(runs[0]).toContain('[[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]');
+      expect(runs).toContain(`node jobs/src/${script}.ts "$TICKET_ID" "$COMMIT"`);
+    }
+  });
+
   it("uses no dependency cache anywhere secrets or untrusted code run", () => {
     const caching = (wf: Workflow) =>
       Object.entries(wf.jobs).flatMap(([name, job]) => {

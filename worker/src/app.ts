@@ -65,6 +65,9 @@ const HOLD_MS = 10 * 60_000;
 const FIGMA_LINK = /https:\/\/(?:www\.)?figma\.com\/(?:design|file|proto|board)\//;
 const NOT_MEMBER = "Sorry, nwPatch only takes requests from full members of this workspace.";
 const FIXES_OFF = "Fixes are off for this site right now.";
+// Open the PR and Push to the PR carry <ticket id>:<commit>, the commit the lead read.
+const COMMIT = /^[0-9a-f]{40}$/;
+const OLDER_POST = "This button is from an older post. Reply in the thread for a fresh one.";
 // A press on a button left on the post of a ticket that's done.
 const alreadyDone = (t: Ticket) =>
   `This ticket is already ${t.state === "live" ? "live" : "closed"}.`;
@@ -569,7 +572,8 @@ async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promis
   if (!action) return;
   if (["fix_subscription", "followup_subscription", "redo_subscription"].includes(action.action_id))
     return onPlanButton(d, p, action, reply);
-  const t = await d.store.getTicket(action.value);
+  const [id = "", commit = ""] = action.value.split(":");
+  const t = await d.store.getTicket(id);
   const target = t && targetOf(d, t);
   if (!t || !target) return reply("That ticket is gone.");
   if (!OPEN_STATES.includes(t.state)) return reply(alreadyDone(t));
@@ -589,9 +593,13 @@ async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promis
   }
   // A follow-up that went to a side branch (pr_gate none) reaches the PR only through this press.
   if (action.action_id === "push_followup") {
-    if (!(await d.store.getSetting(`push:${t.id}`)))
-      return reply("There's no follow-up waiting to be pushed.");
-    await d.dispatch("push_followup", { ticket_id: t.id, target: target.id });
+    const waiting = await d.store.getSetting(`push:${t.id}`);
+    if (!waiting) return reply("There's no follow-up waiting to be pushed.");
+    if (!COMMIT.test(commit)) return reply(OLDER_POST);
+    // The job checks again, this just answers a replaced post right away.
+    if ((JSON.parse(waiting) as { commit?: string } | null)?.commit !== commit)
+      return reply("A newer follow-up replaced this one. Use the newest post in the thread.");
+    await d.dispatch("push_followup", { ticket_id: t.id, target: target.id, commit });
     return note(d, t, `<@${user}> is pushing the follow-up to the PR.`);
   }
   // pr_gate none: a lead who read the diff opens the PR from the thread instead of GitHub's form.
@@ -599,7 +607,8 @@ async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promis
     if (t.pr_number) return reply(`The PR is already open: <${t.pr_url}|#${t.pr_number}>.`);
     if (t.state !== "pr_open" || !(await d.store.getSetting(`pr:${t.id}`)))
       return reply("There's no PR waiting to be opened.");
-    await d.dispatch("open_pr", { ticket_id: t.id, target: target.id });
+    if (!COMMIT.test(commit)) return reply(OLDER_POST);
+    await d.dispatch("open_pr", { ticket_id: t.id, target: target.id, commit });
     return note(d, t, `<@${user}> is opening the PR.`);
   }
   if (action.action_id === "not_a_bug" && canMove(t.state, "closed")) {

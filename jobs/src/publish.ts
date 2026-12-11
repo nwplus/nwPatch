@@ -323,9 +323,13 @@ async function publishRun(ticketId: string, checkout: string) {
     const text = redo
       ? `${summary}\nRedone on the latest ${inputs.base}, on <${compare}|a side branch>. A lead reads the diff, then presses Push to the PR, which swaps it in for the PR's branch.`
       : `${summary}\nThis follow-up waits on <${compare}|a side branch>, so the PR's checks don't run it before a lead reads it. A lead reads the diff, then presses Push to the PR.`;
+    // The button carries the commit, so an older post never pushes a newer follow-up.
     await post(thread.channel, thread.ts, text, [
       { type: "section", text: { type: "mrkdwn", text } },
-      { type: "actions", elements: [button("Push to the PR", "push_followup", t.id)] },
+      {
+        type: "actions",
+        elements: [button("Push to the PR", "push_followup", `${t.id}:${commit}`)],
+      },
     ]);
   } else if (pr) {
     const gateNote =
@@ -348,17 +352,21 @@ async function publishRun(ticketId: string, checkout: string) {
         "Pushed by nwPatch, opened by a lead.",
       ),
     };
-    await api(`/settings/pr:${t.id}`, { method: "PUT", body: pull });
-    const diff = `https://github.com/${target.repo}/compare/${inputs.base}...${t.branch}`;
+    // With the base it was built on, which may not be today's by the time a lead presses.
+    await api(`/settings/pr:${t.id}`, { method: "PUT", body: { ...pull, base: inputs.base } });
+    // The plain link and the button hold this commit, so a later follow-up can't slip in unread.
+    // GitHub's PR form only takes a branch.
+    const compare = `https://github.com/${target.repo}/compare/${inputs.base}...`;
+    const diff = `${compare}${commit}`;
     // Slack wants & escaped, even inside a link.
-    const form = `${diff}?${String(new URLSearchParams({ quick_pull: "1", ...pull })).replaceAll("&", "&amp;")}`;
+    const form = `${compare}${t.branch}?${String(new URLSearchParams({ quick_pull: "1", ...pull })).replaceAll("&", "&amp;")}`;
     const line = (url: string) =>
       `${summary}\nThe fix is on its branch. A lead reads <${url}|the diff>, then presses Open the PR.`;
     // A section holds 3000 characters, so a long summary gets the plain diff link.
     const text = line(form).length <= 3000 ? line(form) : line(diff);
     await post(thread.channel, thread.ts, text, [
       { type: "section", text: { type: "mrkdwn", text } },
-      { type: "actions", elements: [button("Open the PR", "open_pr", t.id)] },
+      { type: "actions", elements: [button("Open the PR", "open_pr", `${t.id}:${commit}`)] },
     ]);
   }
   const [channel, ts] = splitMessageId(t.message_id);

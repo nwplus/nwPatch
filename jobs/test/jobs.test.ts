@@ -720,6 +720,7 @@ describe("publish", () => {
     const msg = sent("POST", /chat\.postMessage/).map(slackArgs)[0];
     expect(msg?.blocks).toContain(`compare/hotfix/x-abc123...${waiting.side}`);
     expect(msg?.blocks).toContain("push_followup");
+    expect(msg?.blocks).toContain(`"value":"abc123:${waiting.commit}"`);
     expect(sent("PATCH", /\/api\/tickets\/abc123$/).at(-1)?.body).toMatchObject({
       state: "pr_open",
     });
@@ -814,7 +815,7 @@ describe("publish", () => {
   });
 
   const pushed = (summary: string) => {
-    const { co } = prRemote();
+    const remote = prRemote();
     on("GET", /\/api\/tickets\/abc123$/, () =>
       ticket({ state: "running", branch: "hotfix/x-abc123", inputs }),
     );
@@ -823,14 +824,16 @@ describe("publish", () => {
     on("GET", /api\.github\.com\/user$/, () => ({ id: 7, login: "hotfix-bot" }));
     on("PUT", /\/api\/settings\/pr:abc123$/, () => new Response(null, { status: 204 }));
     on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
-    return co;
+    return remote;
   };
 
-  it("offers Open the PR, and a diff link with GitHub's PR form filled in the same way", async () => {
-    await publish("abc123", pushed("Moved the hover peek under a hover media query."));
+  it("offers Open the PR for the commit it pushed, and a diff link with GitHub's PR form filled in the same way", async () => {
+    const { co, tip } = pushed("Moved the hover peek under a hover media query.");
+    await publish("abc123", co);
 
     const msg = sent("POST", /chat\.postMessage/).map(slackArgs)[0];
     expect(msg?.blocks).toContain("open_pr");
+    expect(msg?.blocks).toContain(`"value":"abc123:${tip("hotfix/x-abc123")}"`);
     const pull = sent("PUT", /\/api\/settings\/pr:abc123$/)[0]?.body as {
       title: string;
       body: string;
@@ -849,14 +852,16 @@ describe("publish", () => {
     expect(body).toContain("```text\nMoved the hover peek under a hover media query.\n```");
     expect(body).toContain("From QA ticket `abc123`");
     expect(body).toContain("Pushed by nwPatch, opened by a lead.");
-    expect(pull).toEqual({ title: url.searchParams.get("title"), body });
+    // Open the PR also needs the base the branch was built on.
+    expect(pull).toEqual({ title: url.searchParams.get("title"), body, base: "nwhacks2027_dev" });
   });
 
-  it("gives a summary too long for the form's link the plain diff link", async () => {
-    await publish("abc123", pushed("Moved the hover peek. ".repeat(68)));
+  it("gives a summary too long for the form's link the plain diff link, pinned to the commit", async () => {
+    const { co, tip } = pushed("Moved the hover peek. ".repeat(68));
+    await publish("abc123", co);
     const msg = sent("POST", /chat\.postMessage/).map(slackArgs)[0];
     expect(msg?.text).toContain(
-      "<https://github.com/nwplus/external-templates/compare/nwhacks2027_dev...hotfix/x-abc123|the diff>",
+      `<https://github.com/nwplus/external-templates/compare/nwhacks2027_dev...${tip("hotfix/x-abc123")}|the diff>`,
     );
     expect(msg?.text?.length).toBeLessThanOrEqual(3000);
     expect(msg?.blocks).toContain("open_pr");
@@ -1185,7 +1190,7 @@ describe("push to the PR", () => {
 
   it("fast-forwards the PR's branch to the bot's one commit, then deletes the side branch", async () => {
     setup(waiting.head, waiting.commit);
-    await pushFollowup("abc123");
+    await pushFollowup("abc123", waiting.commit);
     expect(sent("PATCH", git("refs/heads/hotfix/x-abc123"))[0]?.body).toEqual({
       sha: waiting.commit,
       force: false,
@@ -1200,7 +1205,7 @@ describe("push to the PR", () => {
     on("GET", /\/api\/settings\/push:abc123$/, redo);
     on("DELETE", /\/api\/settings\/conflict:abc123$/, () => new Response(null, { status: 204 }));
     setup(waiting.head, waiting.commit);
-    await pushFollowup("abc123");
+    await pushFollowup("abc123", waiting.commit);
     expect(sent("PATCH", git("refs/heads/hotfix/x-abc123"))[0]?.body).toEqual({
       sha: waiting.commit,
       force: true,
@@ -1209,24 +1214,42 @@ describe("push to the PR", () => {
     routes = [];
     on("GET", /\/api\/settings\/push:abc123$/, redo);
     setup("b".repeat(40), waiting.commit);
-    await pushFollowup("abc123");
+    await pushFollowup("abc123", waiting.commit);
     expect(sent("PATCH", git("refs/heads/hotfix/x-abc123"))).toHaveLength(1);
     expect(said().at(-1)).toContain("the PR's branch moved");
   });
 
   it("refuses when the PR's branch moved, or the side branch holds more than the bot's commit", async () => {
     setup("b".repeat(40), waiting.commit);
-    await pushFollowup("abc123");
+    await pushFollowup("abc123", waiting.commit);
     routes = [];
     // An extra commit on top of the bot's, or a different one: either way the tip isn't the bot's.
     setup(waiting.head, "d".repeat(40));
-    await pushFollowup("abc123");
+    await pushFollowup("abc123", waiting.commit);
     expect(sent("PATCH", /api\.github\.com/)).toEqual([]);
     expect(sent("DELETE", /api\.github\.com/)).toEqual([]);
     expect(said()).toEqual([
       expect.stringContaining("the PR's branch moved"),
       expect.stringContaining("the side branch holds"),
     ]);
+  });
+
+  it("refuses an older post's press, or one without a full commit, before anything else", async () => {
+    setup(waiting.head, waiting.commit);
+    await pushFollowup("abc123", "e".repeat(40));
+    await pushFollowup("abc123", undefined);
+    await pushFollowup("abc123", waiting.commit.slice(0, 7));
+    routes = [];
+    // The PR's branch moved too, but the newest post is the one to send them to.
+    setup("b".repeat(40), waiting.commit);
+    await pushFollowup("abc123", "e".repeat(40));
+    expect(sent("PATCH", /api\.github\.com/)).toEqual([]);
+    expect(sent("DELETE", /api\.github\.com/)).toEqual([]);
+    expect(said()).toEqual(
+      Array(4).fill(
+        "Not pushed: a newer follow-up replaced this one. Use the newest post in the thread.",
+      ),
+    );
   });
 });
 
@@ -1277,12 +1300,17 @@ describe("open the PR", () => {
     html_url: "https://github.com/nwplus/external-templates/pull/740",
     created_at: "2026-12-01T09:00:00Z",
   };
-  const setup = (open: unknown[]) => {
+  // The commit on the post the lead read, and the branch's tip on GitHub.
+  const commit = "c".repeat(40);
+  const setup = (open: unknown[], tip = commit) => {
     on("GET", /\/api\/tickets\/abc123$/, () =>
       ticket({ state: "pr_open", branch: "hotfix/x-abc123", pr_number: null }),
     );
     on("GET", /\/api\/settings\/pr:abc123$/, () => pull);
     on("GET", /pulls\?head=nwplus:hotfix%2Fx-abc123&state=open$/, () => open);
+    on("GET", /external-templates\/git\/ref\/heads\/hotfix\/x-abc123$/, () => ({
+      object: { sha: tip },
+    }));
     on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
     on("DELETE", /\/api\/settings\/pr:abc123$/, () => new Response(null, { status: 204 }));
   };
@@ -1291,7 +1319,7 @@ describe("open the PR", () => {
   it("opens it into the base with publish's title and body, then links it in the thread", async () => {
     setup([]);
     on("POST", pulls, () => made, 201);
-    await openPr("abc123");
+    await openPr("abc123", commit);
     expect(sent("POST", pulls)[0]?.body).toEqual({
       ...pull,
       head: "hotfix/x-abc123",
@@ -1306,20 +1334,53 @@ describe("open the PR", () => {
     expect(said()).toEqual([`PR: <${made.html_url}|#740>`]);
   });
 
+  it("opens it into the base publish built the branch on, not today's", async () => {
+    on("GET", /\/api\/settings\/pr:abc123$/, () => ({ ...pull, base: "nwhacks2027_main" }));
+    setup([]);
+    on("POST", pulls, () => made, 201);
+    await openPr("abc123", commit);
+    expect(sent("POST", pulls)[0]?.body).toEqual({
+      ...pull,
+      head: "hotfix/x-abc123",
+      base: "nwhacks2027_main",
+    });
+  });
+
   it("links one a lead already opened by hand, and says so when GitHub won't open it", async () => {
-    setup([made]);
-    await openPr("abc123");
+    // Linking runs nothing new, so it doesn't matter that the branch moved since.
+    setup([made], "d".repeat(40));
+    await openPr("abc123", commit);
     expect(sent("POST", pulls)).toEqual([]);
     expect(sent("PATCH", /\/api\/tickets\/abc123$/)[0]?.body).toMatchObject({ pr_number: 740 });
     routes = [];
     setup([]);
     on("POST", pulls, () => new Response("Validation Failed", { status: 422 }));
-    await openPr("abc123");
+    await openPr("abc123", commit);
     expect(said()).toEqual([
       `PR: <${made.html_url}|#740>`,
       "GitHub wouldn't open the PR. The diff link above still opens it by hand.",
     ]);
     expect(sent("PATCH", /\/api\/tickets\/abc123$/)).toHaveLength(1);
+  });
+
+  it("opens nothing once the branch moved past the post's commit, or without a full commit", async () => {
+    setup([], "d".repeat(40));
+    on("POST", pulls, () => made, 201);
+    await openPr("abc123", commit);
+    routes = [];
+    setup([]);
+    on("POST", pulls, () => made, 201);
+    await openPr("abc123", undefined);
+    await openPr("abc123", commit.slice(0, 7));
+    expect(sent("POST", pulls)).toEqual([]);
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/)).toEqual([]);
+    // The newest post's button still has its title and body.
+    expect(sent("DELETE", /\/api\/settings\/pr:abc123$/)).toEqual([]);
+    expect(said()).toEqual(
+      Array(3).fill(
+        "Not opened: the branch moved since this post. Use the newest post in the thread.",
+      ),
+    );
   });
 });
 

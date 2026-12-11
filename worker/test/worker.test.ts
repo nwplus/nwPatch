@@ -712,6 +712,7 @@ describe("controls", () => {
       return new Response("ok");
     };
     const app = createApp(deps);
+    const commit = "c".repeat(40);
     const press = async (user: string) => {
       const p = {
         type: "block_actions",
@@ -719,7 +720,7 @@ describe("controls", () => {
         channel: { id: HOTFIX },
         message: { ts: "1" },
         response_url: "https://hooks.slack.test/r",
-        actions: [{ action_id: "push_followup", value: t.id }],
+        actions: [{ action_id: "push_followup", value: `${t.id}:${commit}` }],
       };
       await app.fetch(await slackRequest("/slack/interactions", interaction(p)));
       await settle();
@@ -728,15 +729,64 @@ describe("controls", () => {
     expect(replies).toEqual(["There's no follow-up waiting to be pushed."]);
     await s.setSetting(
       `push:${t.id}`,
-      JSON.stringify({ side: "hotfix/x", head: "a", commit: "b" }),
+      JSON.stringify({ side: "hotfix/x", head: "a".repeat(40), commit }),
     );
     await press(MEMBER);
     expect(replies.at(-1)).toBe("Only leads can do that.");
     expect(dispatched).toEqual([]);
     await press(LEAD);
     expect(dispatched).toEqual([
-      { type: "push_followup", payload: { ticket_id: t.id, target: T } },
+      { type: "push_followup", payload: { ticket_id: t.id, target: T, commit } },
     ]);
+  });
+
+  it("refuses Open the PR and Push to the PR from an older post, or one a newer follow-up replaced", async () => {
+    const s = store();
+    const t = await newTicket(s, {
+      ...base,
+      message_id: "m",
+      state: "pr_open",
+      branch: "hotfix/faq-x-abc123",
+      channel: HOTFIX,
+      thread_ts: "800.000",
+    });
+    await s.setSetting(`pr:${t.id}`, JSON.stringify({ title: "fix: x", body: "y" }));
+    await s.setSetting(
+      `push:${t.id}`,
+      JSON.stringify({ side: "hotfix/x", head: "a".repeat(40), commit: "c".repeat(40) }),
+    );
+    const { deps, dispatched, settle } = makeDeps(s);
+    const replies: string[] = [];
+    deps.fetcher = async (_u, init) => {
+      replies.push(JSON.parse(String(init?.body)).text);
+      return new Response("ok");
+    };
+    const app = createApp(deps);
+    const press = async (action_id: string, value: string) => {
+      const p = {
+        type: "block_actions",
+        user: { id: LEAD },
+        channel: { id: HOTFIX },
+        message: { ts: "1" },
+        response_url: "https://hooks.slack.test/r",
+        actions: [{ action_id, value }],
+      };
+      await app.fetch(await slackRequest("/slack/interactions", interaction(p)));
+      await settle();
+    };
+    // Posts from before the buttons carried their commit hold only the ticket id.
+    await press("open_pr", t.id);
+    await press("push_followup", t.id);
+    await press("push_followup", `${t.id}:nope`);
+    await press("push_followup", `${t.id}:${"b".repeat(40)}`);
+    const older = "This button is from an older post. Reply in the thread for a fresh one.";
+    expect(replies).toEqual([
+      older,
+      older,
+      older,
+      "A newer follow-up replaced this one. Use the newest post in the thread.",
+    ]);
+    expect(dispatched).toEqual([]);
   });
 
   it("opens the PR on a lead's press of Open the PR, once publish left its title and body", async () => {
@@ -756,6 +806,7 @@ describe("controls", () => {
       return new Response("ok");
     };
     const app = createApp(deps);
+    const commit = "d".repeat(40);
     const press = async (user: string) => {
       const p = {
         type: "block_actions",
@@ -763,7 +814,7 @@ describe("controls", () => {
         channel: { id: HOTFIX },
         message: { ts: "1" },
         response_url: "https://hooks.slack.test/r",
-        actions: [{ action_id: "open_pr", value: t.id }],
+        actions: [{ action_id: "open_pr", value: `${t.id}:${commit}` }],
       };
       await app.fetch(await slackRequest("/slack/interactions", interaction(p)));
       await settle();
@@ -774,7 +825,9 @@ describe("controls", () => {
     await press(MEMBER);
     expect(replies.at(-1)).toBe("Only leads can do that.");
     await press(LEAD);
-    expect(dispatched).toEqual([{ type: "open_pr", payload: { ticket_id: t.id, target: T } }]);
+    expect(dispatched).toEqual([
+      { type: "open_pr", payload: { ticket_id: t.id, target: T, commit } },
+    ]);
     expect(calls.find((c) => c.method === "chat.postMessage")?.args.text).toBe(
       `<@${LEAD}> is opening the PR.`,
     );
