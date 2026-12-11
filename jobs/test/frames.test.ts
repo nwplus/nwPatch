@@ -1,6 +1,10 @@
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { bandRows } from "../src/frame.ts";
 import {
+  ensureFrames,
   indexPack,
   labelFor,
   type PackFile,
@@ -273,5 +277,30 @@ describe("frame pack from Slack", () => {
     });
     const files = await slackPack("C1", "1.0", ["UDESIGN"]);
     expect(files.map((f) => f.name)).toEqual(["Handoff.png", "iPhone.png"]);
+  });
+
+  it("finds frames for design items only, since only the design check reads them", async () => {
+    process.env.SLACK_BOT_TOKEN = "xoxb-test";
+    vi.stubGlobal("fetch", async (url: string) => {
+      if (url.endsWith("auth.test")) return Response.json({ ok: true, user_id: "UBOT" });
+      return Response.json({ ok: true, messages: [] });
+    });
+    const dir = mkdtempSync(join(tmpdir(), "frames-"));
+    const item = { area: "site", section: "faq", device: "phone", state: null };
+    writeFileSync(join(dir, "report.json"), JSON.stringify({ target: "nwhacks-2027" }));
+    writeFileSync(
+      join(dir, "items.json"),
+      JSON.stringify({
+        items: [
+          { ...item, kind: "site-bug" },
+          { ...item, kind: "design" },
+        ],
+        cost: 0,
+      }),
+    );
+    await ensureFrames(dir);
+    expect(JSON.parse(readFileSync(join(dir, "frames.json"), "utf8"))).toEqual({
+      1: { frame: null, reason: "no phone frame for faq" },
+    });
   });
 });

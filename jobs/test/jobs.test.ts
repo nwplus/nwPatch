@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { usageLimit } from "../src/agent.ts";
 import { cleanup, leftovers } from "../src/cleanup.ts";
+import { recheck } from "../src/design-check.ts";
 import { mergeForRedo, prepare } from "../src/fix.ts";
 import { load } from "../src/load.ts";
 import { ask } from "../src/model.ts";
@@ -724,6 +725,36 @@ describe("publish", () => {
     expect(sent("PATCH", /\/api\/tickets\/abc123$/).at(-1)?.body).toMatchObject({
       state: "pr_open",
     });
+  });
+
+  it("deletes the follow-up it replaces only while that side branch holds just the bot's commit", async () => {
+    const ref = (p: string) =>
+      new RegExp(`api\\.github\\.com/repos/nwplus/external-templates/git/${p}$`);
+    const older = {
+      side: "hotfix/abc123-followup-0ld0000",
+      head: "a".repeat(40),
+      commit: "c".repeat(40),
+    };
+    // A lead committed on top of the bot's commit there.
+    let olderTip = "d".repeat(40);
+    on("GET", /\/api\/tickets\/abc123$/, () =>
+      ticket({ state: "running", branch: "hotfix/x-abc123", pr_number: 5, inputs: followInputs }),
+    );
+    on("GET", /\/api\/tickets\/abc123\/result$/, () => result({ patch: followPatch }));
+    on("GET", /api\.github\.com\/repos\/nwplus\/external-templates\/pulls\?head=/, () => [
+      { number: 5, html_url: PR },
+    ]);
+    on("GET", /api\.github\.com\/user$/, () => ({ id: 7, login: "hotfix-bot" }));
+    on("GET", /\/api\/settings\/push:abc123$/, () => older);
+    on("PUT", /\/api\/settings\/push:abc123$/, () => new Response(null, { status: 204 }));
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+    on("GET", ref(`ref/heads/${older.side}`), () => ({ object: { sha: olderTip } }));
+    on("DELETE", ref(`refs/heads/${older.side}`), () => new Response(null, { status: 204 }));
+    await publish("abc123", prRemote().co);
+    expect(sent("DELETE", ref(`refs/heads/${older.side}`))).toEqual([]);
+    olderTip = older.commit;
+    await publish("abc123", prRemote().co);
+    expect(sent("DELETE", ref(`refs/heads/${older.side}`))).toHaveLength(1);
   });
 
   it("puts a redo on a side branch off the latest base, for Push to the PR to swap in", async () => {
@@ -1463,6 +1494,71 @@ describe("load", () => {
   });
 });
 
+describe("recheck", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("sends each report image as the type it really is, and skips a file that isn't one", async () => {
+    vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant-test");
+    on("GET", /\/api\/tickets\/abc123$/, () =>
+      ticket({
+        state: "routed",
+        kind: "design",
+        item: JSON.stringify({
+          section: "faq",
+          device: "phone",
+          state: null,
+          summary: "faq title cut off",
+          image_files: [
+            { name: "a.jpg", url: "https://files.slack.com/a.jpg" },
+            { name: "notes.txt", url: "https://files.slack.com/notes.txt" },
+          ],
+        }),
+      }),
+    );
+    // A lead posted the frame in the thread.
+    on("POST", /slack\.com\/api\/files\.info$/, () => ({
+      ok: true,
+      file: {
+        user: "U08QPTCQSFP",
+        mimetype: "image/png",
+        url_private_download: "https://files.slack.com/frame.png",
+      },
+    }));
+    const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0]);
+    on("GET", /files\.slack\.com\/frame\.png$/, () => new Response(png));
+    on("GET", /files\.slack\.com\/a\.jpg$/, () => new Response(new Uint8Array([0xff, 0xd8, 0xff])));
+    on("GET", /files\.slack\.com\/notes\.txt$/, () => new Response("just some notes"));
+    on("POST", /api\.anthropic\.com\/v1\/messages/, () => ({
+      id: "msg_1",
+      type: "message",
+      role: "assistant",
+      model: "claude-sonnet-5-5",
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            verdict: "not_in_frame",
+            needs_art: false,
+            reason: "The frame stops above the FAQ.",
+          }),
+        },
+      ],
+      stop_reason: "end_turn",
+      usage: { input_tokens: 1000, output_tokens: 100 },
+    }));
+    await recheck("abc123", "F0FRAME");
+    const body = sent("POST", /api\.anthropic\.com/)[0]?.body as {
+      messages: { content: { type: string; source?: { media_type: string } }[] }[];
+    };
+    // The report's JPEG, then the frame.
+    expect(body.messages[0]?.content.map((b) => b.source?.media_type ?? b.type)).toEqual([
+      "image/jpeg",
+      "image/png",
+      "text",
+    ]);
+  });
+});
+
 describe("watch", () => {
   const gh = (path: string) =>
     new RegExp(`api\\.github\\.com/repos/nwplus/external-templates${path}`);
@@ -1616,7 +1712,9 @@ describe("watch", () => {
     ]);
   });
 
-  it("closes the bot's PR with a comment when the ticket was closed in Slack", async () => {
+  it("closes the bot's PR with a comment when the ticket was closed in Slack, once", async () => {
+    let closed: unknown = null;
+    const key = /\/api\/settings\/pr_closed:abc123$/;
     on("GET", /\/api\/tickets\/abc123$/, () => ticket({ state: "closed", pr_number: 9 }));
     on("GET", gh("/pulls/9$"), () => ({
       state: "open",
@@ -1626,8 +1724,16 @@ describe("watch", () => {
     }));
     on("POST", gh("/issues/9/comments$"), () => ({}));
     on("PATCH", gh("/pulls/9$"), () => ({}));
+    on("GET", key, () => closed ?? new Response("none", { status: 404 }));
+    on("PUT", key, (c) => {
+      closed = c.body;
+      return new Response(null, { status: 204 });
+    });
     await watch("abc123");
-    expect(sent("PATCH", gh("/pulls/9$"))[0]?.body).toEqual({ state: "closed" });
+    // A lead reopened it, and the watcher still visits closed tickets for two days.
+    await watch("abc123");
+    expect(sent("PATCH", gh("/pulls/9$")).map((c) => c.body)).toEqual([{ state: "closed" }]);
+    expect(sent("POST", gh("/issues/9/comments$"))).toHaveLength(1);
   });
 
   it("marks a merged fix live once the deploy succeeds, and posts nothing if someone already did", async () => {

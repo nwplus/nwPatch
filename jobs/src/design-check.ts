@@ -7,6 +7,7 @@ import { slackText } from "@nwplus/hotfix-targets/shared";
 import { z } from "zod";
 import type { Frame } from "./frames.ts";
 import { api, post, readJson, slack, slackDownload, type Ticket, writeJson } from "./lib.ts";
+import { imageKind } from "./load.ts";
 import { ask } from "./model.ts";
 import { shot } from "./shot.ts";
 import type { Item } from "./triage.ts";
@@ -96,7 +97,7 @@ export async function designCheck(o: {
 }
 
 // A designer posted a frame in a design or opinion ticket's thread: check the report against it.
-async function recheck(ticketId: string, fileId: string) {
+export async function recheck(ticketId: string, fileId: string) {
   const t = await api<Ticket>(`/tickets/${ticketId}`);
   if (t?.state !== "routed" || !["design", "opinion"].includes(t.kind)) return;
   const target = getTarget(t.target);
@@ -120,8 +121,12 @@ async function recheck(ticketId: string, fileId: string) {
   };
   const images: string[] = [];
   for (const [i, f] of (item.image_files ?? []).entries()) {
-    const p = join(dir, `report-${i}.png`);
-    writeFileSync(p, await slackDownload(f.url));
+    // The model call takes the media type from the name, so name it by what the bytes are.
+    const data = await slackDownload(f.url);
+    const kind = imageKind(data);
+    if (!kind) continue;
+    const p = join(dir, `report-${i}.${kind}`);
+    writeFileSync(p, data);
     images.push(p);
   }
   const frame = { label: "frame from the thread", path: framePath, width: 0 };

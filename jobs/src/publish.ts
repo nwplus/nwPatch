@@ -269,17 +269,23 @@ async function publishRun(ticketId: string, checkout: string) {
       : null;
   if (side) {
     git("push", remote, `HEAD:refs/heads/${side}`);
-    const old = await api<{ side?: string } | null>(`/settings/push:${t.id}`);
+    const old = await api<{ side?: string; commit?: string } | null>(`/settings/push:${t.id}`);
     // A redo's head is the one the watcher saw on GitHub, not this checkout (the latest base).
     const waiting = redo
       ? { side, head: inputs.head, commit, force: true }
       : { side, head, commit };
     await api(`/settings/push:${t.id}`, { method: "PUT", body: waiting });
-    // Every follow-up is built on the PR's head, so only the newest one can go in.
-    if (old?.side && old.side !== side)
-      await github(`/repos/${target.repo}/git/refs/heads/${old.side}`, {
-        method: "DELETE",
-      }).catch(() => null);
+    // Every follow-up is built on the PR's head, so only the newest one can go in. The old side
+    // branch goes only while it holds just the bot's commit, so a lead's own commit there stays.
+    if (old?.side && old.commit && old.side !== side) {
+      const tip = await github<{ object: { sha: string } }>(
+        `/repos/${target.repo}/git/ref/heads/${old.side}`,
+      ).catch(() => null);
+      if (tip?.object.sha === old.commit)
+        await github(`/repos/${target.repo}/git/refs/heads/${old.side}`, {
+          method: "DELETE",
+        }).catch(() => null);
+    }
   } else if (followup) {
     git("push", remote, `HEAD:refs/heads/${t.branch}`);
   } else {

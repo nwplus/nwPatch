@@ -384,6 +384,43 @@ export async function frameFor(
   return { frame: { label: picked.label, path: out, width: cut.width }, reason: picked.label };
 }
 
+// The triage job's frames.json, for the design check.
+export async function ensureFrames(dir: string) {
+  if (!existsSync(join(dir, "items.json"))) return;
+  const report = readJson<{ target: string }>(join(dir, "report.json"));
+  const target = getTarget(report.target);
+  const { items } = readJson<{
+    items: {
+      kind: string;
+      area: string | null;
+      section: string;
+      device: string;
+      state: string | null;
+    }[];
+  }>(join(dir, "items.json"));
+  const out: Record<number, { frame: Frame | null; reason: string }> = {};
+  const packs = new Map<string, Map<string, PackFile>>();
+  let wantsRefresh = false;
+  for (const [n, it] of items.entries()) {
+    // Only the design check reads these, and only for design items. The fix job finds its own.
+    if (it.kind !== "design") continue;
+    const area = target.areas.find((a) => a.id === it.area) ?? target.areas[0];
+    if (!area) continue;
+    if (!packs.has(area.id)) packs.set(area.id, (await loadPack(target, area)).pack);
+    if (packConfig(target, area).figma) wantsRefresh = true;
+    out[n] = await frameFor(
+      packs.get(area.id) as Map<string, PackFile>,
+      it,
+      siteUrl(target, area),
+      join(dir, `frame-${n}.png`),
+    );
+  }
+  // The Worker starts at most one frames.yml an hour, which renders only if the Figma file changed.
+  if (wantsRefresh)
+    await api("/frames/refresh", { method: "POST", body: { target: target.id } }).catch(() => null);
+  writeJson(join(dir, "frames.json"), out);
+}
+
 // ensure <dir>: frames for the triaged items that can use one. refresh <target> [--force]: frames.yml.
 if (import.meta.main) {
   const [cmd, arg, flag] = process.argv.slice(2);
@@ -402,40 +439,7 @@ if (import.meta.main) {
       console.log(`${area.id}: ${pack.size} frames${stale ? ", stale" : ""}`);
     }
   } else if (cmd === "ensure" && arg) {
-    if (!existsSync(join(arg, "items.json"))) process.exit(0);
-    const report = readJson<{ target: string }>(join(arg, "report.json"));
-    const target = getTarget(report.target);
-    const { items } = readJson<{
-      items: {
-        kind: string;
-        area: string | null;
-        section: string;
-        device: string;
-        state: string | null;
-      }[];
-    }>(join(arg, "items.json"));
-    const out: Record<number, { frame: Frame | null; reason: string }> = {};
-    const packs = new Map<string, Map<string, PackFile>>();
-    let wantsRefresh = false;
-    for (const [n, it] of items.entries()) {
-      if (it.kind !== "design" && it.kind !== "site-bug") continue;
-      const area = target.areas.find((a) => a.id === it.area) ?? target.areas[0];
-      if (!area) continue;
-      if (!packs.has(area.id)) packs.set(area.id, (await loadPack(target, area)).pack);
-      if (it.kind === "design" && packConfig(target, area).figma) wantsRefresh = true;
-      out[n] = await frameFor(
-        packs.get(area.id) as Map<string, PackFile>,
-        it,
-        siteUrl(target, area),
-        join(arg, `frame-${n}.png`),
-      );
-    }
-    // The Worker starts at most one frames.yml an hour, which renders only if the Figma file changed.
-    if (wantsRefresh)
-      await api("/frames/refresh", { method: "POST", body: { target: target.id } }).catch(
-        () => null,
-      );
-    writeJson(join(arg, "frames.json"), out);
+    await ensureFrames(arg);
   } else {
     console.error("usage: frames.ts ensure <dir> | refresh <target> [--force]");
     process.exit(1);

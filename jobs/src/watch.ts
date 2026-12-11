@@ -155,9 +155,11 @@ export async function watch(ticketId: string, now = Date.now()) {
   const say = (text: string) =>
     t.channel && t.thread_ts ? post(t.channel, t.thread_ts, text) : null;
 
-  // A lead closed the ticket: close the bot's PR too, and say why on it.
+  // A lead closed the ticket: close the bot's PR too, and say why on it. Once, so a PR a lead
+  // reopens stays open.
   if (t.state === "closed") {
-    if (pr.state === "open") {
+    const closed = `/settings/pr_closed:${t.id}`;
+    if (pr.state === "open" && !(await api(closed))) {
       await github(`/repos/${target.repo}/issues/${t.pr_number}/comments`, {
         method: "POST",
         body: {
@@ -168,6 +170,7 @@ export async function watch(ticketId: string, now = Date.now()) {
         method: "PATCH",
         body: { state: "closed" },
       });
+      await api(closed, { method: "PUT", body: { pr: t.pr_number } });
     }
     return;
   }

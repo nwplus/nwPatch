@@ -52,6 +52,14 @@ describe("targets registry", () => {
     expect(t.areas[0]?.binary_paths).toEqual([]);
   });
 
+  // git writes a binary in base85, about 1.3x, and the whole patch has to stay under the gate's 64 KB.
+  it("keeps binaries under what fits in the gate's patch limit", () => {
+    const t = nwhacks();
+    expect(targetSchema.parse(t).areas[0]?.binary_max_kb).toBe(48);
+    const big = { ...t.areas[0], binary_max_kb: 49 };
+    expect(targetSchema.safeParse({ ...t, areas: [big] }).success).toBe(false);
+  });
+
   it("rejects duplicate ids and shared channels", () => {
     const a = { ...nwhacks(), slack: { channels: ["C0123ABCD"], leads: [] } };
     expect(() => parseTargets([a, a])).toThrow(/duplicate/);

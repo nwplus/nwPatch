@@ -502,6 +502,19 @@ describe("follow-ups", () => {
     expect(calls.some((c) => String(c.args.text).includes("paused"))).toBe(true);
   });
 
+  it("waits while 3 jobs hold the target's slots, one of them dispatched but not running yet", async () => {
+    const { s, t, reply, dispatched } = await setup(MEMBER);
+    for (let i = 0; i < 2; i++) {
+      const x = await newTicket(s, { ...base, message_id: `busy${i}`, state: "queued" });
+      await s.updateTicket(x.id, { state: "running" });
+    }
+    const sent = await newTicket(s, { ...base, message_id: "busy2", state: "queued" });
+    await s.updateTicket(sent.id, { dispatched_at: new Date().toISOString() });
+    await reply("201.000");
+    expect(dispatched).toEqual([]);
+    expect(await s.getSetting(`followup_pending:${t.id}`)).toBe("201.000");
+  });
+
   it("queues a reply that comes in while one is running, then starts it when that finishes", async () => {
     const { s, t, reply, dispatched, deps, settle } = await setup(MEMBER);
     await s.updateTicket(t.id, { state: "running" });
@@ -1354,6 +1367,14 @@ describe("ticket API", () => {
       (await app.fetch(api(`/settings/paused:${T}`, { method: "PUT", body: "1" }))).status,
     ).toBe(403);
     expect((await app.fetch(api(`/settings/frames:${T}`))).status).toBe(200);
+    // The watcher's note on a ticket whose PR closed.
+    const closed = "/settings/pr_closed:abc234";
+    const put = await app.fetch(api(closed, { method: "PUT", body: JSON.stringify({ n: 5 }) }));
+    expect(put.status).toBe(204);
+    expect(await (await app.fetch(api(closed))).json()).toEqual({ n: 5 });
+    expect((await app.fetch(api(closed, { method: "DELETE" }))).status).toBe(204);
+    expect((await app.fetch(api(closed))).status).toBe(404);
+    expect((await app.fetch(api("/settings/pr_closing:abc234"))).status).toBe(403);
   });
 
   it("hands out the Figma render lease to one holder at a time", async () => {
@@ -1681,6 +1702,24 @@ describe("OIDC grants", () => {
       thread_ts: "600.000",
       initial_comment: "&lt;!channel&gt; Before / After",
     });
+  });
+
+  it("posts a run's shots to the thread once per grant", async () => {
+    const { app, grant, calls } = await setup();
+    const token = await grant();
+    const complete = (files: { id: string; title: string }[]) =>
+      app.fetch(
+        new Request("https://bot.test/grant/upload/complete", {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+          body: JSON.stringify({ files, comment: "Before / After" }),
+        }),
+      );
+    // A bad request doesn't use up the one post.
+    expect((await complete([])).status).toBe(400);
+    expect((await complete([{ id: "F0ABCDEF1", title: "After" }])).status).toBe(204);
+    expect((await complete([{ id: "F0ABCDEF2", title: "After" }])).status).toBe(429);
+    expect(calls.filter((c) => c.method === "files.completeUploadExternal")).toHaveLength(1);
   });
 
   it("takes the fix result with the grant and gives it to publish with the API secret", async () => {
@@ -2107,6 +2146,51 @@ describe("fixes on a lead's own Claude plan", () => {
       "3 fixes are already running for this site. Press again when one finishes.",
     ]);
     expect(dispatched).toEqual([]);
+  });
+
+  it("starts one run for a double-click on a plan button", async () => {
+    const { s, t, click, replies, dispatched } = await setup("queued", "subscription");
+    await s.updateTicket(t.id, { state: "running" });
+    await s.updateTicket(t.id, { state: "pr_open" });
+    await click(OWNER, "followup_subscription", `${t.id}|701.000`);
+    await click(OWNER, "followup_subscription", `${t.id}|701.000`);
+    expect(dispatched.map((x) => x.type)).toEqual(["followup"]);
+    expect(replies).toEqual(["Already starting."]);
+  });
+
+  it("puts the ticket back and says so when GitHub doesn't take a plan fix", async () => {
+    const { s, t, deps, click, replies, dispatched } = await setup("routed");
+    const send = deps.dispatch;
+    deps.dispatch = async () => {
+      throw new Error("github dispatch: 502");
+    };
+    await click(OWNER, "fix_subscription");
+    const after = await s.getTicket(t.id);
+    expect([after?.state, after?.dispatched_at, after?.auth]).toEqual(["routed", null, "api"]);
+    expect(replies).toEqual([
+      "GitHub didn't take the job, so the fix didn't start. Press again in a minute.",
+    ]);
+    // The press that didn't start holds nothing up.
+    deps.dispatch = send;
+    await click(OWNER, "fix_subscription");
+    expect(dispatched.map((x) => x.type)).toEqual(["fix"]);
+  });
+
+  it("frees the ticket and says so when GitHub doesn't take a plan follow-up", async () => {
+    const { s, t, deps, click, replies, dispatched } = await setup("queued", "subscription");
+    await s.updateTicket(t.id, { state: "running" });
+    await s.updateTicket(t.id, { state: "pr_open" });
+    const send = deps.dispatch;
+    deps.dispatch = async () => {
+      throw new Error("github dispatch: 502");
+    };
+    await click(OWNER, "followup_subscription", `${t.id}|701.000`);
+    expect(replies).toEqual([
+      "GitHub didn't take the job, so the follow-up didn't start. Press again in a minute.",
+    ]);
+    deps.dispatch = send;
+    await click(OWNER, "followup_subscription", `${t.id}|701.000`);
+    expect(dispatched.map((x) => x.type)).toEqual(["followup"]);
   });
 
   it("lets two presses use the same person's plan at once", async () => {

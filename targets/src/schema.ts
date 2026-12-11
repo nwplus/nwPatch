@@ -44,9 +44,10 @@ const area = z.strictObject({
     env: z.string().optional(),
   }),
   max_diff: z.strictObject({ files: z.int().positive(), lines: z.int().positive() }),
-  // Binary files the gate lets through (none by default), each up to binary_max_kb.
+  // Binary files the gate lets through (none by default), each up to binary_max_kb. 48 at most:
+  // git writes binaries in base85, so a bigger one won't fit the gate's 64 KB patch limit anyway.
   binary_paths: z.array(z.string().min(1)).default([]),
-  binary_max_kb: z.int().positive().default(200),
+  binary_max_kb: z.int().positive().max(48).default(48),
   // Hosts the agent's build and screenshots need on a run on the owner's plan, where the agent's
   // traffic is limited to an allowlist. Anthropic, the Worker, npm, GitHub and the site's own
   // URLs are always on it. Each entry covers its subdomains too (github.com allows api.github.com).

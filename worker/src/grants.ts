@@ -342,6 +342,9 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
     const b = await c.req.json<{ files?: { id: string; title: string }[]; comment?: string }>();
     const files = (b.files ?? []).filter((f) => /^F[A-Z0-9]{6,}$/.test(f.id)).slice(0, 6);
     if (!files.length) return c.text("no files", 400);
+    // A run posts its shots once, so a grant can't keep posting to the thread.
+    if (!(await d.store.lease(`posted:${x.g.hash}`, x.g.expires, Date.now())))
+      return c.text("this run already posted its shots", 429);
     await d.slack.call("files.completeUploadExternal", {
       files: files.map((f) => ({ id: f.id, title: slackText(String(f.title)).slice(0, 80) })),
       channel_id: x.t.channel,

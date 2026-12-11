@@ -171,14 +171,16 @@ async function budgetState(d: Deps, target: Target) {
   return { paused, over };
 }
 
+// Jobs holding one of a target's 3 run slots: running, or dispatched and about to.
+const activeJobs = (open: Ticket[]) =>
+  open.filter((t) => t.state === "running" || (t.state === "queued" && t.dispatched_at)).length;
+
 // Starts queued fixes, oldest first: at most 3 running and 10 open branches per target, and none
 // while paused or past today's budget unless a lead forced it. The rest wait for the next drain.
 export async function drainQueue(d: Deps, target: Target) {
   const open = await d.store.listTickets({ target: target.id, open: true });
   const { paused, over } = await budgetState(d, target);
-  let active = open.filter(
-    (t) => t.state === "running" || (t.state === "queued" && t.dispatched_at),
-  ).length;
+  let active = activeJobs(open);
   let branches = open.filter(
     (t) => t.branch && ["running", "pr_open", "merged"].includes(t.state),
   ).length;
@@ -224,10 +226,8 @@ async function tryFollowup(d: Deps, t: Ticket) {
   if (over) return "budget";
   const last = Number((await d.store.getSetting(`followup_at:${t.id}`)) ?? 0);
   if (Date.now() - last < FOLLOWUP_GAP_MS) return "soon";
-  const running = (await d.store.listTickets({ target: target.id, open: true })).filter(
-    (x) => x.state === "running",
-  );
-  if (running.length >= MAX_RUNNING) return "busy";
+  const open = await d.store.listTickets({ target: target.id, open: true });
+  if (activeJobs(open) >= MAX_RUNNING) return "busy";
   await d.dispatch("followup", { ticket_id: t.id, ts: pending, target: target.id });
   await d.store.setSetting(`followup_at:${t.id}`, String(Date.now()));
   await d.store.deleteSetting(`followup_pending:${t.id}`);
@@ -537,19 +537,34 @@ async function onPlanButton(
   }
   // Plan runs share the target's limit of 3 fix jobs at once with API runs.
   const open = await d.store.listTickets({ target: target.id, open: true });
-  if (
-    open.filter((x) => x.state === "running" || (x.state === "queued" && x.dispatched_at)).length >=
-    MAX_RUNNING
-  ) {
+  if (activeJobs(open) >= MAX_RUNNING) {
     return reply(
       `${MAX_RUNNING} fixes are already running for this site. Press again when one finishes.`,
     );
   }
+  // A double-click would start the same run twice, so the press that starts one holds the ticket
+  // for 2 minutes. Taken after each check that only replies, so a refused press holds nothing.
+  const press = `press:${t.id}`;
+  const starting = async () => !(await d.store.lease(press, Date.now() + 120_000, Date.now()));
+  // A job GitHub didn't take frees the ticket for the next press.
+  const refused = async (what: string) => {
+    await d.store.deleteSetting(press);
+    return reply(
+      `GitHub didn't take the job, so the ${what} didn't start. Press again in a minute.`,
+    );
+  };
   if (action.action_id === "followup_subscription") {
     if (t.state !== "pr_open" || !ts)
       return reply(`This ticket is ${t.state}, so there's no follow-up to run.`);
+    if (await starting()) return reply("Already starting.");
     await d.store.addPress({ ticket: t.id, user: p.user.id, kind: "followup" });
-    await d.dispatch("followup", { ticket_id: t.id, ts, target: target.id, auth: "subscription" });
+    const sent = await d
+      .dispatch("followup", { ticket_id: t.id, ts, target: target.id, auth: "subscription" })
+      .then(
+        () => true,
+        () => false,
+      );
+    if (!sent) return refused("follow-up");
     await d.store.setSetting(`followup_at:${t.id}`, String(Date.now()));
     await d.store.deleteSetting(`followup_pending:${t.id}`);
     return note(d, t, `<@${p.user.id}> started the follow-up on their Claude plan.`);
@@ -558,19 +573,34 @@ async function onPlanButton(
   if (action.action_id === "redo_subscription") {
     if (t.state !== "pr_open" || !(await d.store.getSetting(`conflict:${t.id}`)))
       return reply("This PR has no conflict to redo.");
+    if (await starting()) return reply("Already starting.");
     await d.store.addPress({ ticket: t.id, user: p.user.id, kind: "redo" });
-    await d.dispatch("redo", { ticket_id: t.id, target: target.id, auth: "subscription" });
+    const sent = await d
+      .dispatch("redo", { ticket_id: t.id, target: target.id, auth: "subscription" })
+      .then(
+        () => true,
+        () => false,
+      );
+    if (!sent) return refused("redo");
     return note(d, t, `<@${p.user.id}> started a redo on the latest base, on their Claude plan.`);
   }
   const waiting = t.state === "queued" && !t.dispatched_at;
   if (!waiting && !canMove(t.state, "queued"))
     return reply(`This ticket is ${t.state}, so there's nothing to start.`);
+  if (await starting()) return reply("Already starting.");
   await d.store.setAuth(t.id, "subscription");
   await d.store.addPress({ ticket: t.id, user: p.user.id, kind: "fix" });
   // Marked dispatched first, so the queue never picks it up as an API run in between.
   const stamp = { dispatched_at: new Date().toISOString() };
   await (waiting ? d.store.updateTicket(t.id, stamp) : move(d, t, { state: "queued", ...stamp }));
-  await d.dispatch("fix", { ticket_id: t.id, target: target.id, auth: "subscription" });
+  try {
+    await d.dispatch("fix", { ticket_id: t.id, target: target.id, auth: "subscription" });
+  } catch {
+    // Left queued as dispatched, it would wait 30 minutes, and the queue never resends plan runs.
+    await d.store.updateTicket(t.id, { state: t.state, dispatched_at: t.dispatched_at });
+    await d.store.setAuth(t.id, t.auth);
+    return refused("fix");
+  }
   return note(d, t, `<@${p.user.id}> started a fix on their Claude plan.`);
 }
 
@@ -842,7 +872,8 @@ export async function tick(d: Deps, now = new Date()) {
 }
 
 // What a job holding the API secret may read and write. Never gh_token, the JWKS or pause state.
-const SETTINGS = /^(frames:[a-z0-9-]+|figma:[a-z0-9-]+:[a-z0-9-]+|(push|pr|conflict):[a-z0-9]{6})$/;
+const SETTINGS =
+  /^(frames:[a-z0-9-]+|figma:[a-z0-9-]+:[a-z0-9-]+|(push|pr|pr_closed|conflict):[a-z0-9]{6})$/;
 const isPressKind = (k?: string): k is PressKind => k === "fix" || k === "followup" || k === "redo";
 const LEASES = /^figma-render:[a-z0-9-]+$/;
 
