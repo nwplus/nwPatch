@@ -24,15 +24,14 @@ concurrency:
 
 jobs:
   watch:
-    # Before setup there's no Worker to ask, so the cron doesn't fail every 10 minutes.
-    if: vars.WORKER_URL != ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
     env:
       TARGET: ${{ github.event.client_payload.target || inputs.target || 'all' }}
-      WORKER_URL: ${{ vars.WORKER_URL }}
+      # Not a repo variable: anyone with write can change those, and the jobs send the API secret here.
+      WORKER_URL: https://hotfix-bot.dymackenzie.workers.dev
     steps:
       - name: Check the id
         run: '[[ "$TARGET" == all || "$TARGET" =~ ^[a-z0-9-]+$ ]]'
@@ -82,7 +81,7 @@ jobs:
       contents: read
     env:
       TARGET: ${{ github.event.client_payload.target || inputs.target || 'all' }}
-      WORKER_URL: ${{ vars.WORKER_URL }}
+      WORKER_URL: https://hotfix-bot.dymackenzie.workers.dev
     steps:
       - name: Check the id
         run: '[[ "$TARGET" == all || "$TARGET" =~ ^[a-z0-9-]+$ ]]'

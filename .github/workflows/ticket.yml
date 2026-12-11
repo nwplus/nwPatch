@@ -22,7 +22,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  WORKER_URL: ${{ vars.WORKER_URL }}
+  # Not a repo variable: anyone with write can change those, and the jobs send the API secret here.
+  WORKER_URL: https://hotfix-bot.dymackenzie.workers.dev
   REPORT: ${{ github.workspace }}/../report
   CLAUDE_CODE_VERSION: 2.1.321
 
@@ -218,7 +219,7 @@ jobs:
         run: node jobs/src/fix.ts install "$REPORT" "$GITHUB_WORKSPACE/target"
       - name: Agent
         env:
-          ANTHROPIC_BASE_URL: ${{ vars.WORKER_URL }}/anthropic
+          ANTHROPIC_BASE_URL: ${{ env.WORKER_URL }}/anthropic
           # The area's build env, from the repo variable its target file names (public web config).
           HOTFIX_BUILD_ENV: ${{ vars[needs.prepare.outputs.build_env] }}
         run: |
