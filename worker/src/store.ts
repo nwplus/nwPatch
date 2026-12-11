@@ -82,6 +82,7 @@ export interface Store {
   held(id: string, holdSince: string): Promise<boolean>;
   untriaged(sentBefore: string, newerThan: string): Promise<Message[]>;
   markResent(id: string): Promise<void>;
+  failedTriage(sentBefore: string, agedBefore: string, newerThan: string): Promise<Message[]>;
   addQaThread(t: QaThread): Promise<void>;
   getQaThread(channel: string, ts: string): Promise<QaThread | null>;
   createTicket(t: NewTicket): Promise<{ ticket: Ticket; created: boolean }>;
@@ -224,6 +225,19 @@ export class D1Store implements Store {
       .prepare("update messages set dispatched_at = ?, resent = resent + 1 where id = ?")
       .bind(now(), id)
       .run();
+  }
+
+  // Out of resends (or too old for them) and still untriaged. Taken in one statement, and resent
+  // goes to 4, so each one comes back exactly once. newerThan leaves out ones from before this ran.
+  async failedTriage(sentBefore: string, agedBefore: string, newerThan: string) {
+    return (
+      await this.db
+        .prepare(
+          "update messages set resent = 4 where triaged_at is null and dispatched_at < ? and resent < 4 and (resent = 3 or created_at < ?) and created_at > ? returning *",
+        )
+        .bind(sentBefore, agedBefore, newerThan)
+        .all<Message>()
+    ).results;
   }
 
   async addQaThread(t: QaThread) {

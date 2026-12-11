@@ -234,6 +234,15 @@ async function tryFollowup(d: Deps, t: Ticket) {
   return "started";
 }
 
+// The waiting reply on a plan-made fix gets the button a connected lead presses to run it.
+async function askForPlan(d: Deps, t: Ticket) {
+  const ts = await d.store.getSetting(`followup_pending:${t.id}`);
+  if (!ts || !d.planOwners.length) return;
+  const text =
+    "This fix ran on a Claude plan, so its follow-ups only start when someone with a connected plan presses this.";
+  await note(d, t, text, planBlocks(text, `${t.id}|${ts}`, "followup"));
+}
+
 // Everything that should happen when a ticket changes state, wherever the change came from.
 // A done ticket's post keeps its summary and source link, loses its buttons, and says how it ended.
 async function settlePost(d: Deps, t: Ticket, outcome: string) {
@@ -300,7 +309,10 @@ export async function afterChange(d: Deps, before: Ticket, after: Ticket, outcom
     await d.dispatch("watch", { target: after.target });
   if (target && (after.state === "queued" || before.state === "running"))
     await drainQueue(d, target);
-  if (before.state === "running" && after.state === "pr_open") await tryFollowup(d, after);
+  // Asked only when a run ends: the cron and resume try follow-ups too, and would ask every time.
+  if (before.state === "running" && after.state === "pr_open") {
+    if ((await tryFollowup(d, after)) === "plan") await askForPlan(d, after);
+  }
 }
 
 async function move(d: Deps, t: Ticket, patch: TicketPatch, outcome?: string) {
@@ -345,11 +357,7 @@ async function onTicketThread(d: Deps, e: MessageEvent, tickets: Ticket[]) {
       await note(d, open, "The bot is paused, so this follow-up waits for `/hotfix resume`.");
     if (why === "budget")
       await note(d, open, "Today's budget is used up, so this follow-up waits until tomorrow.");
-    if (why === "plan" && d.planOwners.length) {
-      const text =
-        "This fix ran on a Claude plan, so its follow-ups only start when someone with a connected plan presses this.";
-      await note(d, open, text, planBlocks(text, `${open.id}|${e.ts}`, "followup"));
-    }
+    if (why === "plan") await askForPlan(d, open);
     return;
   }
   // A designer's frame on a design call reruns the design check against it.
@@ -775,8 +783,12 @@ async function githubHook(d: Deps, event: string, p: Record<string, unknown>) {
 // Vancouver): the digest and the token reminder.
 export async function tick(d: Deps, now = new Date()) {
   const ago = (ms: number) => new Date(now.getTime() - ms).toISOString();
-  for (const t of await d.store.staleRunning(ago(70 * 60_000))) {
-    await move(d, t, { state: "failed", error: "the job ran past its time limit" });
+  // Past the jobs' own limits. A follow-up or redo goes back to its open PR like every other crash
+  // path, and a fix gets Retry (no inputs: its prepare never finished, so it's a first fix).
+  for (const t of await d.store.staleRunning(ago(100 * 60_000))) {
+    const { mode } = JSON.parse(t.inputs ?? "{}") as { mode?: string };
+    const state = mode === "followup" || mode === "redo" ? "pr_open" : "failed";
+    await move(d, t, { state, error: "the job ran past its time limit" });
   }
   for (const m of await d.store.undispatched(ago(5 * 60_000), ago(86_400_000), ago(HOLD_MS))) {
     await d.dispatch("triage", { message_id: m.id });
@@ -787,6 +799,25 @@ export async function tick(d: Deps, now = new Date()) {
   for (const m of await d.store.untriaged(ago(20 * 60_000), ago(2 * 3_600_000))) {
     await d.dispatch("triage", { message_id: m.id });
     await d.store.markResent(m.id);
+  }
+  // Past those and still untriaged: a lead hears about it once. It's already marked, so a Slack
+  // error here can't hold up the rest of the tick.
+  const failed = await d.store.failedTriage(ago(20 * 60_000), ago(2 * 3_600_000), ago(86_400_000));
+  for (const m of failed) {
+    await d.slack
+      .call("reactions.add", { channel: m.channel, timestamp: m.ts, name: "warning" })
+      .catch(() => {});
+    const channel = targetOf(d, m)?.slack.channels[0];
+    if (!channel) continue;
+    const link = await d.slack
+      .call<{ permalink?: string }>("chat.getPermalink", { channel: m.channel, message_ts: m.ts })
+      .then(
+        (r) => r.permalink,
+        () => null,
+      );
+    const where = link ? `<${link}|this report>` : `a report in <#${m.channel}>`;
+    const text = `Triage failed on ${where}. Can a lead take a look?`;
+    await d.slack.call("chat.postMessage", { channel, text }).catch(() => {});
   }
   for (const target of d.targets.filter((t) => t.phase !== "frozen")) {
     const open = await d.store.listTickets({ target: target.id, open: true });

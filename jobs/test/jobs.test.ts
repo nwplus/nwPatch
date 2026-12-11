@@ -795,6 +795,28 @@ describe("publish", () => {
     expect(tip("hotfix/x-abc123")).toBe(before);
   });
 
+  it("sends a follow-up whose PR merged while it ran back to the ticket, pushing nothing", async () => {
+    const { co, tip } = prRemote();
+    on("GET", /\/api\/tickets\/abc123$/, () =>
+      ticket({ state: "running", branch: "hotfix/x-abc123", pr_number: 5, inputs: followInputs }),
+    );
+    on("GET", /\/api\/tickets\/abc123\/result$/, () => result({ patch: followPatch }));
+    on("GET", /api\.github\.com\/repos\/nwplus\/external-templates\/pulls\?head=/, () => []);
+    on("GET", /api\.github\.com\/user$/, () => ({ id: 7, login: "hotfix-bot" }));
+    on("PUT", /\/api\/settings\/pr:abc123$/, () => new Response(null, { status: 204 }));
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+    const before = tip("hotfix/x-abc123");
+    await publish("abc123", co);
+    // Back on pr_open, where the watcher sees the merge and moves it on.
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([
+      { state: "pr_open", error: "the PR isn't open anymore" },
+    ]);
+    expect(sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text)).toEqual([
+      "No new commit: the PR isn't open anymore.",
+    ]);
+    expect(tip("hotfix/x-abc123")).toBe(before);
+  });
+
   it("never pushes an open PR's branch from a fix under pr_gate none", async () => {
     const { co, tip } = prRemote();
     const prTip = tip("hotfix/x-abc123");

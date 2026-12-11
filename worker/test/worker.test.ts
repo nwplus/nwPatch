@@ -405,7 +405,40 @@ describe("intake", () => {
       await env.DB.prepare("update messages set dispatched_at = ?").bind(ago(25)).run();
     }
     expect(dispatched.map((x) => x.payload.message_id)).toEqual(Array(3).fill(`${QA}-300.000`));
-    expect((await s.getMessage(`${QA}-300.000`))?.resent).toBe(3);
+    // 3 resends, then the next tick told the leads (4).
+    expect((await s.getMessage(`${QA}-300.000`))?.resent).toBe(4);
+  });
+
+  it("flags a message still untriaged after its resends to the leads, once", async () => {
+    const s = store();
+    const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
+    const sent = async (ts: string, created: number, dispatched: number, resent: number) => {
+      await message(s, `${QA}-${ts}`, MEMBER);
+      await env.DB.prepare(
+        "update messages set created_at = ?, dispatched_at = ?, resent = ? where id = ?",
+      )
+        .bind(ago(created), ago(dispatched), resent, `${QA}-${ts}`)
+        .run();
+    };
+    // Out of resends; past 2 hours with some left; still being resent; from a day before.
+    await sent("300.000", 90, 25, 3);
+    await sent("301.000", 150, 25, 1);
+    await sent("302.000", 60, 25, 1);
+    await sent("303.000", 30 * 60, 29 * 60, 3);
+    const { deps, calls } = makeDeps(s);
+    await tick(deps);
+    await tick(deps);
+    const flags = calls.filter((c) => c.method === "reactions.add").map((c) => c.args);
+    expect(flags.map((a) => `${a.channel} ${a.timestamp} ${a.name}`).sort()).toEqual([
+      `${QA} 300.000 warning`,
+      `${QA} 301.000 warning`,
+    ]);
+    const posts = calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args);
+    expect(posts.map((a) => a.channel)).toEqual([HOTFIX, HOTFIX]);
+    expect(posts.map((a) => String(a.text)).sort()).toEqual([
+      `Triage failed on <https://slack.test/archives/${QA}/p300000|this report>. Can a lead take a look?`,
+      `Triage failed on <https://slack.test/archives/${QA}/p301000|this report>. Can a lead take a look?`,
+    ]);
   });
 });
 
@@ -1184,7 +1217,7 @@ describe("queue and cron", () => {
     });
     await s.updateTicket(t.id, { state: "running" });
     await env.DB.prepare("update tickets set running_at = ?")
-      .bind(new Date(Date.now() - 71 * 60_000).toISOString())
+      .bind(new Date(Date.now() - 101 * 60_000).toISOString())
       .run();
     await s.createGrant({
       hash: "h",
@@ -1207,6 +1240,30 @@ describe("queue and cron", () => {
         c.method === "chat.postMessage" && JSON.stringify(c.args.blocks ?? "").includes("retry"),
     );
     expect(retry).toBeTruthy();
+  });
+
+  it("sends a follow-up past its time limit back to its PR, fails a fix, and gives both 100 minutes", async () => {
+    const s = store();
+    const running = async (id: string, mode: string, minutes: number) => {
+      const t = await newTicket(s, { ...base, message_id: id, state: "queued" });
+      await s.updateTicket(t.id, { state: "running" });
+      await s.setInputs(t.id, JSON.stringify({ mode }));
+      await env.DB.prepare("update tickets set running_at = ? where id = ?")
+        .bind(new Date(Date.now() - minutes * 60_000).toISOString(), t.id)
+        .run();
+      return t.id;
+    };
+    const followup = await running("a", "followup", 101);
+    const redo = await running("b", "redo", 101);
+    const fix = await running("c", "fix", 101);
+    const slow = await running("d", "followup", 80);
+    const { deps } = makeDeps(s);
+    await tick(deps);
+    const state = async (id: string) => (await s.getTicket(id))?.state;
+    expect([await state(followup), await state(redo)]).toEqual(["pr_open", "pr_open"]);
+    expect((await s.getTicket(followup))?.error).toBe("the job ran past its time limit");
+    expect(await state(fix)).toBe("failed");
+    expect(await state(slow)).toBe("running");
   });
 
   it("posts the digest once a day, with the Figma reminder 14 days out, escaped", async () => {
@@ -2075,6 +2132,37 @@ describe("fixes on a lead's own Claude plan", () => {
       },
     ]);
     expect(await (await claim("r9", "followup")).json()).toEqual({ owner: OWNER });
+  });
+
+  it("asks for the plan follow-up once a reply that came in during the run can start", async () => {
+    const { s, t, app, deps, calls, dispatched, settle } = await setup("queued", "subscription");
+    await s.updateTicket(t.id, { state: "running" });
+    await app.fetch(
+      await slackRequest(
+        "/slack/events",
+        event({
+          type: "message",
+          channel: HOTFIX,
+          ts: "701.000",
+          thread_ts: "700.000",
+          user: MEMBER,
+          text: "still off",
+        }),
+      ),
+    );
+    await settle();
+    const asks = () =>
+      calls.filter((c) => JSON.stringify(c.args.blocks ?? "").includes("followup_subscription"));
+    expect(asks()).toEqual([]);
+    await app.fetch(
+      api(`/tickets/${t.id}`, { method: "PATCH", body: JSON.stringify({ state: "pr_open" }) }),
+    );
+    await settle();
+    // The cron looks at waiting follow-ups every 5 minutes, and mustn't ask again.
+    await tick(deps);
+    expect(asks()).toHaveLength(1);
+    expect(JSON.stringify(asks()[0]?.args.blocks)).toContain(`"${t.id}|701.000"`);
+    expect(dispatched.filter((x) => x.type === "followup")).toEqual([]);
   });
 
   it("redoes a conflicting PR on a connected lead's press, once the watcher saw the conflict", async () => {

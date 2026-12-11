@@ -239,7 +239,8 @@ async function publishRun(ticketId: string, checkout: string) {
   let pr = existing[0] ?? null;
   if (pr && !followup && !redo && target.pr_gate === "none")
     return fail(`the branch already has an open PR, ${pr.html_url}`);
-  if (redo && !pr) return fail("the PR isn't open anymore");
+  // A follow-up on a PR that merged or closed while it ran goes back for the watcher to move on.
+  if ((redo || (followup && t.pr_number)) && !pr) return fail("the PR isn't open anymore");
 
   const who = await identity();
   git("checkout", "-B", t.branch);
