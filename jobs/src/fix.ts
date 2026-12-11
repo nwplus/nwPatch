@@ -1,8 +1,13 @@
 import { execFileSync } from "node:child_process";
 import {
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   writeFileSync,
@@ -23,7 +28,6 @@ import {
   need,
   output,
   post,
-  readJson,
   slack,
   slackDownload,
   slug,
@@ -116,15 +120,29 @@ export function gateStep(o: {
   return { gate: result, failedChecks, patch };
 }
 
+// On a plan run the agent user owns the report folder and send reads it as the runner, so no
+// following links and no waiting on a pipe: anything but a plain file reads as missing.
+function readPlain(path: string) {
+  try {
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      return fstatSync(fd).isFile() ? readFileSync(fd) : null;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
 export function collect(reportDir: string) {
   const dir = join(reportDir, "shots");
-  const shots = existsSync(dir)
+  const shots = lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()
     ? readdirSync(dir)
         .filter((f) => f.endsWith(".png"))
         .sort()
     : [];
-  const summaryPath = join(reportDir, "summary.md");
-  const summary = existsSync(summaryPath) ? readFileSync(summaryPath, "utf8").trim() : "";
+  const summary = String(readPlain(join(reportDir, "summary.md")) ?? "").trim();
   return { shots: shots.map((f) => join(dir, f)), summary };
 }
 
@@ -500,18 +518,20 @@ const toPrompt = (j: Job): PromptTicket => ({
 });
 
 // Screenshots go to the ticket thread through the Worker's relay, since this VM has no Slack token.
-async function sendShots(dir: string, job: Job) {
+export async function sendShots(dir: string, job: Job) {
   const url = need("WORKER_URL");
   const { shots } = collect(dir);
   const [main] = shotPairs(shots, reportViewport(job.ticket.viewport));
+  // The frame from where fetch cut it, not the path in job.json, which the agent user can change.
   const set = [
-    ...(job.frame ? [{ path: job.frame.path, title: `Design (${job.frame.label})` }] : []),
+    ...(job.frame ? [{ path: join(dir, "frame.png"), title: `Design (${job.frame.label})` }] : []),
     ...(main?.before ? [{ path: main.before, title: `Before ${main.size}` }] : []),
     ...(main?.after ? [{ path: main.after, title: `After ${main.size}` }] : []),
   ];
   const files: { id: string; title: string }[] = [];
   for (const f of set) {
-    const body = readFileSync(f.path);
+    const body = readPlain(f.path);
+    if (!body) continue;
     const res = await fetch(`${url}/grant/upload/file`, {
       method: "POST",
       headers: {
@@ -537,17 +557,20 @@ async function sendShots(dir: string, job: Job) {
 
 // The hand-off to publish goes through the Worker (never a job output, which shows in public logs).
 export function fixResult(dir: string) {
-  const agent = existsSync(join(dir, "agent.json"))
-    ? readJson<{ ok: boolean; error: string | null; limit?: { resets: string | null } | null }>(
-        join(dir, "agent.json"),
-      )
-    : { ok: false, error: "the agent didn't run", limit: null };
-  const gate = existsSync(join(dir, "gate.json"))
-    ? readJson<{ ok: boolean; reasons: string[] }>(join(dir, "gate.json"))
-    : { ok: false, reasons: ["the gate didn't run"] };
-  const patch = existsSync(join(dir, "change.patch"))
-    ? readFileSync(join(dir, "change.patch"), "utf8")
-    : "";
+  const json = <T>(name: string) => {
+    const raw = readPlain(join(dir, name));
+    return raw ? (JSON.parse(String(raw)) as T) : null;
+  };
+  const agent = json<{
+    ok: boolean;
+    error: string | null;
+    limit?: { resets: string | null } | null;
+  }>("agent.json") ?? { ok: false, error: "the agent didn't run", limit: null };
+  const gate = json<{ ok: boolean; reasons: string[] }>("gate.json") ?? {
+    ok: false,
+    reasons: ["the gate didn't run"],
+  };
+  const patch = String(readPlain(join(dir, "change.patch")) ?? "");
   const result = {
     patch,
     summary: collect(dir).summary.slice(0, 1500),
@@ -592,8 +615,15 @@ if (import.meta.main) {
     (b || cmd === "send")
   ) {
     const dir = a;
-    const job = readJson<Job>(join(dir, "job.json"));
-    const target = getTarget(job.ticket.target);
+    const { job, target } = (() => {
+      try {
+        const job = JSON.parse(String(readPlain(join(dir, "job.json")))) as Job;
+        return { job, target: getTarget(job.ticket.target) };
+      } catch {
+        // The agent user can rewrite job.json, and an error quoting it would land in this public log.
+        throw new Error("job.json isn't a plain file the bot wrote");
+      }
+    })();
     const area = target.areas.find((x) => x.id === job.ticket.area) ?? (target.areas[0] as Area);
     if (cmd === "install") {
       // Before the agent, outside Claude Code's sandbox: in there the agent's home is read-only,
@@ -637,15 +667,25 @@ if (import.meta.main) {
       console.log(`agent ${run.ok ? "finished" : "failed"} in ${run.turns} turns`);
     } else if (cmd === "gate") {
       const cwd = b as string;
-      const { gate } = gateStep({ area, cwd, base: `origin/${job.base}`, reportDir: dir });
-      // Only this run's change; a follow-up's earlier commits are already on the branch.
-      writeFileSync(
-        join(dir, "change.patch"),
-        execFileSync("git", ["diff", "--cached", "--binary", "HEAD"], { cwd, encoding: "utf8" }),
-      );
-      console.log(
-        `gate ${gate.ok ? "passed" : "failed"}: ${gate.files} files, ${gate.lines} lines`,
-      );
+      // A failed git call's error carries git's own text, so this public log gets a fixed line.
+      try {
+        const { gate } = gateStep({ area, cwd, base: `origin/${job.base}`, reportDir: dir });
+        // Only this run's change; a follow-up's earlier commits are already on the branch.
+        writeFileSync(
+          join(dir, "change.patch"),
+          execFileSync("git", ["diff", "--cached", "--binary", "HEAD"], {
+            cwd,
+            encoding: "utf8",
+            stdio: "pipe",
+          }),
+        );
+        console.log(
+          `gate ${gate.ok ? "passed" : "failed"}: ${gate.files} files, ${gate.lines} lines`,
+        );
+      } catch {
+        console.error("the gate couldn't finish reading the checkout");
+        process.exit(1);
+      }
     } else {
       await sendShots(dir, job).catch(() => null);
       const res = await fetch(`${need("WORKER_URL")}/grant/result`, {

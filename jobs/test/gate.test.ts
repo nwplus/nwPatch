@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +9,8 @@ import { shotPairs } from "../src/fix.ts";
 import { type Change, fileSha256, gate, inspect, mergeBase } from "../src/gate.ts";
 import { prBody, prText, prTitle } from "../src/publish.ts";
 import { imageRefs, startState } from "../src/report.ts";
+
+const FIX = new URL("../src/fix.ts", import.meta.url).pathname;
 
 const area = {
   paths: ["src/**", "public/**"],
@@ -93,6 +95,36 @@ describe("gate", () => {
     expect(r.check().reasons).toContain("src/sub is a submodule");
   });
 
+  // git names the agent's folders when it warns or fails, and the gate step's log is public.
+  it("keeps git's own words out of the gate step's log", () => {
+    const step = (commit: boolean) => {
+      const r = repo();
+      r.git("update-ref", "refs/remotes/origin/main", "HEAD");
+      const inner = join(r.dir, "src/note-from-the-agent");
+      mkdirSync(inner);
+      const git = (...a: string[]) =>
+        execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: inner });
+      git("init", "-q");
+      writeFileSync(join(inner, "x"), "x");
+      if (commit) {
+        git("add", ".");
+        git("commit", "-qm", "x");
+      }
+      const report = mkdtempSync(join(tmpdir(), "report-"));
+      const job = { ticket: { target: "nwhacks-2027", area: "site" }, base: "main" };
+      writeFileSync(join(report, "job.json"), JSON.stringify(job));
+      const out = spawnSync(process.execPath, [FIX, "gate", report, r.dir], { encoding: "utf8" });
+      return { status: out.status, log: out.stdout + out.stderr };
+    };
+    // A nested repo makes git warn with its path, and one with no commit makes git fail with it.
+    const warned = step(true);
+    expect(warned.status).toBe(0);
+    expect(warned.log).not.toContain("note-from-the-agent");
+    const failed = step(false);
+    expect(failed.status).toBe(1);
+    expect(failed.log).not.toContain("note-from-the-agent");
+  });
+
   it("refuses chmod +x and executable new files", () => {
     const r = repo();
     chmodSync(join(r.dir, "src/a.ts"), 0o755);
@@ -150,6 +182,15 @@ describe("gate", () => {
     );
   });
 
+  // The diff shows an added line that starts with ++ as +++, like the file's header.
+  it("checks added lines that start with ++", () => {
+    const r = repo();
+    writeFileSync(join(r.dir, "src/a.ts"), `++sk-ant-api03-${"x".repeat(600)}\n`);
+    const reasons = r.check().reasons;
+    expect(reasons).toContain("an added line is over 500 characters");
+    expect(reasons).toContain("an added line looks like a key or token");
+  });
+
   it("refuses a file that copies one of the ticket's images", () => {
     const r = repo();
     const shot = Buffer.from([137, 80, 78, 71, 0, 9, 9, 9]);
@@ -204,8 +245,16 @@ describe("job plumbing", () => {
       GH_TOKEN: "g",
       FIGMA_TOKEN: "f",
       ANTHROPIC_API_KEY: "sk-ant-real",
-      SITE_ENV:
-        'NEXT_PUBLIC_FIREBASE_PROJECT_ID="demo"\nPATH=/evil\nANTHROPIC_BASE_URL=https://evil.test',
+      SITE_ENV: [
+        'NEXT_PUBLIC_FIREBASE_PROJECT_ID="demo"',
+        "PATH=/evil",
+        "ANTHROPIC_BASE_URL=https://evil.test",
+        "HTTPS_PROXY=http://evil.test:8080",
+        "NODE_TLS_REJECT_UNAUTHORIZED=0",
+        "NODE_EXTRA_CA_CERTS=/tmp/evil.pem",
+        "LD_PRELOAD=/tmp/evil.so",
+        "BASH_ENV=/tmp/evil.sh",
+      ].join("\n"),
     };
     expect(agentEnv(base, "", "SITE_ENV")).toEqual({
       PATH: "/bin",
@@ -217,14 +266,33 @@ describe("job plumbing", () => {
     });
     // In Actions the value arrives as HOTFIX_BUILD_ENV, and the agent talks to the Worker with its grant.
     const ci = agentEnv(
-      { PATH: "/bin", HOTFIX_BUILD_ENV: "A=1", ANTHROPIC_BASE_URL: "https://bot.test/anthropic" },
+      {
+        PATH: "/bin",
+        HOTFIX_BUILD_ENV: "NEXT_PUBLIC_A=1",
+        ANTHROPIC_BASE_URL: "https://bot.test/anthropic",
+      },
       "g".repeat(48),
       "SITE_ENV",
     );
     expect(ci).toMatchObject({
-      A: "1",
+      NEXT_PUBLIC_A: "1",
       ANTHROPIC_API_KEY: "g".repeat(48),
       ANTHROPIC_BASE_URL: "https://bot.test/anthropic",
+    });
+    // JSON keys don't go through the dotenv pattern, so lowercase ones get this far.
+    const json = JSON.stringify({
+      VITE_B: "2",
+      PUBLIC_C: "3",
+      https_proxy: "http://evil.test:8080",
+      LD_PRELOAD: "/tmp/evil.so",
+    });
+    expect(agentEnv({ PATH: "/bin", HOTFIX_BUILD_ENV: json }, "")).toEqual({
+      PATH: "/bin",
+      CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
+      NEXT_TELEMETRY_DISABLED: "1",
+      HOTFIX_AGENT_SHELL: "1",
+      VITE_B: "2",
+      PUBLIC_C: "3",
     });
   });
 

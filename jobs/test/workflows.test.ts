@@ -226,9 +226,10 @@ describe("workflow secrets", () => {
 
   it("gives the agent user its own temp folder through sudo", () => {
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
+    // Commands sudo runs as the agent user, not ones aimed at it like pkill -u.
     const runs = ((ticket.jobs[PLAN_JOB]?.steps as { run?: string }[]) ?? [])
       .map((s) => s.run ?? "")
-      .filter((r) => r.includes('-u "$AGENT_USER"'));
+      .filter((r) => /\bsudo (?:-\S+ )*-u "\$AGENT_USER"/.test(r));
     expect(runs).toHaveLength(3);
     for (const r of runs) {
       expect(r).toContain("RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts");
@@ -262,6 +263,20 @@ describe("workflow secrets", () => {
       expect(JSON.stringify(steps[install])).not.toContain(PLAN_TOKEN);
       if (name === PLAN_JOB) expect(steps[install]?.run).toContain('-u "$AGENT_USER"');
     }
+  });
+
+  // checkout's post step runs git as the runner in target/, which would run a core.fsmonitor the
+  // target's tests wrote into target/.git/config, next to the plan token in memory. One rename out
+  // of the workspace, so nothing the agent user left running can race it.
+  it("stops the agent user and moves the target out after the plan job's gate, whatever happened", () => {
+    const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
+    const steps = (ticket.jobs[PLAN_JOB]?.steps ?? []) as { run?: string; if?: string }[];
+    const at = (re: RegExp) => steps.findIndex((s) => re.test(s.run ?? ""));
+    const gone = at(/^\[ ! -e target \] \|\| sudo mv target "\$RUNNER_TEMP\/target-done"$/m);
+    expect(steps[gone]?.run).toContain('sudo pkill -KILL -u "$AGENT_USER" || true');
+    expect(gone).toBeGreaterThan(at(/fix\.ts gate\b/));
+    expect(gone).toBeLessThan(at(/fix\.ts send\b/));
+    expect(steps[gone]?.if).toBe("always()");
   });
 
   // The watcher opens preview pages in a browser, so its token can't write the target's code.

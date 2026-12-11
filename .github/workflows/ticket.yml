@@ -314,6 +314,14 @@ jobs:
         run: |
           sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI,PLAYWRIGHT_BROWSERS_PATH \
             RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts gate "$REPORT" "$GITHUB_WORKSPACE/target"
+      # checkout's post step runs git in target/ as the runner, so a core.fsmonitor the tests wrote
+      # into its .git/config would run next to the token. Moved out in one rename, nothing left
+      # running can race it, and the agent user can't write a new target/ into the workspace.
+      - name: Stop the agent user and move the target out
+        if: always()
+        run: |
+          sudo pkill -KILL -u "$AGENT_USER" || true
+          [ ! -e target ] || sudo mv target "$RUNNER_TEMP/target-done"
       - name: Screenshots and the result, through the Worker
         if: always()
         run: node jobs/src/fix.ts send "$REPORT"

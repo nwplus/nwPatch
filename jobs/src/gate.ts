@@ -67,7 +67,8 @@ export function gate(
   if (o.patch !== undefined) {
     if (Buffer.byteLength(o.patch) > MAX_PATCH)
       reasons.push(`the patch is over ${MAX_PATCH / 1024} KB`);
-    const added = o.patch.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++"));
+    // +++ b/<path> headers count too: an added line that starts with ++ looks the same.
+    const added = o.patch.split("\n").filter((l) => l.startsWith("+"));
     if (added.some((l) => l.length - 1 > MAX_LINE))
       reasons.push(`an added line is over ${MAX_LINE} characters`);
     if (added.some((l) => CREDENTIAL.test(l)))
@@ -78,8 +79,9 @@ export function gate(
   return { ok: reasons.length === 0, reasons, files: changes.length, lines, changes };
 }
 
+// stderr captured, not inherited: git names the agent's folders in it, and the gate's log is public.
 const git = (cwd: string, args: string[]) =>
-  execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe", maxBuffer: 64 * 1024 * 1024 });
 
 // Where the branch left the base. A follow-up diffs against this, not the base's tip, so commits
 // that landed on the base since don't show up as reverts. Shallow clones get deepened until it resolves.
@@ -119,7 +121,11 @@ export function inspect(cwd: string, base: string) {
       live && binary
         ? createHash("sha256")
             .update(
-              execFileSync("git", ["cat-file", "blob", blob], { cwd, maxBuffer: 64 * 1024 * 1024 }),
+              execFileSync("git", ["cat-file", "blob", blob], {
+                cwd,
+                stdio: "pipe",
+                maxBuffer: 64 * 1024 * 1024,
+              }),
             )
             .digest("hex")
         : null;

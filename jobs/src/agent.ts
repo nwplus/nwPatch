@@ -148,9 +148,9 @@ export function agentEnv(
           const m = l.match(/^\s*([A-Z0-9_]+)\s*=\s*"?([^"]*)"?\s*$/);
           return m ? [[m[1], m[2]] as [string, string]] : [];
         });
-    // Build config can't reach the agent's own settings or the grant.
-    for (const [k, v] of pairs)
-      if (!/^(PATH|HOME|ANTHROPIC_|CLAUDE_|NODE_OPTIONS)/.test(k)) env[k] = v;
+    // Public build config only. Anyone with write can change the variable, and this env is Claude
+    // Code's own, so a proxy, a CA or a preload in it would reach the model calls.
+    for (const [k, v] of pairs) if (/^(NEXT_PUBLIC|VITE|PUBLIC)_[A-Z0-9_]+$/.test(k)) env[k] = v;
   }
   return env;
 }
