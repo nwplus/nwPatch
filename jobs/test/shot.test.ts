@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -139,6 +140,19 @@ describe("the build server", () => {
       expect(await res.text()).not.toContain("MARKER");
     },
   );
+
+  // A FIFO with no writer would block the open, and the request with it.
+  it("answers 404 to a file swapped for a FIFO after the check, and keeps serving", async (ctx) => {
+    const root = site();
+    const out = join(root, "out");
+    writeFileSync(join(out, "x.txt"), "inside");
+    if (spawnSync("mkfifo", [join(root, "fifo")]).status !== 0) ctx.skip();
+    const s = await startServer(out);
+    s.server.once("request", () => renameSync(join(root, "fifo"), join(out, "x.txt")));
+    const res = await fetch(`${s.url}/x.txt`, { signal: AbortSignal.timeout(2000) });
+    expect(res.status).toBe(404);
+    expect(await status(`${s.url}/`)).toBe(200);
+  });
 
   it("serves a nested build folder whose parent doesn't exist yet", async () => {
     const root = mkdtempSync(join(tmpdir(), "serve-"));

@@ -1,4 +1,12 @@
-import { createReadStream, existsSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import {
+  constants,
+  createReadStream,
+  existsSync,
+  fstatSync,
+  readlinkSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { createServer, type Server } from "node:http";
 import { dirname, extname, join, normalize, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
@@ -21,7 +29,8 @@ const TYPES: Record<string, string> = {
 
 // A static server for a build's out/ folder, like Firebase Hosting with cleanUrls.
 export function serve(dir: string): Promise<{ url: string; server: Server }> {
-  // Real path of the nearest folder that exists plus the rest, so out/ being a symlink out doesn't count as inside.
+  // Real path of the nearest folder that exists plus the rest, so out/ being a symlink out
+  // doesn't count as inside.
   const abs = resolve(dir);
   let head = dirname(abs);
   while (!existsSync(head)) head = dirname(head);
@@ -38,7 +47,8 @@ export function serve(dir: string): Promise<{ url: string; server: Server }> {
       return;
     }
     const candidates = [join(dir, path), join(dir, path, "index.html"), join(dir, `${path}.html`)];
-    // shortcut: off Linux a folder swapped for a symlink mid-request gets past the check, fine while only `pnpm local` serves there, upgrade before the agent runs unwatched off Linux
+    // shortcut: off Linux a folder swapped for a symlink mid-request gets past this check, fine
+    // while only `pnpm local` serves there; upgrade before the agent runs unwatched off Linux.
     const file = candidates
       .map((f) => {
         try {
@@ -53,10 +63,15 @@ export function serve(dir: string): Promise<{ url: string; server: Server }> {
       res.writeHead(404).end("not found");
       return;
     }
-    const stream = createReadStream(file);
+    // Non-blocking, so a FIFO swapped in after the check opens at once and gets a 404 below.
+    // Node hands numeric flags straight to open(), but its types only allow strings.
+    const stream = createReadStream(file, {
+      flags: (constants.O_RDONLY | constants.O_NONBLOCK) as unknown as string,
+    });
     // Head goes out only once the file is open, so an unreadable one can still get a real status.
     stream.on("open", (fd) => {
-      // On Linux the kernel says where the opened file really is, which closes the swap after the check.
+      // On Linux the kernel says where the opened file really is, which closes the swap after
+      // the check.
       if (process.platform === "linux") {
         let opened = "";
         try {
@@ -67,6 +82,11 @@ export function serve(dir: string): Promise<{ url: string; server: Server }> {
           res.writeHead(404).end("not found");
           return;
         }
+      }
+      if (!fstatSync(fd).isFile()) {
+        stream.destroy();
+        res.writeHead(404).end("not found");
+        return;
       }
       res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream" });
       stream.pipe(res);

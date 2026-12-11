@@ -299,7 +299,10 @@ describe("workflow secrets", () => {
     expect(agent?.run).toMatch(
       /^printf '%s' "\$CLAUDE_CODE_OAUTH_TOKEN" \| sudo -n -H -u "\$AGENT_USER" /,
     );
-    for (const s of steps)
+    for (const s of steps) {
       expect(s.run?.match(/--preserve-env=(\S+)/)?.[1] ?? "").not.toContain(PLAN_TOKEN);
+      // -E or a bare --preserve-env would hand the agent user the step's whole env, token included.
+      expect(s.run ?? "").not.toMatch(/\bsudo\b[^\n]*\s(?:-[A-Za-z]*E\b|--preserve-env(?!=))/);
+    }
   });
 });

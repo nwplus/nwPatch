@@ -82,17 +82,15 @@ describe("the plan token", () => {
   });
 
   // Runs runAgent in its own node so tokenPipe reads a fifo, not vitest's stdin.
-  const runPlan = (result: string, exit: number, plan = true) => {
+  const runPlan = (result: string | object, exit: number, plan = true) => {
     const dir = mkdtempSync(join(tmpdir(), "run-"));
     const fifo = join(dir, "pipe");
     execFileSync("mkfifo", [fifo]);
-    const out = JSON.stringify({
-      type: "result",
-      is_error: true,
-      subtype: "success",
-      result,
-      num_turns: 1,
-    });
+    const out = JSON.stringify(
+      typeof result === "string"
+        ? { type: "result", is_error: true, subtype: "success", result, num_turns: 1 }
+        : result,
+    );
     const bin = fakeClaude(`cat <<'EOF'\n${out}\nEOF\nexit ${exit}`);
     const run = `const { runAgent } = await import(${JSON.stringify(AGENT)});
       const r = await runAgent({ prompt: "x", cwd: ${JSON.stringify(dir)}, reportDir: ${JSON.stringify(dir)},
@@ -108,12 +106,39 @@ describe("the plan token", () => {
 
   it("calls a refused plan token that, whether Claude Code exits 0 or 1", () => {
     expect(runPlan("Not logged in · Please run /login", 0)).toMatchObject({ ...refused, turns: 1 });
-    expect(runPlan("Not logged in · Please run /login", 1)).toMatchObject({ ...refused, turns: 0 });
+    expect(runPlan("Not logged in · Please run /login", 1)).toMatchObject({ ...refused, turns: 1 });
   });
 
-  it("lets a usage limit win over a refused token", () => {
-    const r = runPlan("Not logged in. Claude AI usage limit reached|1764612000", 0);
-    expect(r).toMatchObject({ error: "usage limit", limit: { resets: "epoch:1764612000" } });
+  // 2.1.321 exits 1 on every error result, and that JSON lists the input of each denied call too.
+  it("doesn't take the agent's own denied command for a refused token", () => {
+    const maxTurns = {
+      type: "result",
+      subtype: "error_max_turns",
+      is_error: true,
+      num_turns: 80,
+      total_cost_usd: 0,
+      errors: ["Reached maximum number of turns (80)"],
+      permission_denials: [
+        {
+          tool_name: "Bash",
+          tool_use_id: "t1",
+          tool_input: { command: 'grep -rn "Not logged in" src/components' },
+        },
+      ],
+    };
+    expect(runPlan(maxTurns, 1)).toMatchObject({
+      ok: false,
+      error: "error_max_turns",
+      turns: 80,
+      limit: null,
+    });
+  });
+
+  it("lets a usage limit win over a refused token, whether Claude Code exits 0 or 1", () => {
+    for (const exit of [0, 1]) {
+      const r = runPlan("Not logged in. Claude AI usage limit reached|1764612000", exit);
+      expect(r).toMatchObject({ error: "usage limit", limit: { resets: "epoch:1764612000" } });
+    }
   });
 
   it("leaves an API run's auth error as it was", () => {
@@ -157,14 +182,18 @@ describe("the agent's browser", () => {
     );
     expect(s.args[s.args.indexOf("--output-dir") + 1]).toBe("/r");
     expect(s.args[s.args.indexOf("--output-dir") + 1]).toBe(s.args[s.args.indexOf("-C") + 1]);
-    for (const f of [
+    // Prefixes, so --caps=vision counts too.
+    const banned = [
       "--no-sandbox",
       "--caps",
       "--allow-unrestricted-file-access",
       "--allowed-origins",
       "--config",
-    ])
-      expect(s.args).not.toContain(f);
+      "--init-",
+      "--secrets",
+      "--output-max-size",
+    ];
+    expect(s.args.filter((a) => banned.some((b) => a.startsWith(b)))).toEqual([]);
     expect(s.args.slice(-2)).toEqual(["--browser", "chromium"]);
   });
 
@@ -199,6 +228,10 @@ describe("the agent's browser", () => {
       process.env.PATH = path;
     }
     const args = readFileSync(argv, "utf8").trimEnd().split("\n");
+    expect(args).toContain("--strict-mcp-config");
+    const allowed = args.indexOf("--allowedTools");
+    const next = args.findIndex((a, i) => i > allowed && a.startsWith("--"));
+    expect(args.slice(allowed + 1, next)).toEqual(expect.arrayContaining(BROWSER_TOOLS));
     const denied = args.indexOf("--disallowedTools");
     expect(args.slice(denied + 1, denied + 1 + DENIED_TOOLS.length)).toEqual(DENIED_TOOLS);
     expect(args[denied + 1 + DENIED_TOOLS.length]).toMatch(/^--/);

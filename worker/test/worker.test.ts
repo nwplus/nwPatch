@@ -1668,7 +1668,8 @@ describe("OIDC grants", () => {
       ).text();
       await settle();
       const g = (await env.DB.prepare("select spent from grants").first()) as { spent: number };
-      // By length the two images alone reserve 200k tokens ($0.80). At 5000 each it's $0.04, plus $0.02 of output.
+      // By length the two images alone reserve 200k tokens ($0.80). At 5000 each it's $0.04, plus
+      // $0.02 of output.
       expect(g.spent).toBeGreaterThan(0.06);
       expect(g.spent).toBeLessThan(0.1);
     });

@@ -42,7 +42,8 @@ export const BROWSER_TOOLS = [
   "emulate_media",
 ].map((t) => `mcp__browser__browser_${t}`);
 
-// Code execution, file reads and drops in the page stay with the shell's own sandbox.
+// The browser runs outside the shell's sandbox, so it gets no code runner, uploads or drops.
+// /proc stays out of Read as a backup to the token's pipe.
 export const DENIED_TOOLS = [
   "mcp__browser__browser_run_code_unsafe",
   "mcp__browser__browser_file_upload",
@@ -128,7 +129,7 @@ export function agentEnv(
   };
   for (const k of keep) if (base[k]) env[k] = base[k] as string;
   // On a lead's own plan Claude Code talks to Anthropic directly with their token, which comes on
-  // fd 3 and never in an env; it never goes through the Worker, and no API key or proxy is set.
+  // fd 3, not in its env; it never goes through the Worker, and no API key or proxy is set.
   // Otherwise, in Actions, the agent uses the Worker's proxy with this ticket's grant, and locally
   // the logged-in claude CLI.
   if (base.HOTFIX_AUTH === "subscription") {
@@ -179,7 +180,8 @@ export const tokenRefused = (text: string) =>
     text,
   );
 
-// The plan token arrives on stdin and goes to Claude Code unread, so no process env ever holds it.
+// The plan token arrives on stdin and goes to Claude Code unread, so it's in
+// no env the agent user can read.
 export function tokenPipe(fd = 0) {
   if (!fstatSync(fd).isFIFO()) throw new Error("the plan token has to come in on a pipe");
   return fd;
@@ -237,21 +239,28 @@ export async function runAgent(o: {
       fd3,
     });
   } catch (e) {
-    const text = `${(e as { stdout?: string }).stdout ?? ""} ${e instanceof Error ? e.message : ""}`;
+    const out = (e as { stdout?: string }).stdout ?? "";
+    let r: { result?: string; errors?: string[]; subtype?: string; num_turns?: number } = {};
+    let said = out;
+    // The JSON also lists every denied tool call's input, which is the agent's own text.
+    try {
+      const j = JSON.parse(out) as typeof r;
+      said = [j.result ?? "", ...(j.errors ?? [])].join(" ");
+      r = j;
+    } catch {}
+    const text = `${said} ${e instanceof Error ? e.message : ""}`;
     const plan = process.env.HOTFIX_AUTH === "subscription";
     const limit = plan ? usageLimit(text) : null;
     const refused = plan && !limit && tokenRefused(text);
     return {
       ok: false,
       cost: 0,
-      turns: 0,
+      turns: r.num_turns ?? 0,
       error: limit
         ? "usage limit"
         : refused
           ? "plan token refused"
-          : e instanceof Error
-            ? e.message.slice(0, 200)
-            : "agent failed",
+          : (r.subtype ?? (e instanceof Error ? e.message.slice(0, 200) : "agent failed")),
       limit,
     };
   }
