@@ -101,10 +101,13 @@ export function resetText(resets: string | null) {
 
 // A plan out of usage isn't a failure: the ticket waits again with the buttons, so the same lead
 // can press later or someone else can use their own plan.
-async function planLimit(t: Ticket, mode: Inputs["mode"], resets: string | null) {
+async function planLimit(t: Ticket, mode: Inputs["mode"], resets: string | null, refused = false) {
   await api(`/tickets/${t.id}`, {
     method: "PATCH",
-    body: { state: mode === "fix" ? "routed" : "pr_open", error: "usage limit" },
+    body: {
+      state: mode === "fix" ? "routed" : "pr_open",
+      error: refused ? "plan token refused" : "usage limit",
+    },
   });
   if (!t.channel || !t.thread_ts) return;
   const { user } = t.plan_owner
@@ -114,7 +117,9 @@ async function planLimit(t: Ticket, mode: Inputs["mode"], resets: string | null)
       )
     : { user: {} as { real_name?: string; profile?: { display_name?: string } } };
   const name = slackText(user.profile?.display_name || user.real_name || "Someone");
-  const text = `${name}'s Claude plan hit its usage limit.${resetText(resets)} Press again later, or use your own plan.`;
+  const text = refused
+    ? `${name}'s Claude plan token was refused, so it has expired or been revoked. They can reconnect it (setup step 12) and press again, or use your own plan.`
+    : `${name}'s Claude plan hit its usage limit.${resetText(resets)} Press again later, or use your own plan.`;
   const again =
     mode === "redo"
       ? [redoButton(t.id)]
@@ -199,6 +204,8 @@ async function publishRun(ticketId: string, checkout: string) {
   const result: Result = parsed.data;
   if (result.agent_limit && t.auth === "subscription")
     return planLimit(t, inputs.mode, result.agent_limit.resets);
+  if (t.auth === "subscription" && !result.agent_ok && result.agent_error === "plan token refused")
+    return planLimit(t, inputs.mode, null, true);
   if (!result.agent_ok) return fail(`the agent stopped (${result.agent_error ?? "unknown"})`);
   // The summary goes in Slack and, under pr_gate environment, the PR. A run that commits nothing
   // posts it too, so a lead sees what the agent found, like where a fix it couldn't make belongs.

@@ -173,6 +173,12 @@ export function usageLimit(text: string): { resets: string | null } | null {
   return { resets: text.match(/resets?\s+(?:at\s+)?([^.\n"\\]{1,60})/i)?.[1]?.trim() ?? null };
 }
 
+// Claude Code's words for a plan token it can't use: refused, revoked, expired or never read.
+export const tokenRefused = (text: string) =>
+  /OAuth token (?:has been )?revoked|Login expired|Invalid auth token|Not logged in|Authentication required|Failed to authenticate|authentication_error/i.test(
+    text,
+  );
+
 // The plan token arrives on stdin and goes to Claude Code unread, so no process env ever holds it.
 export function tokenPipe(fd = 0) {
   if (!fstatSync(fd).isFIFO()) throw new Error("the plan token has to come in on a pipe");
@@ -232,12 +238,20 @@ export async function runAgent(o: {
     });
   } catch (e) {
     const text = `${(e as { stdout?: string }).stdout ?? ""} ${e instanceof Error ? e.message : ""}`;
-    const limit = process.env.HOTFIX_AUTH === "subscription" ? usageLimit(text) : null;
+    const plan = process.env.HOTFIX_AUTH === "subscription";
+    const limit = plan ? usageLimit(text) : null;
+    const refused = plan && !limit && tokenRefused(text);
     return {
       ok: false,
       cost: 0,
       turns: 0,
-      error: limit ? "usage limit" : e instanceof Error ? e.message.slice(0, 200) : "agent failed",
+      error: limit
+        ? "usage limit"
+        : refused
+          ? "plan token refused"
+          : e instanceof Error
+            ? e.message.slice(0, 200)
+            : "agent failed",
       limit,
     };
   }
@@ -255,6 +269,18 @@ export async function runAgent(o: {
       ? usageLimit(String(r.result ?? ""))
       : null;
   if (limit) return { ok: false, cost: 0, turns: r.num_turns ?? 0, error: "usage limit", limit };
+  if (
+    r.is_error &&
+    process.env.HOTFIX_AUTH === "subscription" &&
+    tokenRefused(String(r.result ?? ""))
+  )
+    return {
+      ok: false,
+      cost: 0,
+      turns: r.num_turns ?? 0,
+      error: "plan token refused",
+      limit: null,
+    };
   return {
     ok: !r.is_error && r.subtype === "success",
     cost: r.total_cost_usd ?? 0,

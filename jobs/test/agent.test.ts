@@ -10,6 +10,7 @@ import {
   DENIED_TOOLS,
   runAgent,
   tokenPipe,
+  tokenRefused,
 } from "../src/agent.ts";
 import { runClaude } from "../src/model.ts";
 
@@ -22,6 +23,17 @@ const fakeClaude = (script: string) => {
 };
 
 describe("the plan token", () => {
+  it("knows Claude Code's words for a token it can't use", () => {
+    for (const t of [
+      "Failed to authenticate. API Error: 401 OAuth access token is invalid.",
+      "Not logged in · Please run /login",
+      "OAuth token revoked · Please run /login",
+    ])
+      expect(tokenRefused(t)).toBe(true);
+    expect(tokenRefused("Claude AI usage limit reached|1764612000")).toBe(false);
+    expect(tokenRefused("TypeError: cannot read property of undefined")).toBe(false);
+  });
+
   it("never goes in the agent's env, only the descriptor Claude Code reads it from", () => {
     const env = agentEnv(
       { PATH: "/bin", HOTFIX_AUTH: "subscription", CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-secret" },
@@ -67,6 +79,48 @@ describe("the plan token", () => {
     expect(r.status).not.toBe(0);
     expect(String(r.stderr)).toMatch(/has to come in on a pipe/);
     expect(existsSync(mark)).toBe(false);
+  });
+
+  // Runs runAgent in its own node so tokenPipe reads a fifo, not vitest's stdin.
+  const runPlan = (result: string, exit: number, plan = true) => {
+    const dir = mkdtempSync(join(tmpdir(), "run-"));
+    const fifo = join(dir, "pipe");
+    execFileSync("mkfifo", [fifo]);
+    const out = JSON.stringify({
+      type: "result",
+      is_error: true,
+      subtype: "success",
+      result,
+      num_turns: 1,
+    });
+    const bin = fakeClaude(`cat <<'EOF'\n${out}\nEOF\nexit ${exit}`);
+    const run = `const { runAgent } = await import(${JSON.stringify(AGENT)});
+      const r = await runAgent({ prompt: "x", cwd: ${JSON.stringify(dir)}, reportDir: ${JSON.stringify(dir)},
+        budgetUsd: 1, transcript: ${JSON.stringify(join(dir, "t.json"))} });
+      console.log(JSON.stringify(r));`;
+    const r = spawnSync(process.execPath, ["--input-type=module", "-e", run], {
+      stdio: [openSync(fifo, "r+"), "pipe", "pipe"],
+      env: { PATH: `${bin}:${process.env.PATH}`, ...(plan ? { HOTFIX_AUTH: "subscription" } : {}) },
+    });
+    return JSON.parse(String(r.stdout));
+  };
+  const refused = { ok: false, cost: 0, error: "plan token refused", limit: null };
+
+  it("calls a refused plan token that, whether Claude Code exits 0 or 1", () => {
+    expect(runPlan("Not logged in · Please run /login", 0)).toMatchObject({ ...refused, turns: 1 });
+    expect(runPlan("Not logged in · Please run /login", 1)).toMatchObject({ ...refused, turns: 0 });
+  });
+
+  it("lets a usage limit win over a refused token", () => {
+    const r = runPlan("Not logged in. Claude AI usage limit reached|1764612000", 0);
+    expect(r).toMatchObject({ error: "usage limit", limit: { resets: "epoch:1764612000" } });
+  });
+
+  it("leaves an API run's auth error as it was", () => {
+    expect(runPlan("Not logged in · Please run /login", 0, false).error).toBe("success");
+    expect(runPlan("Not logged in · Please run /login", 1, false).error).not.toBe(
+      "plan token refused",
+    );
   });
 });
 

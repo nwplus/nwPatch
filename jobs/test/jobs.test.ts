@@ -1019,6 +1019,44 @@ describe("publish", () => {
       }),
     );
 
+  const refused = () =>
+    new Response(
+      JSON.stringify({
+        patch: "",
+        summary: "",
+        agent_ok: false,
+        agent_error: "plan token refused",
+        agent_limit: null,
+        gate_ok: false,
+        gate_reasons: [],
+      }),
+    );
+
+  it("asks the presser to reconnect when their plan token was refused, and leaves the ticket waiting", async () => {
+    on("GET", /\/api\/tickets\/abc123$/, () =>
+      ticket({
+        state: "running",
+        branch: "hotfix/x-abc123",
+        inputs,
+        auth: "subscription",
+        plan_owner: "U0OWNER002",
+      }),
+    );
+    on("GET", /\/api\/tickets\/abc123\/result$/, () => refused());
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+    on("POST", /users\.info/, () => ({ ok: true, user: { profile: { display_name: "Sam" } } }));
+    await publish("abc123", checkout());
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/)[0]?.body).toEqual({
+      state: "routed",
+      error: "plan token refused",
+    });
+    const msg = sent("POST", /chat\.postMessage/).map(slackArgs)[0];
+    expect(msg?.text).toBe(
+      "Sam's Claude plan token was refused, so it has expired or been revoked. They can reconnect it (setup step 12) and press again, or use your own plan.",
+    );
+    expect(msg?.blocks).toContain("fix_subscription");
+  });
+
   it("leaves a fix waiting with the buttons when the presser's plan hits its limit", async () => {
     on("GET", /\/api\/tickets\/abc123$/, () =>
       ticket({
