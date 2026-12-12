@@ -1,4 +1,12 @@
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { hasPlanButton, pingOwners } from "@nwplus/hotfix-targets/shared";
 
 export function need(name: string) {
@@ -8,6 +16,21 @@ export function need(name: string) {
 }
 
 export const readJson = <T>(path: string) => JSON.parse(readFileSync(path, "utf8")) as T;
+
+// On a plan run the agent user owns the report folder and send reads it as the runner, so no
+// following links and no waiting on a pipe: anything but a plain file reads as missing.
+export function readPlain(path: string) {
+  try {
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      return fstatSync(fd).isFile() ? readFileSync(fd) : null;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
 export const writeJson = (path: string, data: unknown) =>
   writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`);
 

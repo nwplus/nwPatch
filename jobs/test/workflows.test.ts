@@ -316,13 +316,24 @@ describe("workflow secrets", () => {
     );
   });
 
+  // Yama's scope 1 lets only an ancestor attach, so a dev server the stack started earlier can't
+  // read the plan token out of the Agent step's memory.
+  it("limits ptrace to ancestors in the plan job before any target code runs", () => {
+    const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
+    const steps = (ticket.jobs[PLAN_JOB]?.steps ?? []) as { name?: string; run?: string }[];
+    const at = (re: RegExp) => steps.findIndex((s) => re.test(s.run ?? ""));
+    const yama = at(/^sudo sysctl -w kernel\.yama\.ptrace_scope=1$/m);
+    expect(steps[yama]?.name).toBe("Tools the agent user can reach");
+    expect(yama).toBeLessThan(at(/fix\.ts (?:install|stack)\b/));
+  });
+
   it("gives the agent user its own temp folder through sudo", () => {
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
     // Commands sudo runs as the agent user, not ones aimed at it like pkill -u.
     const runs = ((ticket.jobs[PLAN_JOB]?.steps as { run?: string }[]) ?? [])
       .map((s) => s.run ?? "")
       .filter((r) => /\bsudo (?:-\S+ )*-u "\$AGENT_USER"/.test(r));
-    expect(runs).toHaveLength(3);
+    expect(runs).toHaveLength(5);
     for (const r of runs) {
       expect(r).toContain("RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts");
       // Preserving it would hand over the runner's folder, where the grant is.
@@ -369,6 +380,42 @@ describe("workflow secrets", () => {
     expect(gone).toBeGreaterThan(at(/fix\.ts gate\b/));
     expect(gone).toBeLessThan(at(/fix\.ts send\b/));
     expect(steps[gone]?.if).toBe("always()");
+  });
+
+  // Only the runner can use Docker, so Postgres and the e2e image start from runner steps, and the
+  // stack and the baseline copies run as the agent user. Platform code runs in all of them but db,
+  // so they print fixed lines, and nothing in the job may print the report folder or trace itself.
+  it("runs a stack target's Postgres, dev servers and e2e baselines without printing the platform", () => {
+    type Step = { if?: string; uses?: string; with?: Record<string, unknown>; run?: string };
+    const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
+    const job = ticket.jobs[PLAN_JOB] as { "timeout-minutes": number; steps: Step[] };
+    expect(job["timeout-minutes"]).toBe(90);
+    const at = (cmd: string) =>
+      job.steps.findIndex((s) => new RegExp(`fix\\.ts ${cmd}\\b`).test(s.run ?? ""));
+    const asAgent = /^sudo -n -H -u "\$AGENT_USER" /;
+    for (const cmd of ["stack", "baselines"]) expect(job.steps[at(cmd)]?.run).toMatch(asAgent);
+    for (const cmd of ["db", "e2e"]) expect(job.steps[at(cmd)]?.run).toMatch(/^node jobs\/src/);
+    // The dev servers, and anything else the agent left running, go before the e2e image runs.
+    const stop = job.steps.findIndex((s) => /pkill -KILL -u "\$AGENT_USER"/.test(s.run ?? ""));
+    expect(job.steps[stop]?.if).toBe("always()");
+    const order = [at("db"), at("install"), at("stack"), at("agent"), at("gate"), stop, at("e2e")];
+    expect(order[0]).toBeGreaterThan(job.steps.findIndex((s) => /agent-sandbox/.test(s.run ?? "")));
+    expect([...order, at("baselines"), at("send")]).toEqual(
+      [...order, at("baselines"), at("send")].sort((a, b) => a - b),
+    );
+    const just = job.steps.find((s) => s.uses?.startsWith("extractions/setup-just@"));
+    expect(just?.uses).toMatch(/^extractions\/setup-just@[0-9a-f]{40}$/);
+    expect(String(just?.with?.["just-version"])).toMatch(/^\d+\.\d+\.\d+$/);
+    for (const s of [just, ...["db", "stack", "e2e", "baselines"].map((c) => job.steps[at(c)])])
+      expect(s?.if).toBe("needs.prepare.outputs.stack == 'true'");
+    // Actions artifacts on a public repo are public.
+    const uses = Object.values(ticket.jobs).flatMap((j) => (j.steps as Step[]).map((s) => s.uses));
+    expect(uses.filter((u) => u?.startsWith("actions/upload-artifact"))).toEqual([]);
+    for (const s of job.steps) {
+      expect(s.run ?? "").not.toMatch(/\btee\b/);
+      expect(s.run ?? "").not.toMatch(/\b(?:cat|head|tail)\b[^\n]*\$\{?REPORT\b/);
+      expect(s.run ?? "").not.toMatch(/\bset\s+(?:-\w*x|-o\s+xtrace)/);
+    }
   });
 
   // The watcher opens preview pages in a browser, so its token can't write the target's code.

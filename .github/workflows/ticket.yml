@@ -262,7 +262,9 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.go == 'true' && needs.prepare.outputs.auth == 'subscription' && needs.prepare.outputs.plan_owner != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # A stack target's run starts its own stack, re-records its e2e baselines and checks them with a
+    # second run.
+    timeout-minutes: 90
     environment: claude-plan-${{ needs.prepare.outputs.plan_owner }}
     # No per-plan limit: the Worker holds every target to 3 fix jobs at once, API and plan runs together.
     permissions:
@@ -281,12 +283,19 @@ jobs:
         with:
           node-version-file: .node-version
       - run: pnpm install --frozen-lockfile --filter @nwplus/hotfix-jobs...
+      # A stack's setup and e2e run through just, which GitHub's runners don't have.
+      - if: needs.prepare.outputs.stack == 'true'
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: 1.59.0
       # bubblewrap and socat: Claude Code's sandbox for the agent's shell, which keeps the plan token
       # out of it (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB). Without them no command runs.
       - name: Tools the agent user can reach
         run: |
           sudo mkdir -p "$PLAYWRIGHT_BROWSERS_PATH" && sudo chown "$USER" "$PLAYWRIGHT_BROWSERS_PATH"
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          # Only an ancestor may ptrace, so a dev server started earlier can't attach to the Agent step.
+          sudo sysctl -w kernel.yama.ptrace_scope=1
           pnpm --filter @nwplus/hotfix-jobs exec playwright install --with-deps chromium webkit
           pnpm --filter @nwplus/hotfix-jobs exec playwright-mcp install-browser chromium webkit
           sudo apt-get install -y --no-install-recommends bubblewrap socat dnsmasq-base ipset acl > /dev/null
@@ -314,12 +323,23 @@ jobs:
           scripts/agent-sandbox.sh "$AGENT_USER" "$RUNNER_TEMP/egress-hosts"
           sudo mkdir -p /tmp/hotfix-agent-tmp
           sudo chown -R "$AGENT_USER" target "$REPORT" /tmp/hotfix-agent-tmp
+      # The runner starts it, since the agent user can't use Docker. It's a public image with the
+      # target file's settings, so no file from the target runs here.
+      - name: Postgres for the stack
+        if: needs.prepare.outputs.stack == 'true'
+        run: node jobs/src/fix.ts db "$REPORT"
       # Outside Claude Code's sandbox, where the agent's home is read-only and pnpm can't install.
       # Same user and egress list as the agent, and no token in this step.
       - name: The target's packages, as the agent user
         run: |
           sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI \
             RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts install "$REPORT" "$GITHUB_WORKSPACE/target"
+      # Migrated, seeded and left running for the agent, which sees its edits live.
+      - name: The stack, as the agent user
+        if: needs.prepare.outputs.stack == 'true'
+        run: |
+          sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI,PLAYWRIGHT_BROWSERS_PATH \
+            RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts stack "$REPORT" "$GITHUB_WORKSPACE/target"
       # A step's env can't change RUNNER_TEMP (GitHub keeps its own), and the agent user can't use the
       # runner's, so sudo sets the agent's own temp folder for the command.
       - name: Agent, as the agent user
@@ -337,6 +357,22 @@ jobs:
         run: |
           sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI,PLAYWRIGHT_BROWSERS_PATH \
             RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts gate "$REPORT" "$GITHUB_WORKSPACE/target"
+      # The dev servers go, so the e2e image can take their ports, and so does anything else the
+      # agent left running.
+      - name: Stop the agent user
+        if: always()
+        run: sudo pkill -KILL -u "$AGENT_USER" || true
+      # The runner runs Docker, but the image runs as the agent's uid on the host network: its
+      # traffic stays on the agent's allowlist, and it writes only what the agent could.
+      - name: e2e baselines in the Playwright image
+        if: needs.prepare.outputs.stack == 'true'
+        run: node jobs/src/fix.ts e2e "$REPORT" "$GITHUB_WORKSPACE/target"
+      # git reads a checkout the agent wrote, so this runs as the agent user too.
+      - name: The changed baselines, as the agent user
+        if: needs.prepare.outputs.stack == 'true'
+        run: |
+          sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI \
+            RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts baselines "$REPORT" "$GITHUB_WORKSPACE/target"
       # checkout's post step runs git in target/ as the runner, so a core.fsmonitor the tests wrote
       # into its .git/config would run next to the token. Moved out in one rename, nothing left
       # running can race it, and the agent user can't write a new target/ into the workspace.
@@ -345,7 +381,7 @@ jobs:
         run: |
           sudo pkill -KILL -u "$AGENT_USER" || true
           [ ! -e target ] || sudo mv target "$RUNNER_TEMP/target-done"
-      - name: Screenshots and the result, through the Worker
+      - name: Screenshots, baselines and the result, through the Worker
         if: always()
         run: node jobs/src/fix.ts send "$REPORT"
 

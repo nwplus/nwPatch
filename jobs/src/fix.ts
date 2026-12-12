@@ -1,23 +1,29 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   closeSync,
-  constants,
+  copyFileSync,
   existsSync,
-  fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
-import type { Area, Target } from "@nwplus/hotfix-targets";
+import { basename, dirname, join } from "node:path";
+import type { Area, Stack, Target } from "@nwplus/hotfix-targets";
 import { baseBranch, gatePaths, siteUrl } from "@nwplus/hotfix-targets/helpers";
 import { getTarget } from "@nwplus/hotfix-targets/load";
-import { planButton, slackDecode } from "@nwplus/hotfix-targets/shared";
+import {
+  BASELINE_MAX_BYTES,
+  baselinePathOk,
+  planButton,
+  slackDecode,
+} from "@nwplus/hotfix-targets/shared";
 import { assertRunner } from "./adapters.ts";
 import { runAgent, transcriptPath } from "./agent.ts";
 import { clonePrivate, revokeToken } from "./checkout.ts";
@@ -29,6 +35,7 @@ import {
   need,
   output,
   post,
+  readPlain,
   slack,
   slackDownload,
   slug,
@@ -45,6 +52,7 @@ import {
   reportViewport,
 } from "./prompt.ts";
 import { plansOn } from "./report.ts";
+import { changedBaselines, PG_CONTAINER, postgresArgs, runE2e, startStack } from "./stack.ts";
 
 // A Slack user id, checked before it goes into an environment name.
 export const PLAN_OWNER_ID = /^U[A-Z0-9]{8,12}$/;
@@ -122,16 +130,11 @@ export function gateStep(o: {
   return { gate: result, failedChecks, patch };
 }
 
-// On a plan run the agent user owns the report folder and send reads it as the runner, so no
-// following links and no waiting on a pipe: anything but a plain file reads as missing.
-function readPlain(path: string) {
+// Not JSON reads as missing too: the parse error would quote the file into this public log.
+function plainJson<T>(dir: string, name: string) {
   try {
-    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      return fstatSync(fd).isFile() ? readFileSync(fd) : null;
-    } finally {
-      closeSync(fd);
-    }
+    const raw = readPlain(join(dir, name));
+    return raw ? (JSON.parse(String(raw)) as T) : null;
   } catch {
     return null;
   }
@@ -489,6 +492,12 @@ export function mergeForRedo(cwd: string, branch: string, base: string, fetch = 
 }
 
 const grantFile = () => join(need("RUNNER_TEMP"), "hotfix-grant");
+// The e2e step's results, where only the runner can write. Both e2e and send run as the runner.
+const e2eFolder = () => join(need("RUNNER_TEMP"), "hotfix-e2e");
+// fetch's copy of the job for the commands run as the runner (db, e2e, send), out of the agent
+// user's reach: it owns the report folder's job.json, and the target named there decides whether
+// send checks the e2e result at all.
+const jobCopy = () => join(need("RUNNER_TEMP"), "hotfix-job.json");
 const grantAuth = () => ({ authorization: `Bearer ${readFileSync(grantFile(), "utf8").trim()}` });
 
 // The fix job, which holds no secrets: trade the run's OIDC token for this ticket's grant, then
@@ -561,6 +570,7 @@ export async function fetchInputs(ticketId: string, dir: string, checkout?: stri
     text: inputs.text,
   };
   writeJson(join(dir, "job.json"), job);
+  writeJson(jobCopy(), job);
   return job;
 }
 
@@ -614,18 +624,83 @@ export async function sendShots(dir: string, job: Job) {
   });
 }
 
+type BaselineResult = {
+  baselines: { path: string; sha256: string }[];
+  baselines_ok: boolean;
+  baselines_reason: string | null;
+};
+const noBaselines = (reason: string): BaselineResult => ({
+  baselines: [],
+  baselines_ok: false,
+  baselines_reason: reason,
+});
+
+// The report folder's copy of a baseline, if it's a plain file at that very path: readPlain
+// refuses a link at the end of it, and realpath one on the way (a linked folder).
+function baselineFile(dir: string, path: string) {
+  const file = join(dir, "baselines", path);
+  try {
+    if (realpathSync(file) !== join(realpathSync(dir), "baselines", path)) return null;
+    if (lstatSync(file).size > BASELINE_MAX_BYTES) return null;
+  } catch {
+    return null;
+  }
+  return readPlain(file);
+}
+
+// The baselines the e2e step re-recorded go to the Worker for publish. e2e.json comes from the
+// runner's own e2eDir; the list and the files come from the report folder, which the agent user
+// wrote, so every file is checked here as the Worker and publish check it, before any upload.
+export async function sendBaselines(
+  dir: string,
+  stack: Stack,
+  e2eDir: string,
+): Promise<BaselineResult> {
+  const e2e = plainJson<{ ok?: unknown; reason?: unknown }>(e2eDir, "e2e.json");
+  if (!e2e) return noBaselines("the e2e run didn't finish");
+  if (e2e.ok !== true)
+    return noBaselines(typeof e2e.reason === "string" ? e2e.reason : "the e2e run didn't finish");
+  const paths = plainJson<{ paths?: unknown }>(dir, "baselines.json")?.paths;
+  if (!Array.isArray(paths)) return noBaselines("the e2e run didn't finish");
+  const max = stack.e2e.max_baselines;
+  if (paths.length > max)
+    return noBaselines(
+      `it changes ${paths.length} e2e baselines, more than the ${max} a bot PR may`,
+    );
+  const files: { path: string; body: Buffer<ArrayBuffer> }[] = [];
+  for (const path of paths) {
+    const ok = typeof path === "string" && baselinePathOk(path, stack.e2e.baselines);
+    const body = ok ? baselineFile(dir, path) : null;
+    const png = body?.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    if (!body || !png) return noBaselines("a baseline file wasn't a plain PNG");
+    files.push({ path, body });
+  }
+  const baselines: BaselineResult["baselines"] = [];
+  for (const f of files) {
+    const res = await fetch(`${need("WORKER_URL")}/grant/baselines/${f.path}`, {
+      method: "PUT",
+      headers: {
+        ...grantAuth(),
+        "content-type": "image/png",
+        "content-length": String(f.body.length),
+      },
+      body: f.body,
+    }).catch(() => null);
+    if (res?.status !== 204) return noBaselines("the baselines didn't upload");
+    baselines.push({ path: f.path, sha256: fileSha256(f.body) });
+  }
+  return { baselines, baselines_ok: true, baselines_reason: null };
+}
+
 // The hand-off to publish goes through the Worker (never a job output, which shows in public logs).
-export function fixResult(dir: string) {
-  const json = <T>(name: string) => {
-    const raw = readPlain(join(dir, name));
-    return raw ? (JSON.parse(String(raw)) as T) : null;
-  };
-  const agent = json<{
+// A target without a stack has no baselines, which is fine.
+export function fixResult(dir: string, b?: BaselineResult) {
+  const agent = plainJson<{
     ok: boolean;
     error: string | null;
     limit?: { resets: string | null } | null;
-  }>("agent.json") ?? { ok: false, error: "the agent didn't run", limit: null };
-  const gate = json<{ ok: boolean; reasons: string[] }>("gate.json") ?? {
+  }>(dir, "agent.json") ?? { ok: false, error: "the agent didn't run", limit: null };
+  const gate = plainJson<{ ok: boolean; reasons: string[] }>(dir, "gate.json") ?? {
     ok: false,
     reasons: ["the gate didn't run"],
   };
@@ -638,6 +713,7 @@ export function fixResult(dir: string) {
     agent_limit: agent.limit ?? null,
     gate_ok: gate.ok,
     gate_reasons: gate.reasons,
+    ...(b ?? { baselines: [], baselines_ok: true, baselines_reason: null }),
   };
   // The Worker takes up to 256 KB; a patch near that is far past the 64 KB gate anyway.
   return JSON.stringify(result).length < 250_000
@@ -675,14 +751,16 @@ if (import.meta.main) {
     const cloned = getTarget(job.ticket.target).private ? ", and cloned the target" : "";
     console.log(`fetched ${job.images.length} images${frame}${cloned}`);
   } else if (
-    ["agent", "gate", "send", "install"].includes(cmd ?? "") &&
+    ["agent", "gate", "send", "install", "db", "stack", "e2e", "baselines"].includes(cmd ?? "") &&
     a &&
-    (b || cmd === "send")
+    (b || cmd === "send" || cmd === "db")
   ) {
     const dir = a;
+    const runner = cmd === "db" || cmd === "e2e" || cmd === "send";
     const { job, target } = (() => {
       try {
-        const job = JSON.parse(String(readPlain(join(dir, "job.json")))) as Job;
+        const file = runner ? jobCopy() : join(dir, "job.json");
+        const job = JSON.parse(String(readPlain(file))) as Job;
         return { job, target: getTarget(job.ticket.target) };
       } catch {
         // The agent user can rewrite job.json, and an error quoting it would land in this public log.
@@ -768,18 +846,91 @@ if (import.meta.main) {
         console.error("the gate couldn't finish reading the checkout");
         process.exit(1);
       }
-    } else {
+    } else if (cmd === "send") {
       await sendShots(dir, job).catch(() => null);
+      const baselines = target.stack
+        ? await sendBaselines(dir, target.stack, e2eFolder()).catch(() =>
+            noBaselines("the e2e run didn't finish"),
+          )
+        : undefined;
       const res = await fetch(`${need("WORKER_URL")}/grant/result`, {
         method: "PUT",
         headers: { ...grantAuth(), "content-type": "application/json" },
-        body: JSON.stringify(fixResult(dir)),
+        body: JSON.stringify(fixResult(dir, baselines)),
       });
       if (!res.ok) throw new Error(`result ${res.status}`);
+    } else {
+      // A stack target's Postgres, dev servers and e2e baselines. Platform code runs in all of
+      // them but db, so these print fixed lines. The rest goes to the report folder, or for e2e
+      // to the runner's own temp folder.
+      const stack = target.stack;
+      if (!stack) throw new Error("this target has no stack");
+      const checkout = b as string;
+      if (cmd === "db") {
+        // As the runner, which can use Docker. Nothing from the target runs here. Readiness is
+        // checked over TCP: during its first setup the image runs a server on the socket alone.
+        const pg = stack.postgres;
+        const docker = (...args: string[]) =>
+          spawnSync("docker", args, {
+            stdio: "ignore",
+            timeout: 5 * 60_000,
+            killSignal: "SIGKILL",
+          }).status === 0;
+        docker(...postgresArgs(pg));
+        const tcp = ["-h", "127.0.0.1", "-p", String(pg.port)];
+        const deadline = Date.now() + 60_000;
+        while (!docker("exec", PG_CONTAINER, "pg_isready", ...tcp, "-U", pg.user, "-d", pg.db)) {
+          if (Date.now() > deadline) {
+            console.error("postgres wasn't ready in 60 s");
+            process.exit(1);
+          }
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+        console.log("postgres ready");
+      } else if (cmd === "stack") {
+        // As the agent user. A stack that's partly up still lets the agent run and say what it found.
+        const r = await startStack({ stack, checkout, reportDir: dir });
+        const step = r.failed[0]?.match(/^setup (\d+)$/)?.[1];
+        const n = Object.keys(stack.ready).length;
+        console.log(
+          step
+            ? `stack setup step ${step} failed`
+            : `stack up: ${n - r.failed.length} of ${n} answered`,
+        );
+      } else if (cmd === "e2e") {
+        // As the runner, for Docker. The image itself runs as the agent's uid.
+        const id = (flag: string) =>
+          Number(execFileSync("id", [flag, need("AGENT_USER")], { encoding: "utf8" }).trim());
+        runE2e({
+          stack,
+          checkout,
+          reportDir: dir,
+          outDir: e2eFolder(),
+          uid: id("-u"),
+          gid: id("-g"),
+        });
+      } else {
+        // As the agent user, since git reads a checkout the agent wrote. Only plain files are
+        // copied, and git's errors can name the platform's files, so this log gets a fixed line.
+        // A failure still exits 0: send finds no list and calls the e2e run unfinished.
+        try {
+          const paths = changedBaselines(checkout, stack.e2e.baselines);
+          rmSync(join(dir, "baselines"), { recursive: true, force: true });
+          for (const path of paths) {
+            if (!lstatSync(join(checkout, path)).isFile()) continue;
+            mkdirSync(dirname(join(dir, "baselines", path)), { recursive: true });
+            copyFileSync(join(checkout, path), join(dir, "baselines", path));
+          }
+          writeJson(join(dir, "baselines.json"), { paths });
+          console.log(`${paths.length} baselines changed`);
+        } catch {
+          console.error("couldn't collect the changed baselines");
+        }
+      }
     }
   } else {
     console.error(
-      "usage: fix.ts prepare <ticket> [followup ts] | read-token <ticket> | fetch <ticket> <dir> [checkout] | agent <dir> <checkout> | gate <dir> <checkout> | send <dir>",
+      "usage: fix.ts prepare <ticket> [followup ts] | read-token <ticket> | fetch <ticket> <dir> [checkout] | agent <dir> <checkout> | gate <dir> <checkout> | send <dir> | db <dir> | stack <dir> <checkout> | e2e <dir> <checkout> | baselines <dir> <checkout>",
     );
     process.exit(1);
   }
