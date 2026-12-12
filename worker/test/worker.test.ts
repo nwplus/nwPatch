@@ -1,5 +1,6 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import shipped from "../gen/targets.gen.json";
 import { createApp, drainQueue, loadPlanOwners, tick } from "../src/app.ts";
 import { designOf } from "../src/design.ts";
 import { daily, digestText } from "../src/digest.ts";
@@ -103,6 +104,18 @@ describe("entry file", () => {
     expect((await worker.fetch(api("/tickets", {}, "nope"), env as never, ctx)).status).toBe(401);
     expect((await worker.fetch(api("/tickets"), env as never, ctx)).status).toBe(200);
     await waitOnExecutionContext(ctx);
+  });
+});
+
+describe("entry file plan owners", () => {
+  it("loads connected plans from D1 for a lead of a shipped target", async () => {
+    const lead = shipped.find((t) => t.phase !== "frozen")?.slack.leads[0];
+    if (!lead) throw new Error("fixture needs a lead");
+    await store().addPlanOwner(lead, "2026-12-11T00:00:00Z");
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(api("/plans"), env as never, ctx);
+    await waitOnExecutionContext(ctx);
+    expect(((await res.json()) as { owners: string[] }).owners).toEqual([lead]);
   });
 });
 
@@ -1373,6 +1386,30 @@ describe("token reminders", () => {
     expect(posted(calls).filter((p) => !p.text.includes("digest"))).toEqual([]);
   });
 
+  it("keeps going when a post fails: the next target's digest still goes out, and the failed one retries", async () => {
+    const s = store();
+    const other = { ...target, id: "other", slack: { channels: ["C0OTHER001"], leads: [LEAD] } };
+    const mk = (tg: string, m: string) =>
+      newTicket(s, { ...base, target: tg, kind: "opinion", message_id: m, state: "routed" });
+    const first = await mk(T, "m1");
+    await mk("other", "m2");
+    const { deps, calls } = makeDeps(s);
+    deps.targets = [target, other];
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const call = deps.slack.call;
+    deps.slack = {
+      call: async (method, args) => {
+        if (method === "chat.postMessage" && args.channel === HOTFIX) throw new Error("slack down");
+        return call(method, args);
+      },
+    };
+    await daily(deps, at);
+    expect(posted(calls).map((p) => p.channel)).toEqual(["C0OTHER001"]);
+    expect((await s.getTicket(first.id))?.digested_at).toBeNull();
+    expect(err).toHaveBeenCalled();
+    err.mockRestore();
+  });
+
   it("reminds the leads before FIGMA_TOKEN is 90 days old, for targets with Figma set", async () => {
     const s = store();
     const { deps, calls, github } = makeDeps(s);
@@ -2344,11 +2381,11 @@ describe("fixes on a lead's own Claude plan", () => {
     expect(dispatched.filter((x) => x.payload.auth === "subscription")).toHaveLength(2);
   });
 
-  it("is off with an empty list", async () => {
+  it("points to /hotfix connect when nobody has connected a plan", async () => {
     const { deps, click, replies, dispatched } = await setup();
     deps.planOwners = [];
     await click(OWNER, "fix_subscription");
-    expect(replies[0]).toContain("turned off");
+    expect(replies[0]).toContain("/hotfix connect");
     expect(dispatched).toEqual([]);
   });
 
@@ -2638,6 +2675,68 @@ describe("connecting a Claude plan", () => {
     expect(await s.planOwnerRows()).toEqual([]);
   });
 
+  it("says the bot's GitHub token can't read it on a 401 or 403, names the permission, and records nothing", async () => {
+    const { s, cmd, press, github, replies } = setup();
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    github.status = 403;
+    expect((await cmd("connect")).text).toContain("Actions read");
+    await press(LEAD, "plan_check", LEAD);
+    expect(replies.at(-1)).toContain("Actions read");
+    expect(replies.at(-1)).not.toContain("Try again");
+    expect(err).toHaveBeenCalledWith(expect.stringContaining("github"), expect.anything());
+    github.status = 0;
+    github.envs[`claude-plan-${LEAD}`] = "main-only";
+    github.secretStatus = 401;
+    await press(LEAD, "plan_check", LEAD);
+    expect(replies.at(-1)).toContain("Environments read");
+    github.status = 500;
+    await press(LEAD, "plan_check", LEAD);
+    expect(replies.at(-1)).toContain("Try again");
+    expect(await s.planOwnerRows()).toEqual([]);
+    err.mockRestore();
+  });
+
+  it("tells them how to store the token without admin, and where to see a missing step", async () => {
+    const { cmd, press, replies } = setup();
+    expect(JSON.stringify((await cmd("connect")).blocks)).toContain("--no-store");
+    await press(LEAD, "plan_check", LEAD);
+    expect(replies.at(-1)).toContain("repo admin");
+    expect(replies.at(-1)).not.toContain("Mackenzie");
+  });
+
+  it("posts nothing for a TBD hotfix channel, still replies, and replies even if the post fails", async () => {
+    const { s, press, github, calls, deps, replies } = setup();
+    github.envs[`claude-plan-${LEAD}`] = "main-only";
+    github.secrets[SECRET] = "2026-12-11T00:00:00Z";
+    deps.targets = [{ ...target, slack: { channels: ["CHANNEL_ID_TBD"], leads: [LEAD] } }];
+    await press(LEAD, "plan_check", LEAD);
+    expect(replies.at(-1)).toContain("Connected.");
+    expect(calls.filter((c) => c.method === "chat.postMessage")).toEqual([]);
+    await s.removePlanOwner(LEAD);
+    deps.targets = [target];
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const call = deps.slack.call;
+    deps.slack = {
+      call: async (method, args) => {
+        if (method === "chat.postMessage") throw new Error("slack down");
+        return call(method, args);
+      },
+    };
+    await press(LEAD, "plan_check", LEAD);
+    expect(replies.at(-1)).toContain("Connected.");
+    err.mockRestore();
+  });
+
+  it("says a plan wasn't connected on a second Disconnect press, and to revoke it in Claude settings", async () => {
+    const { s, press, replies } = setup();
+    await s.addPlanOwner(MEMBER, "2026-12-11T00:00:00Z");
+    await press(MEMBER, "plan_disconnect", MEMBER);
+    expect(replies.at(-1)).toContain("Claude settings");
+    await press(MEMBER, "plan_disconnect", MEMBER);
+    expect(replies.at(-1)).toContain("wasn't connected");
+    expect(replies.at(-1)).not.toContain("gh secret delete");
+  });
+
   it("lets a lead disconnect any plan and anyone else only their own, with the gh line to delete the token", async () => {
     const { s, cmd, press, replies } = setup();
     await s.addPlanOwner(LEAD, "2026-12-11T00:00:00Z");
@@ -2707,6 +2806,17 @@ describe("Figma settings from Slack", () => {
     });
   });
 
+  it("doesn't throw on a stored null", async () => {
+    const t = withThread("TBD");
+    const { s, deps } = setup(t);
+    await s.setSetting(key, "null");
+    expect(await designOf(deps, t, t.areas[0] as typeof site)).toEqual({
+      file: null,
+      page: null,
+      thread: null,
+    });
+  });
+
   it("saves the Figma file and page from a link, keeping the key's case", async () => {
     const { s, cmd } = setup();
     await cmd(`figma ${LINK}`);
@@ -2750,6 +2860,95 @@ describe("Figma settings from Slack", () => {
     expect(dispatched.filter((x) => x.type === "frames")).toEqual([
       { type: "frames", payload: { target: T, force: false } },
     ]);
+  });
+
+  it("tells them how to make a Figma token when FIGMA_TOKEN isn't set", async () => {
+    const { cmd } = setup();
+    const text = await cmd(`figma ${LINK}`);
+    for (const part of ["Personal access tokens", "file_content:read", "file_metadata:read"])
+      expect(text).toContain(part);
+  });
+
+  it("names the Secrets read permission when GitHub refuses the FIGMA_TOKEN check", async () => {
+    const { cmd, github, saved } = setup();
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    github.status = 403;
+    const text = await cmd(`figma ${LINK}`);
+    expect(text).toContain("Secrets read");
+    expect(await saved()).toMatchObject({ file: "AbC123" });
+    expect(err).toHaveBeenCalled();
+    err.mockRestore();
+  });
+
+  it("refuses a node-id the target file wouldn't accept, and saves nothing", async () => {
+    const { s, cmd } = setup();
+    expect(await cmd("figma https://www.figma.com/design/AbC123/Site?node-id=12-34!")).toContain(
+      "isn't a link to a Figma page",
+    );
+    expect(await s.getSetting(key)).toBeNull();
+  });
+
+  it("reads nothing from GitHub for a bad link", async () => {
+    const { cmd, deps } = setup();
+    let reads = 0;
+    deps.github.secretUpdatedAt = async () => {
+      reads++;
+      return null;
+    };
+    await cmd("figma https://example.com/x");
+    expect(reads).toBe(0);
+  });
+
+  it("answers before the dispatch finishes, and still dispatches", async () => {
+    const { app, deps, github, dispatched, settle } = setup();
+    github.secrets.FIGMA_TOKEN = "2026-11-01T00:00:00Z";
+    let release = () => {};
+    deps.dispatch = async (type, payload) => {
+      await new Promise<void>((r) => {
+        release = r;
+      });
+      dispatched.push({ type, payload });
+    };
+    const res = await app.fetch(
+      await slackRequest(
+        "/slack/commands",
+        new URLSearchParams({
+          text: `figma ${LINK}`,
+          user_id: LEAD,
+          channel_id: HOTFIX,
+        }).toString(),
+      ),
+    );
+    expect(((await res.json()) as { text: string }).text).toContain("Refreshing");
+    expect(dispatched).toEqual([]);
+    release();
+    await settle();
+    expect(dispatched.filter((x) => x.type === "frames")).toHaveLength(1);
+  });
+
+  it("frees the hourly lease when the dispatch fails, so the next save dispatches", async () => {
+    const { cmd, deps, github, dispatched } = setup();
+    github.secrets.FIGMA_TOKEN = "2026-11-01T00:00:00Z";
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const ok = deps.dispatch;
+    deps.dispatch = async () => {
+      throw new Error("dispatch frames: 500");
+    };
+    await cmd(`figma ${LINK}`);
+    deps.dispatch = ok;
+    expect(await cmd(`figma ${LINK}`)).toContain("Refreshing");
+    expect(dispatched.filter((x) => x.type === "frames")).toHaveLength(1);
+    err.mockRestore();
+  });
+
+  it("forces a render when the saved page changes, even inside the hour", async () => {
+    const { cmd, github, dispatched } = setup();
+    github.secrets.FIGMA_TOKEN = "2026-11-01T00:00:00Z";
+    const frames = () => dispatched.filter((x) => x.type === "frames").map((x) => x.payload.force);
+    await cmd(`figma ${LINK}`);
+    await cmd("figma https://www.figma.com/design/AbC123/Site?node-id=56-78");
+    expect(frames()).toHaveLength(2);
+    expect(frames()[1]).toBe(true);
   });
 
   it("still saves the link when GitHub can't be read, and says the token check failed", async () => {

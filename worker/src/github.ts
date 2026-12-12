@@ -92,6 +92,15 @@ export function dispatcher(env: GithubEnv, store: Store, fetcher: typeof fetch =
   };
 }
 
+// Carries the HTTP status, so a missing permission (401, 403) can be told apart from an outage.
+export class GithubError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
 export type EnvironmentState = "missing" | "open" | "main-only";
 
 export type GithubReads = {
@@ -112,7 +121,7 @@ export function githubReads(
       `/repos/${env.BOT_REPO}${path}`,
     );
     if (res.status === 404) return null;
-    if (!res.ok) throw new Error(`github ${path}: ${res.status}`);
+    if (!res.ok) throw new GithubError(res.status, `github ${path}: ${res.status}`);
     return res.json();
   };
   return {

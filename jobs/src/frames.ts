@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { Area, Target } from "@nwplus/hotfix-targets";
 import { siteUrl } from "@nwplus/hotfix-targets/helpers";
 import { getTarget } from "@nwplus/hotfix-targets/load";
-import { slackDecode } from "@nwplus/hotfix-targets/shared";
+import { firstSet, slackDecode } from "@nwplus/hotfix-targets/shared";
 import { PNG } from "pngjs";
 import { bandRows, crop, readPng, writePng } from "./frame.ts";
 import { api, readJson, slack, slackDownload, slackUpload, slug, writeJson } from "./lib.ts";
@@ -247,15 +247,18 @@ export type PackConfig = {
 // What a lead saved from Slack wins over the target file, and TBD there means not set up yet.
 export async function packConfig(target: Target, area: Area): Promise<PackConfig> {
   const design = area.design;
-  const saved =
-    (await api<{ file?: string; page?: string; thread?: string }>(
-      `/settings/design:${target.id}:${area.id}`,
-    )) ?? {};
-  const set = (v?: string) => (v && !v.endsWith("TBD") ? v : "");
+  // A Worker that can't answer (say it's mid-deploy) shouldn't fail the job: use the target file.
+  type Saved = { file?: string; page?: string; thread?: string };
+  const saved: Saved = await api<Saved>(`/settings/design:${target.id}:${area.id}`)
+    .then((v) => v ?? {})
+    .catch((e: unknown) => {
+      console.error("design settings:", e instanceof Error ? e.message : "error");
+      return {};
+    });
   const channel = target.slack.channels[0] ?? "";
-  const thread = set(saved.thread) || set(design?.frame_pack.slack_thread);
-  const file = set(saved.file) || set(design?.figma?.file);
-  const page = set(saved.page) || set(design?.figma?.page);
+  const thread = firstSet(saved.thread, design?.frame_pack.slack_thread) ?? "";
+  const file = firstSet(saved.file, design?.figma?.file) ?? "";
+  const page = firstSet(saved.page, design?.figma?.page) ?? "";
   return {
     ready: !!(channel && thread && !channel.endsWith("TBD")),
     channel,

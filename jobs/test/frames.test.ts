@@ -347,6 +347,23 @@ describe("Figma settings saved in the Worker", () => {
     expect(await packConfig(target, tbd)).toMatchObject({ ready: false, figma: null });
   });
 
+  it("falls back to the target file when the Worker's settings read fails", async () => {
+    worker(new Response(null, { status: 403 }));
+    const filled = {
+      ...tbd,
+      design: {
+        ...tbd.design,
+        frame_pack: { ...tbd.design.frame_pack, slack_thread: "9.9" },
+        figma: { file: "FILE1", page: "1:2" },
+      },
+    };
+    expect(await packConfig(target, filled)).toMatchObject({
+      ready: true,
+      thread: "9.9",
+      figma: { file: "FILE1", page: "1:2" },
+    });
+  });
+
   it("says the Figma token stopped working on a 401 or 403, with the gh line", () => {
     expect(staleNote("figma 403", "nwplus/nwPatch")).toContain(
       "gh secret set FIGMA_TOKEN --repo nwplus/nwPatch",

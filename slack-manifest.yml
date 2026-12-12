@@ -22,7 +22,7 @@ features:
   slash_commands:
     - command: /hotfix
       url: https://WORKER_HOST/slack/commands
-      description: Tickets, spend, frames, pause and resume
+      description: Tickets, spend, frames, pause and resume, connect a Claude plan, Figma setup
       usage_hint: status | frames | frames refresh | pause | resume | connect | disconnect | figma
       should_escape: false
 oauth_config:

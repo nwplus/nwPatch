@@ -1,5 +1,5 @@
 import type { Target } from "@nwplus/hotfix-targets";
-import { isLead } from "@nwplus/hotfix-targets/helpers";
+import { leadChannel } from "@nwplus/hotfix-targets/helpers";
 import { slackText } from "@nwplus/hotfix-targets/shared";
 import type { Deps } from "./app.ts";
 import { designOf } from "./design.ts";
@@ -52,10 +52,21 @@ async function secretAge(d: Deps, now: Date, secret: string, env?: string) {
   try {
     const at = await d.github.secretUpdatedAt(secret, env);
     return at ? daysSince(at, now) : null;
-  } catch {
+  } catch (e) {
+    console.error("github read:", e instanceof Error ? e.message : "error");
     return null;
   }
 }
+
+// A post that fails shouldn't stop the other targets' digests.
+const post = (d: Deps, channel: string, text: string) =>
+  d.slack.call("chat.postMessage", { channel, text }).then(
+    () => true,
+    (e: unknown) => {
+      console.error("digest post:", e instanceof Error ? e.message : "error");
+      return false;
+    },
+  );
 
 async function figmaDue(d: Deps, t: Target, now: Date) {
   const designs = await Promise.all(t.areas.filter((a) => a.design).map((a) => designOf(d, t, a)));
@@ -66,15 +77,15 @@ async function figmaDue(d: Deps, t: Target, now: Date) {
 
 async function planReminders(d: Deps, now: Date) {
   for (const user of d.planOwners) {
-    const t = d.targets.find((x) => x.phase !== "frozen" && isLead(x, user));
-    const channel = t?.slack.channels.find((c) => !c.endsWith("TBD"));
+    const channel = leadChannel(d.targets, user);
     if (!channel) continue;
     const age = await secretAge(d, now, "CLAUDE_CODE_OAUTH_TOKEN", `claude-plan-${user}`);
     if (age !== 351 && age !== 358 && age !== 364) continue;
-    await d.slack.call("chat.postMessage", {
+    await post(
+      d,
       channel,
-      text: `<@${user}> your Claude plan token is nearly a year old and will stop working. Run \`/hotfix connect\` again to renew it.`,
-    });
+      `<@${user}> your Claude plan token is nearly a year old and will stop working. Run \`/hotfix connect\` again to renew it.`,
+    );
   }
 }
 
@@ -87,17 +98,20 @@ export async function daily(d: Deps, now = new Date()) {
 
     if (await figmaDue(d, t, now)) {
       for (const channel of channels)
-        await d.slack.call("chat.postMessage", {
+        await post(
+          d,
           channel,
-          text: `${t.slack.leads.map((l) => `<@${l}>`).join(" ")} the Figma token for ${t.name} is nearly 90 days old. Run \`gh secret set FIGMA_TOKEN --repo ${d.oidc.repo}\` with a new one.`,
-        });
+          `${t.slack.leads.map((l) => `<@${l}>`).join(" ")} the Figma token for ${t.name} is nearly 90 days old. Run \`gh secret set FIGMA_TOKEN --repo ${d.oidc.repo}\` with a new one.`,
+        );
     }
 
     const open = await d.store.listTickets({ target: t.id, open: true });
     const digest = digestText(t, open, !!d.secrets.anthropic);
     if (!digest) continue;
-    for (const channel of channels)
-      await d.slack.call("chat.postMessage", { channel, text: digest.text });
+    // Tickets stay undigested after a failed post, so tomorrow's digest has them again.
+    let sent = true;
+    for (const channel of channels) sent = (await post(d, channel, digest.text)) && sent;
+    if (!sent) continue;
     const at = now.toISOString();
     for (const id of digest.digested) await d.store.updateTicket(id, { digested_at: at });
   }

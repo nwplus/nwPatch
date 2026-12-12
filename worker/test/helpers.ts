@@ -1,7 +1,7 @@
 import type { Target } from "@nwplus/hotfix-targets";
 import shipped from "../gen/targets.gen.json";
 import type { Deps } from "../src/app.ts";
-import type { EnvironmentState } from "../src/github.ts";
+import { type EnvironmentState, GithubError } from "../src/github.ts";
 import type { Slack } from "../src/slack.ts";
 import type { NewTicket, Store } from "../src/store.ts";
 
@@ -68,6 +68,14 @@ export function makeDeps(store: Store, opts: { slowMs?: number } = {}) {
     envs: {} as Record<string, EnvironmentState>,
     secrets: {} as Record<string, string>,
     fail: false,
+    // Set to make reads throw a GithubError with this status (secretStatus: secret reads only).
+    status: 0,
+    secretStatus: 0,
+  };
+  const guard = (secret = false) => {
+    const status = github.status || (secret ? github.secretStatus : 0);
+    if (status) throw new GithubError(status, `github: ${status}`);
+    if (github.fail) throw new Error("github down");
   };
   const pending: Promise<unknown>[] = [];
   const deps: Deps = {
@@ -78,11 +86,11 @@ export function makeDeps(store: Store, opts: { slowMs?: number } = {}) {
     },
     github: {
       environment: async (n) => {
-        if (github.fail) throw new Error("github down");
+        guard();
         return github.envs[n] ?? "missing";
       },
       secretUpdatedAt: async (s, e) => {
-        if (github.fail) throw new Error("github down");
+        guard(true);
         return github.secrets[e ? `${e}/${s}` : s] ?? null;
       },
     },

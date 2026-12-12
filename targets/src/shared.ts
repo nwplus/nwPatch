@@ -191,3 +191,7 @@ export function parseFigmaLink(url: string): FigmaLink | null {
   const node = u.searchParams.get("node-id");
   return { file: m[2] ?? (m[1] as string), node: node ? node.replace(/-/g, ":") : null };
 }
+
+// Saved-over-file merges use this: the first value that's set, where empty or TBD means not yet.
+export const firstSet = (...vs: (string | null | undefined)[]) =>
+  vs.find((v) => v && !v.endsWith("TBD")) ?? null;

@@ -1,5 +1,11 @@
 import type { Target } from "@nwplus/hotfix-targets";
-import { activeLead, fixesOff, isLead, targetForChannel } from "@nwplus/hotfix-targets/helpers";
+import {
+  activeLead,
+  fixesOff,
+  isLead,
+  leadChannel,
+  targetForChannel,
+} from "@nwplus/hotfix-targets/helpers";
 import {
   canMove,
   isState,
@@ -12,7 +18,7 @@ import {
 import { Hono } from "hono";
 import { designOf } from "./design.ts";
 import { daily } from "./digest.ts";
-import type { Dispatch, GithubReads } from "./github.ts";
+import { type Dispatch, type EnvironmentState, GithubError, type GithubReads } from "./github.ts";
 import { grantRoutes, type OidcConfig, type ProxyConfig } from "./grants.ts";
 import { isMember, type Slack, safeEqual, verifyGithub, verifySlack } from "./slack.ts";
 import {
@@ -541,7 +547,9 @@ async function onPlanButton(
   if (!t || !target) return reply("That ticket is gone.");
   if (!OPEN_STATES.includes(t.state)) return reply(alreadyDone(t));
   if (fixesOff(target, t.area)) return reply(FIXES_OFF);
-  if (!d.planOwners.length) return reply("Fixing on a Claude plan is turned off.");
+  if (!d.planOwners.length) {
+    return reply("Nobody has connected a Claude plan yet. A lead can run `/hotfix connect`.");
+  }
   // Only ever the presser's own plan: no pooling, and no fallback to anyone else's.
   if (!d.planOwners.includes(p.user.id)) {
     return reply("Connect your Claude plan first: run `/hotfix connect`.");
@@ -617,7 +625,15 @@ async function onPlanButton(
 
 const TRY_AGAIN = "GitHub didn't answer, so I can't check. Try again in a minute.";
 const SEE_LINE =
-  "If you're sure you did it, the bot's GitHub token may not be able to see it. Tell Mackenzie.";
+  "If you're sure you did it, the bot's GitHub token may not be able to see it. Ask a repo admin to check it.";
+const unreadable = (e: unknown) =>
+  e instanceof GithubError && (e.status === 401 || e.status === 403);
+// Logs the failure (message only), and tells a missing permission from an outage.
+function githubFailed(e: unknown, what: string, permission: string) {
+  console.error("github:", e instanceof Error ? e.message : "error");
+  if (!unreadable(e)) return TRY_AGAIN;
+  return `The bot's GitHub token can't read ${what}. A repo admin needs to give it ${permission} read permission.`;
+}
 const planEnv = (user: string) => `claude-plan-${user}`;
 const deleteLine = (d: Deps, user: string) =>
   `gh secret delete CLAUDE_CODE_OAUTH_TOKEN --env ${planEnv(user)} --repo ${d.oidc.repo}`;
@@ -630,8 +646,12 @@ async function connect(d: Deps, user: string): Promise<string | Reply> {
   if (!activeLead(d.targets, user)) return "Only leads can connect a plan.";
   const repo = d.oidc.repo;
   const env = planEnv(user);
-  const state = await d.github.environment(env).catch(() => null);
-  if (!state) return TRY_AGAIN;
+  let state: EnvironmentState;
+  try {
+    state = await d.github.environment(env);
+  } catch (e) {
+    return githubFailed(e, "environments", "Actions");
+  }
   const steps: object[] = [
     section("*Step 1.* Make a token on your Claude plan, then copy it:\n```claude setup-token```"),
   ];
@@ -644,7 +664,7 @@ async function connect(d: Deps, user: string): Promise<string | Reply> {
   }
   steps.push(
     section(
-      `*Step 3.* Store it. \`gh\` asks for the token, so it never goes in Slack:\n\`\`\`gh secret set CLAUDE_CODE_OAUTH_TOKEN --env ${env} --repo ${repo}\`\`\``,
+      `*Step 3.* Store it. \`gh\` asks for the token, so it never goes in Slack:\n\`\`\`gh secret set CLAUDE_CODE_OAUTH_TOKEN --env ${env} --repo ${repo}\`\`\`\nStoring an environment secret needs admin on the repo. Without admin, run the same command with \`--no-store\` and send the value it prints to an admin, or use the environment's settings page on GitHub.`,
     ),
     { type: "actions", elements: [button("Check", "plan_check", user)] },
   );
@@ -670,28 +690,29 @@ function disconnect(
 async function onPlanCheck(d: Deps, user: string, reply: (text: string) => Promise<unknown>) {
   if (!activeLead(d.targets, user)) return reply("Only leads can connect a plan.");
   const env = planEnv(user);
-  let state: Awaited<ReturnType<Deps["github"]["environment"]>>;
+  let state: EnvironmentState;
   let updated: string | null = null;
   try {
     state = await d.github.environment(env);
+  } catch (e) {
+    return reply(githubFailed(e, "environments", "Actions"));
+  }
+  try {
     if (state === "main-only")
       updated = await d.github.secretUpdatedAt("CLAUDE_CODE_OAUTH_TOKEN", env);
-  } catch {
-    return reply(TRY_AGAIN);
+  } catch (e) {
+    return reply(githubFailed(e, "environment secrets", "Environments"));
   }
   if (state === "missing") return reply(`Step 2 isn't done: ${env} doesn't exist. ${SEE_LINE}`);
   if (state === "open") return reply(`Step 2 isn't done: ${env} isn't limited to \`main\`.`);
   if (!updated) return reply(`Step 3 isn't done: no token in ${env}. ${SEE_LINE}`);
-  if (await d.store.addPlanOwner(user, updated)) {
-    const t = d.targets.find((x) => x.phase !== "frozen" && isLead(x, user));
-    const channel = t?.slack.channels[0];
-    if (channel)
-      await d.slack.call("chat.postMessage", {
-        channel,
-        text: `<@${user}> connected their Claude plan.`,
-      });
-  }
-  return reply("Connected. Your plan can now run fixes when you press its button.");
+  const isNew = await d.store.addPlanOwner(user, updated);
+  await reply("Connected. Your plan can now run fixes when you press its button.");
+  const channel = isNew && leadChannel(d.targets, user);
+  if (channel)
+    await d.slack
+      .call("chat.postMessage", { channel, text: `<@${user}> connected their Claude plan.` })
+      .catch((e: unknown) => console.error("plan post:", e instanceof Error ? e.message : "error"));
 }
 
 async function onPlanDisconnect(
@@ -702,9 +723,9 @@ async function onPlanDisconnect(
 ) {
   if (owner !== user && !activeLead(d.targets, user))
     return reply("Only leads can disconnect someone else's plan.");
-  await d.store.removePlanOwner(owner);
+  if (!(await d.store.removePlanOwner(owner))) return reply(`<@${owner}>'s plan wasn't connected.`);
   return reply(
-    `Disconnected <@${owner}>. To delete the token too, run:\n\`\`\`${deleteLine(d, owner)}\`\`\``,
+    `Disconnected <@${owner}>. To delete the token too, run:\n\`\`\`${deleteLine(d, owner)}\`\`\`\nAnd revoke the token in your Claude settings.`,
   );
 }
 
@@ -825,10 +846,18 @@ async function resume(d: Deps, target: Target) {
 }
 
 // At most one refresh run an hour, however it was asked for.
-async function requestRefresh(d: Deps, t: Target): Promise<boolean> {
-  if (!(await d.store.lease(`frames_dispatch:${t.id}`, Date.now() + 3_600_000, Date.now())))
-    return false;
-  await d.dispatch("frames", { target: t.id, force: false });
+// The lease is taken here so the answer is right, the dispatch is deferred so Slack gets it in time.
+// force skips an unexpired lease: a changed page can't wait an hour for its render.
+async function requestRefresh(d: Deps, t: Target, force = false): Promise<boolean> {
+  const key = `frames_dispatch:${t.id}`;
+  if (force) await d.store.deleteSetting(key);
+  if (!(await d.store.lease(key, Date.now() + 3_600_000, Date.now()))) return false;
+  d.defer(
+    d.dispatch("frames", { target: t.id, force }).catch(async (e: unknown) => {
+      console.error("frames dispatch:", e instanceof Error ? e.message : "error");
+      await d.store.deleteSetting(key);
+    }),
+  );
   return true;
 }
 
@@ -854,12 +883,19 @@ async function figma(
     return `Which area? Try \`/hotfix figma <area> <link>\` with one of: ${areas.map((a) => a.id).join(", ")}.`;
 
   let tokenAt: string | null | undefined;
-  try {
-    tokenAt = await d.github.secretUpdatedAt("FIGMA_TOKEN");
-  } catch {}
-  const setToken = `Run \`gh secret set FIGMA_TOKEN --repo ${d.oidc.repo}\` with a Figma token that can read the file.`;
+  let noRead = false;
+  const readToken = async () => {
+    try {
+      tokenAt = await d.github.secretUpdatedAt("FIGMA_TOKEN");
+    } catch (e) {
+      console.error("github:", e instanceof Error ? e.message : "error");
+      noRead = unreadable(e);
+    }
+  };
+  const setToken = `Make a Figma token on a club Figma account: Settings, Security, Personal access tokens, with \`file_content:read\` and \`file_metadata:read\` and the longest expiry. Then run \`gh secret set FIGMA_TOKEN --repo ${d.oidc.repo}\` and paste it.`;
 
   if (!arg) {
+    await readToken();
     const x = await designOf(d, own, area);
     const token =
       tokenAt === undefined
@@ -871,8 +907,9 @@ async function figma(
   }
 
   const link = parseFigmaLink(arg);
-  if (!link?.node)
+  if (!link?.node || !/^[A-Za-z0-9_:-]+$/.test(link.node))
     return "That isn't a link to a Figma page. Copy the link to the page from Figma.";
+  await readToken();
   const key = `design:${own.id}:${area.id}`;
   const before = await designOf(d, own, area);
   let thread = before.thread;
@@ -887,10 +924,14 @@ async function figma(
   }
   await d.store.setSetting(key, JSON.stringify({ file: link.file, page: link.node, thread }));
   const saved = `Saved ${area.id}: file ${link.file}, page ${link.node}.`;
+  if (noRead)
+    return `${saved} The bot's GitHub token can't read secrets, so I can't check FIGMA_TOKEN. A repo admin needs to give it Secrets read permission.`;
   if (tokenAt === undefined)
     return `${saved} Couldn't check FIGMA_TOKEN, so no refresh yet. Try again in a bit.`;
   if (!tokenAt) return `${saved} ${setToken}`;
-  return (await requestRefresh(d, own))
+  // A different file or page isn't re-rendered unless forced: the render check goes by the file's version.
+  const changed = before.file !== link.file || before.page !== link.node;
+  return (await requestRefresh(d, own, changed))
     ? `${saved} Refreshing the frame pack.`
     : `${saved} The frame pack was refreshed in the last hour.`;
 }

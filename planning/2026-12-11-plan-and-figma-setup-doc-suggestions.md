@@ -6,12 +6,12 @@ Detector scores (one pass, ZeroGPT, pieces of 60+ words; "flagged" lines not rew
 - setup step 3: 100% (154 words, rescored after fix round 1)
 - setup step 7: 0% (76 words)
 - setup step 9: 100% (170 words, includes the old bullet text kept as is)
-- setup step 12 connect: 100% (322 words, rescored after fix)
-- setup step 12 disconnect: 100% (71 words)
+- setup step 12 connect: 100% (325 words, rescored after the final fixes)
+- setup step 12 disconnect: 73.8% (84 words, rescored after the final fixes)
 - runbook Figma line: 100% (62 words)
 - runbook plan token line: 100% (71 words)
 - add-a-target design bullet: 100% (59 words, scored anyway)
-- under 60 words, not scored: setup step 12 plan-only line, setup step 8 line
+- under 60 words, not scored: setup step 12 plan-only line
 
 ZeroGPT flags your own posts now too (voice profile 2026-11-27), so these numbers are a calibration only.
 
@@ -40,9 +40,6 @@ with:
 ```
 In `targets/nwhacks-2027.yaml`: the hotfix channel's id and the leads' member ids (`slack.channels`, `slack.leads`; include the directors), the content owner (`content.owner`), and designers who may add frames (`frame_pack.uploaders`). The Figma file and page are set from Slack (step 9), so there's nothing to fill in for them here. `figma.file`, `figma.page` and `frame_pack.slack_thread` still work as a fallback when nothing is saved from Slack, but there is no `token_expires` any more. Leave `pr_gate: none` for now (step 10).
 ```
-
-### Step 8 (line 87)
-Optional, the line still reads fine ("`FIGMA_TOKEN` if you have one"). Only change if you want it to point at the new way. Replace `FIGMA_TOKEN` if you have one with `FIGMA_TOKEN` if you have one (step 3 has the `gh secret set` line).
 
 ### Step 9 (line 104 to 109)
 Replace:
@@ -76,7 +73,7 @@ Replace the numbered list and the paragraph after it, from "1. The lead runs `cl
    - Setting an environment secret needs admin on the repo, so a lead who isn't an admin (everyone but the owner, while the repo is under a personal account) runs the same command with `--no-store`. It encrypts the token on their machine with the environment's public key, which anyone with read access can fetch, and prints only the result. They send that to an admin, who stores it with `gh api -X PUT repos/<owner>/nwPatch/environments/claude-plan-<id>/secrets/CLAUDE_CODE_OAUTH_TOKEN -f encrypted_value=<value> -f key_id=<the key_id from the same environment's secrets/public-key>`. Only GitHub can decrypt it. Encrypt for that environment: GitHub refuses a value encrypted with the repo's own key (422).
 5. They press Check. It confirms the environment and the secret, records them as a plan owner, and posts "<@lead> connected their Claude plan." in the hotfix channel. No `wrangler.toml` edit and no redeploy.
 
-A lead who hasn't connected a plan and presses the button gets a short note pointing here. The environment is named only from the presser's id that `prepare` gets back from the Worker, after the id is checked against `^U[A-Z0-9]{8,12}$`; `prepare` refuses the run if the presser hasn't connected a plan (Check hasn't recorded them), since GitHub would otherwise create an empty environment for a name it doesn't know.
+A lead who hasn't connected a plan and presses the button gets a short note saying to run `/hotfix connect`. The environment is named only from the presser's id that `prepare` gets back from the Worker, after the id is checked against `^U[A-Z0-9]{8,12}$`; `prepare` refuses the run if the presser hasn't connected a plan (Check hasn't recorded them), since GitHub would otherwise create an empty environment for a name it doesn't know.
 ```
 The old text is:
 ```
@@ -91,6 +88,12 @@ A lead who hasn't connected a plan and presses the button gets a short note poin
 ```
 The `--no-store` route and the id-check paragraph are kept, reworded for `/hotfix connect`. Old text for reference is the block above.
 
+### Step 12, closing paragraph (line 159)
+Replace `rotate your token after launch week, or straight away` with `rotate your token when the yearly reminder says to, or straight away`. Full sentence after the change:
+```
+So read the report before you press, and rotate your token when the yearly reminder says to, or straight away if a report looks crafted (instructions aimed at the bot, odd links, a key pasted in). The API path keeps no credential on the VM at all, which is why it stays the default.
+```
+
 ### Step 12, "Disconnect a plan" (line 147)
 Replace:
 ```
@@ -98,7 +101,7 @@ Remove their id from `PLAN_OWNERS` and redeploy the Worker, then delete their `c
 ```
 with:
 ```
-`/hotfix disconnect` lists the plans you may disconnect (a lead sees all of them, anyone else only their own), each with a Disconnect button. It removes the bot's record and replies with `gh secret delete CLAUDE_CODE_OAUTH_TOKEN --env claude-plan-<id> --repo nwplus/nwPatch` and a reminder to revoke the token in Claude's settings. To offboard someone, take them off `leads` in the target file first (their plan buttons stop at once), then disconnect them.
+`/hotfix disconnect` lists the plans you may disconnect (a lead sees all of them, anyone else only their own), each with a Disconnect button. It removes the bot's record and replies with `gh secret delete CLAUDE_CODE_OAUTH_TOKEN --env claude-plan-<id> --repo nwplus/nwPatch` and a reminder to revoke the token in Claude's settings. To offboard someone, disconnect them first, since that takes effect at once. Taking them off `leads` in the target file only takes effect after the Worker redeploys, because the targets are bundled into it.
 ```
 
 ## docs/runbook.md

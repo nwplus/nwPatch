@@ -1,4 +1,5 @@
 import type { Area, Target } from "@nwplus/hotfix-targets";
+import { firstSet } from "@nwplus/hotfix-targets/shared";
 import type { Deps } from "./app.ts";
 
 export type Design = { file: string | null; page: string | null; thread: string | null };
@@ -7,12 +8,11 @@ export type Design = { file: string | null; page: string | null; thread: string 
 export async function designOf(d: Deps, t: Target, area: Area): Promise<Design> {
   let saved: Partial<Design> = {};
   try {
-    saved = JSON.parse((await d.store.getSetting(`design:${t.id}:${area.id}`)) ?? "{}");
+    saved = JSON.parse((await d.store.getSetting(`design:${t.id}:${area.id}`)) ?? "{}") ?? {};
   } catch {}
-  const set = (v?: string | null) => (v && !v.endsWith("TBD") ? v : null);
   return {
-    file: set(saved.file) ?? set(area.design?.figma?.file),
-    page: set(saved.page) ?? set(area.design?.figma?.page),
-    thread: set(saved.thread) ?? set(area.design?.frame_pack.slack_thread),
+    file: firstSet(saved.file, area.design?.figma?.file),
+    page: firstSet(saved.page, area.design?.figma?.page),
+    thread: firstSet(saved.thread, area.design?.frame_pack.slack_thread),
   };
 }
