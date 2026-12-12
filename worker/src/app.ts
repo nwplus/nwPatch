@@ -831,7 +831,7 @@ export async function designOf(d: Deps, t: Target, area: Area): Promise<Design> 
   try {
     saved = JSON.parse((await d.store.getSetting(`design:${t.id}:${area.id}`)) ?? "{}");
   } catch {}
-  const set = (v?: string | null) => (v && v !== "TBD" ? v : null);
+  const set = (v?: string | null) => (v && !v.endsWith("TBD") ? v : null);
   return {
     file: set(saved.file) ?? set(area.design?.figma?.file),
     page: set(saved.page) ?? set(area.design?.figma?.page),

@@ -1,6 +1,7 @@
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getTarget } from "@nwplus/hotfix-targets/load";
 import { parseFigmaLink } from "@nwplus/hotfix-targets/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { bandRows } from "../src/frame.ts";
@@ -9,9 +10,11 @@ import {
   indexPack,
   labelFor,
   type PackFile,
+  packConfig,
   pickFrame,
   refresh,
   slackPack,
+  staleNote,
 } from "../src/frames.ts";
 
 const file = (name: string, created: number, width: number, height: number): PackFile => ({
@@ -281,7 +284,10 @@ describe("frame pack from Slack", () => {
 
   it("finds frames for design items only, since only the design check reads them", async () => {
     process.env.SLACK_BOT_TOKEN = "xoxb-test";
+    process.env.WORKER_URL = "https://worker.test";
+    process.env.HOTFIX_API_SECRET = "secret";
     vi.stubGlobal("fetch", async (url: string) => {
+      if (url.includes("/api/settings/design:")) return new Response(null, { status: 404 });
       if (url.endsWith("auth.test")) return Response.json({ ok: true, user_id: "UBOT" });
       return Response.json({ ok: true, messages: [] });
     });
@@ -302,5 +308,50 @@ describe("frame pack from Slack", () => {
     expect(JSON.parse(readFileSync(join(dir, "frames.json"), "utf8"))).toEqual({
       1: { frame: null, reason: "no phone frame for faq" },
     });
+  });
+});
+
+describe("Figma settings saved in the Worker", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const target = getTarget("nwhacks-2027");
+  const area = target.areas[0];
+  if (!area?.design) throw new Error("fixture needs a design area");
+  const tbd = {
+    ...area,
+    design: {
+      ...area.design,
+      frame_pack: { ...area.design.frame_pack, slack_thread: "TBD" },
+      figma: { file: "FIGMA_FILE_KEY_TBD", page: "PAGE_TBD", token_expires: "TBD" },
+    },
+  };
+  const worker = (reply: Response) => {
+    process.env.WORKER_URL = "https://worker.test";
+    process.env.HOTFIX_API_SECRET = "secret";
+    vi.stubGlobal("fetch", async (url: string) => {
+      expect(url).toBe(`https://worker.test/api/settings/design:${target.id}:${area.id}`);
+      return reply;
+    });
+  };
+
+  it("takes the Figma file, page and thread saved in the Worker over the target file", async () => {
+    worker(Response.json({ file: "F1", page: "1:2", thread: "111.222" }));
+    expect(await packConfig(target, tbd)).toMatchObject({
+      ready: true,
+      thread: "111.222",
+      figma: { file: "F1", page: "1:2" },
+    });
+  });
+
+  it("falls back to the target file when nothing's saved, with TBD as unset", async () => {
+    worker(new Response(null, { status: 404 }));
+    expect(await packConfig(target, tbd)).toMatchObject({ ready: false, figma: null });
+  });
+
+  it("says the Figma token stopped working on a 401 or 403, with the gh line", () => {
+    expect(staleNote("figma 403", "nwplus/nwPatch")).toContain(
+      "gh secret set FIGMA_TOKEN --repo nwplus/nwPatch",
+    );
+    expect(staleNote("figma 401", "nwplus/nwPatch")).toContain("stopped working");
+    expect(staleNote("figma rate limit", "nwplus/nwPatch")).toContain("may be stale");
   });
 });

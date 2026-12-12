@@ -235,19 +235,41 @@ export async function fetchFrame(f: PackFile, out: string) {
 // A PNG's size from its header, without decoding it.
 export const pngSize = (b: Buffer) => ({ width: b.readUInt32BE(16), height: b.readUInt32BE(20) });
 
-export function packConfig(target: Target, area: Area) {
+export type PackConfig = {
+  ready: boolean;
+  channel: string;
+  thread: string;
+  labels: Record<string, string>;
+  uploaders: string[];
+  figma: { file: string; page: string } | null;
+};
+
+// What a lead saved from Slack wins over the target file, and TBD there means not set up yet.
+export async function packConfig(target: Target, area: Area): Promise<PackConfig> {
   const design = area.design;
-  const channel = target.slack.channels[0];
-  const thread = design?.frame_pack.slack_thread;
-  const ready = !!(channel && thread && !channel.endsWith("TBD") && !thread.endsWith("TBD"));
+  const saved =
+    (await api<{ file?: string; page?: string; thread?: string }>(
+      `/settings/design:${target.id}:${area.id}`,
+    )) ?? {};
+  const set = (v?: string) => (v && !v.endsWith("TBD") ? v : "");
+  const channel = target.slack.channels[0] ?? "";
+  const thread = set(saved.thread) || set(design?.frame_pack.slack_thread);
+  const file = set(saved.file) || set(design?.figma?.file);
+  const page = set(saved.page) || set(design?.figma?.page);
   return {
-    ready,
-    channel: channel ?? "",
-    thread: thread ?? "",
+    ready: !!(channel && thread && !channel.endsWith("TBD")),
+    channel,
+    thread,
     labels: design?.frame_pack.labels ?? {},
     uploaders: design?.frame_pack.uploaders ?? [],
-    figma: design?.figma && !design.figma.file.endsWith("TBD") ? design.figma : null,
+    figma: file ? { file, page } : null,
   };
+}
+
+export function staleNote(stale: string, repo: string) {
+  if (/figma 40[13]/.test(stale))
+    return `The Figma token stopped working (${stale}), so the pack may be stale. Someone with access can set a new one: gh secret set FIGMA_TOKEN --repo ${repo}`;
+  return `Couldn't refresh from Figma (${stale}), so the pack may be stale. A designer can paste the frames here as 1x PNGs.`;
 }
 
 async function saveLabels(target: Target, pack: Map<string, PackFile>) {
@@ -263,7 +285,7 @@ async function saveLabels(target: Target, pack: Map<string, PackFile>) {
 // The pack as it is in Slack (or a local folder). Never calls Figma: only frames.yml renders.
 export async function loadPack(target: Target, area: Area, opts: { dir?: string } = {}) {
   if (opts.dir) return { pack: indexPack(dirPack(opts.dir), area.design?.frame_pack.labels) };
-  const cfg = packConfig(target, area);
+  const cfg = await packConfig(target, area);
   if (!cfg.ready) return { pack: new Map<string, PackFile>() };
   return { pack: indexPack(await slackPack(cfg.channel, cfg.thread, cfg.uploaders), cfg.labels) };
 }
@@ -271,7 +293,7 @@ export async function loadPack(target: Target, area: Area, opts: { dir?: string 
 // frames.yml: render from Figma when the file changed (or forced), under the Worker's lease so two
 // renders can't overlap, then post the PNGs in the pinned thread and index what was just uploaded.
 export async function refreshPack(target: Target, area: Area, force: boolean) {
-  const cfg = packConfig(target, area);
+  const cfg = await packConfig(target, area);
   const token = process.env.FIGMA_TOKEN;
   if (!cfg.ready) return { pack: new Map<string, PackFile>(), stale: null as string | null };
   const current = await slackPack(cfg.channel, cfg.thread, cfg.uploaders);
@@ -388,7 +410,7 @@ export async function ensureFrames(dir: string) {
     const area = target.areas.find((a) => a.id === it.area) ?? target.areas[0];
     if (!area) continue;
     if (!packs.has(area.id)) packs.set(area.id, (await loadPack(target, area)).pack);
-    if (packConfig(target, area).figma) wantsRefresh = true;
+    if ((await packConfig(target, area)).figma) wantsRefresh = true;
     out[n] = await frameFor(
       packs.get(area.id) as Map<string, PackFile>,
       it,
@@ -409,12 +431,12 @@ if (import.meta.main) {
     const target = getTarget(arg);
     for (const area of target.areas) {
       const { pack, stale } = await refreshPack(target, area, flag === "--force");
-      const cfg = packConfig(target, area);
+      const cfg = await packConfig(target, area);
       if (stale && cfg.ready) {
         await slack("chat.postMessage", {
           channel: cfg.channel,
           thread_ts: cfg.thread,
-          text: `Couldn't refresh from Figma (${stale}), so the pack may be stale. A designer can paste the frames here as 1x PNGs.`,
+          text: staleNote(stale, process.env.GITHUB_REPOSITORY ?? ""),
         });
       }
       console.log(`${area.id}: ${pack.size} frames${stale ? ", stale" : ""}`);

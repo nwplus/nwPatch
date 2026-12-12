@@ -85,6 +85,7 @@ beforeEach(() => {
     }
     if (url.startsWith("https://slack.com/api/"))
       return Response.json({ ok: true, ts: "999.000", permalink: "https://slack.test/p" });
+    if (url.includes("/api/settings/design:")) return new Response(null, { status: 404 });
     return new Response("not mocked", { status: 500 });
   });
 });

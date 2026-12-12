@@ -1,6 +1,6 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
-import { createApp, drainQueue, loadPlanOwners, tick } from "../src/app.ts";
+import { createApp, designOf, drainQueue, loadPlanOwners, tick } from "../src/app.ts";
 import { digestText } from "../src/digest.ts";
 import { GRANT_MS } from "../src/grants.ts";
 import worker from "../src/index.ts";
@@ -2622,6 +2622,15 @@ describe("Figma settings from Slack", () => {
     const saved = async (k = key) => JSON.parse((await s.getSetting(k)) ?? "{}");
     return { s, app, cmd, saved, ...made };
   }
+
+  it("counts the shipped target file's TBD file and page as unset, and keeps its thread", async () => {
+    const { deps } = setup(withThread("1796176525.099519"));
+    expect(await designOf(deps, target, site)).toEqual({
+      file: null,
+      page: null,
+      thread: "1796176525.099519",
+    });
+  });
 
   it("saves the Figma file and page from a link, keeping the key's case", async () => {
     const { s, cmd } = setup();
