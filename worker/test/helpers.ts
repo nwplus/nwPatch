@@ -16,9 +16,11 @@ export const OWNER = "U0OWNER001";
 export const OWNER2 = "U0OWNER002";
 
 // The shipped target, on auto whatever the file says for now, so the tests cover the fix path.
+// Not frozen either (nwHacks is), because these tests cover the active paths.
 // noFixes is the same target with every area on risk never (tickets only).
 export const target: Target = {
   ...(shipped[0] as Target),
+  phase: "prelaunch",
   slack: { channels: [HOTFIX], leads: [LEAD] },
   areas: (shipped[0] as Target).areas.map((a) => ({
     ...a,

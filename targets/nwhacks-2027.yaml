@@ -4,7 +4,7 @@ repo: nwplus/external-templates
 runner: actions-public
 branches: { staging: nwhacks2027_dev, prod: nwhacks2027_main }
 pr_gate: none             # none: the bot pushes hotfix/* and a lead opens the PR. environment: after docs/target-repo-changes.md lands
-phase: prelaunch          # prelaunch: PRs into staging. live: PRs into prod, then a sync PR prod -> staging. frozen: the season is over; reply that the site is archived, no jobs
+phase: frozen             # prelaunch: PRs into staging. live: PRs into prod, then a sync PR prod -> staging. frozen: the season is over; reply that the site is archived, no jobs
 slack:
   channels: [C0CMD96L0TB, C0CMDHQ1VR8]   # #nwhacks-hotfix gets the tickets; #nwhacks-qa is watched for reports
   leads:                                  # can track QA threads, claim, close and "Fix it anyway"

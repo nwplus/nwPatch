@@ -16,7 +16,8 @@ import { report } from "../src/report.ts";
 import { due, watch } from "../src/watch.ts";
 
 // The real target file, but on auto whatever it says for now (so these cover the fix path), unless
-// a test sets a risk. A test can also give it extra channels.
+// a test sets a risk, and not frozen (nwHacks is, but these cover the live paths). A test can
+// also give it extra channels.
 const over = vi.hoisted(() => ({
   channels: null as string[] | null,
   risk: "auto" as "auto" | "ask" | "never",
@@ -25,6 +26,7 @@ vi.mock("@nwplus/hotfix-targets/load", async (real) => {
   const mod = await real<typeof import("@nwplus/hotfix-targets/load")>();
   const patch = (t: ReturnType<typeof mod.getTarget>) => ({
     ...t,
+    phase: t.phase === "frozen" ? ("prelaunch" as const) : t.phase,
     slack: over.channels ? { ...t.slack, channels: over.channels } : t.slack,
     areas: t.areas.map((a) => ({ ...a, risk: over.risk })),
   });

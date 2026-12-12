@@ -189,7 +189,7 @@ export async function watch(ticketId: string, now = Date.now()) {
     if (pr.mergeable === false) await conflicted(t, pr, target.repo);
     // Cleared by a redo or a lead, so an old redo button has nothing left to do.
     else if (pr.mergeable && (await api(conflict))) await api(conflict, { method: "DELETE" });
-    if (t.preview_url) return;
+    if (t.preview_url || !area.preview) return;
     const url = await previews[area.preview.adapter](target.repo, t.pr_number, area.preview.site);
     if (url) {
       if (!(await move(t, { preview_url: url }))) return;

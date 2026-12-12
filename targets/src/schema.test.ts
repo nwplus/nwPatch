@@ -1,7 +1,8 @@
+import { matchesGlob } from "node:path";
 import { describe, expect, it } from "vitest";
-import { baseBranch } from "./helpers.ts";
-import { loadTargets } from "./load.ts";
-import { parseTargets, targetSchema } from "./schema.ts";
+import { baseBranch, gatePaths } from "./helpers.ts";
+import { getTarget, loadTargets } from "./load.ts";
+import { type Area, parseTargets, type Stack, targetSchema } from "./schema.ts";
 
 const nwhacks = () =>
   structuredClone(loadTargets()[0]) as Record<string, unknown> &
@@ -70,5 +71,87 @@ describe("targets registry", () => {
     const t = targetSchema.parse(nwhacks());
     expect(baseBranch(t)).toBe("nwhacks2027_dev");
     expect(baseBranch({ ...t, phase: "live" })).toBe("nwhacks2027_main");
+  });
+});
+
+describe("the platform target", () => {
+  const platform = () => structuredClone(getTarget("platform")) as ReturnType<typeof getTarget>;
+  const areaOf = (id: string) => getTarget("platform").areas.find((a) => a.id === id) as Area;
+
+  it("loads the platform target", () => {
+    const t = getTarget("platform");
+    expect(t).toMatchObject({
+      private: true,
+      phase: "promote",
+      pr_gate: "template",
+      branches: { staging: "main", prod: "prod" },
+    });
+    expect(t.slack.channels).toEqual(["C0CRWNBB2M8"]);
+    expect(t.stack?.e2e.max_baselines).toBe(10);
+    expect(t.stack?.ready.api).toBe("http://localhost:4000/ready");
+  });
+
+  it("keeps the platform's own files out of every area", () => {
+    const own = [
+      ".github/workflows/ci.yml",
+      "infra/compose.local.yml",
+      "scripts/preview.sh",
+      "justfile",
+      "package.json",
+      "apps/portal/package.json",
+      "pnpm-lock.yaml",
+      "pnpm-workspace.yaml",
+      "turbo.json",
+      "biome.json",
+      "packages/db/src/schema.ts",
+      "packages/db/migrations/0001_init.sql",
+      "e2e/baselines/hacker-journey/home.png",
+      "packages/api-client/src/index.ts",
+      "apps/api/openapi.json",
+    ];
+    for (const a of getTarget("platform").areas)
+      for (const f of own)
+        expect(
+          a.paths.some((p) => matchesGlob(f, p)),
+          `${a.id} matches ${f}`,
+        ).toBe(false);
+  });
+
+  it("lets e2e flows in", () => {
+    expect(
+      areaOf("portal").paths.some((p) => matchesGlob("e2e/flows/hacker-journey.spec.ts", p)),
+    ).toBe(true);
+  });
+
+  it("freezes nwHacks", () => {
+    expect(getTarget("nwhacks-2027").phase).toBe("frozen");
+  });
+
+  it("refuses an image without a digest", () => {
+    const t = platform();
+    (t.stack as Stack).postgres.image = "postgres:17-alpine";
+    expect(() => parseTargets([t])).toThrow();
+  });
+
+  it("refuses a ready URL that isn't local", () => {
+    const t = platform();
+    (t.stack as Stack).ready.api = "https://api.nwplus.io/ready";
+    expect(() => parseTargets([t])).toThrow();
+  });
+
+  it("refuses a static area without a build", () => {
+    const t = nwhacks();
+    delete (t.areas[0] as Area).build.out;
+    expect(() => parseTargets([t])).toThrow(
+      /build\.build and build\.out are needed without a stack/,
+    );
+  });
+
+  it("gates on the area's paths plus the generated files", () => {
+    const t = getTarget("platform");
+    expect(gatePaths(t, areaOf("portal"))).toContain("apps/api/openapi.json");
+    const n = getTarget("nwhacks-2027");
+    const site = n.areas[0] as Area;
+    expect(gatePaths(n, site)).toEqual(site.paths);
   });
 });

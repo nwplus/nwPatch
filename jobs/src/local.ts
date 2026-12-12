@@ -114,6 +114,7 @@ for (const it of t.items)
 const git = (...args: string[]) => execFileSync("git", args, { cwd: clone, encoding: "utf8" });
 const sh = (cmd: string) => execFileSync("sh", ["-c", cmd], { cwd: clone, stdio: "inherit" });
 
+if (!area.build.build || !area.build.out) throw new Error("local.ts runs static sites only");
 git("checkout", "-q", "-f", base);
 git("clean", "-q", "-fd");
 if (!opt["skip-build"]) {

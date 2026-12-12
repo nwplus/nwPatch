@@ -2,6 +2,9 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Area } from "@nwplus/hotfix-targets";
+import { gatePaths } from "@nwplus/hotfix-targets/helpers";
+import { getTarget } from "@nwplus/hotfix-targets/load";
 import { ticketBlocks } from "@nwplus/hotfix-targets/shared";
 import { describe, expect, it } from "vitest";
 import { agentEnv } from "../src/agent.ts";
@@ -51,6 +54,15 @@ function repo() {
 }
 
 describe("gate", () => {
+  it("lets a generated file through only with gatePaths", () => {
+    const platform = getTarget("platform");
+    const portal = platform.areas.find((a) => a.id === "portal") as Area;
+    const changes = [change({ path: "apps/api/openapi.json" })];
+    const wide = { ...area, paths: gatePaths(platform, portal) };
+    expect(gate(changes, wide).ok).toBe(true);
+    expect(gate(changes, { ...area, paths: portal.paths }).reasons[0]).toContain("outside");
+  });
+
   it("passes a small change inside the area and fails empty, outside or oversized ones", () => {
     expect(gate([change({ added: 2, deleted: 1 })], area)).toMatchObject({
       ok: true,

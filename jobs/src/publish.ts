@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Area } from "@nwplus/hotfix-targets";
+import { gatePaths } from "@nwplus/hotfix-targets/helpers";
 import { getTarget } from "@nwplus/hotfix-targets/load";
 import { planButton, redoButton, slackText } from "@nwplus/hotfix-targets/shared";
 import { z } from "zod";
@@ -228,7 +229,11 @@ async function publishRun(ticketId: string, checkout: string) {
     return fail("the patch didn't apply");
   }
   const { changes, patch } = inspect(checkout, mergeBase(checkout, `origin/${inputs.base}`));
-  const again = gate(changes, area, { patch, forbidden: new Set(inputs.hashes ?? []) });
+  const again = gate(
+    changes,
+    { ...area, paths: gatePaths(target, area) },
+    { patch, forbidden: new Set(inputs.hashes ?? []) },
+  );
   if (!again.ok) return fail(again.reasons.join("; "), found);
 
   // Looked up before any push: under pr_gate none, an open PR's branch is never pushed directly.

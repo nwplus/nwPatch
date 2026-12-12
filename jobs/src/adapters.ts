@@ -3,7 +3,7 @@ import { github } from "./lib.ts";
 
 // Adapters are keyed by the target file's `preview`, `verify` and `runner` fields; v1 has one of each.
 export const previews: Record<
-  Area["preview"]["adapter"],
+  NonNullable<Area["preview"]>["adapter"],
   (repo: string, pr: number, site: string) => Promise<string | null>
 > = {
   // FirebaseExtended/action-hosting-deploy comments the channel URL on the PR. Only its own

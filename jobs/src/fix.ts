@@ -15,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { Area, Target } from "@nwplus/hotfix-targets";
-import { baseBranch, siteUrl } from "@nwplus/hotfix-targets/helpers";
+import { baseBranch, gatePaths, siteUrl } from "@nwplus/hotfix-targets/helpers";
 import { getTarget } from "@nwplus/hotfix-targets/load";
 import { planButton, slackDecode } from "@nwplus/hotfix-targets/shared";
 import { assertRunner } from "./adapters.ts";
@@ -66,7 +66,7 @@ export async function runAgentStep(o: {
   transcript: string;
 }) {
   mkdirSync(join(o.reportDir, "shots"), { recursive: true });
-  const { url, server } = await serve(join(o.cwd, o.area.build.out));
+  const { url, server } = await serve(join(o.cwd, o.area.build.out ?? "."));
   try {
     const prompt = assemblePrompt({ ...o, reportDir: o.reportDir, localUrl: url });
     writeFileSync(join(o.reportDir, "prompt.md"), prompt);
@@ -669,7 +669,12 @@ if (import.meta.main) {
       const cwd = b as string;
       // A failed git call's error carries git's own text, so this public log gets a fixed line.
       try {
-        const { gate } = gateStep({ area, cwd, base: `origin/${job.base}`, reportDir: dir });
+        const { gate } = gateStep({
+          area: { ...area, paths: gatePaths(target, area) },
+          cwd,
+          base: `origin/${job.base}`,
+          reportDir: dir,
+        });
         // Only this run's change; a follow-up's earlier commits are already on the branch.
         writeFileSync(
           join(dir, "change.patch"),

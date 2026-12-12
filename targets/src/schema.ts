@@ -8,7 +8,7 @@ export const KINDS = [
   "small-change",
   "question",
 ] as const;
-export const PHASES = ["prelaunch", "live", "frozen"] as const;
+export const PHASES = ["prelaunch", "live", "promote", "frozen"] as const;
 
 // Placeholders like CHANNEL_ID_TBD are fine until setup fills them in.
 const tbd = (pattern: RegExp) => z.string().regex(new RegExp(`^(?:${pattern.source}|[A-Z_]*TBD)$`));
@@ -17,6 +17,35 @@ const slackId = tbd(/[CGUW][A-Z0-9]{6,}/);
 const branch = z.string().regex(/^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]+$/);
 const https = z.url().refine((u) => u.startsWith("https://"), "must be https");
 const name = z.string().regex(/^[a-z0-9-]+$/);
+// Digest-pinned so a moved tag can't change what the stack runs.
+const image = z.string().regex(/^[a-z0-9][a-z0-9./_-]*(?::[\w.-]+)?@sha256:[0-9a-f]{64}$/);
+const pgName = z.string().regex(/^[a-z][a-z0-9_]*$/);
+
+const stack = z.strictObject({
+  postgres: z.strictObject({
+    image,
+    port: z.int().min(1024).max(65535),
+    user: pgName,
+    password: pgName,
+    db: pgName,
+  }),
+  setup: z.array(z.string().min(1)).default([]),
+  serve: z.string().min(1),
+  // App name to the local URL that says it's up.
+  ready: z
+    .record(name, z.string().regex(/^http:\/\/localhost:\d{2,5}(?:\/[\w./-]*)?$/))
+    .refine((r) => Object.keys(r).length > 0, "needs at least one app"),
+  // Files a generator writes: they count as in-area for the gate, never as hand edits.
+  generated: z.array(z.string().min(1)).default([]),
+  e2e: z.strictObject({
+    image,
+    db: pgName,
+    update: z.string().min(1),
+    verify: z.string().min(1),
+    baselines: z.string().regex(/^(?!.*\.\.)(?:[\w-][\w.-]*\/)+$/),
+    max_baselines: z.int().min(1).max(120),
+  }),
+});
 
 const area = z.strictObject({
   id: z.string().regex(/^[a-z0-9-]+$/),
@@ -29,7 +58,7 @@ const area = z.strictObject({
   kinds: z.array(z.enum(KINDS)).min(1),
   urls: z.strictObject({ staging: https, prod: https }),
   // site: the Hosting site whose channel URLs count as this area's previews.
-  preview: z.strictObject({ adapter: z.enum(["firebase-pr-comment"]), site: name }),
+  preview: z.strictObject({ adapter: z.enum(["firebase-pr-comment"]), site: name }).optional(),
   deployed_screenshots: z.enum(["never", "live-check-only", "preview-and-live"]),
   verify: z.enum(["screenshots"]),
   deploy_workflow: z
@@ -38,8 +67,8 @@ const area = z.strictObject({
     .optional(),
   build: z.strictObject({
     install: z.string(),
-    build: z.string(),
-    out: z.string(),
+    build: z.string().optional(),
+    out: z.string().optional(),
     checks: z.array(z.string()).default([]),
     env: z.string().optional(),
   }),
@@ -87,7 +116,11 @@ export const targetSchema = z.strictObject({
   // none: push the hotfix branch and let a lead open the PR after reading the diff, because the
   // target's PR workflows run its code with deploy secrets. environment: open the draft PR, once
   // the target gates those workflows behind a GitHub environment (docs/target-repo-changes.md).
-  pr_gate: z.enum(["none", "environment"]).default("none"),
+  // template: open the draft PR from the repo's own template (a private repo, run on a lead's plan).
+  pr_gate: z.enum(["none", "environment", "template"]).default("none"),
+  // Private targets run only on a lead's own plan press, never the API path.
+  private: z.boolean().default(false),
+  stack: stack.optional(),
   slack: z.strictObject({ channels: z.array(slackId).min(1), leads: z.array(slackId) }),
   budgets: z.strictObject({
     per_job_usd: z.number().positive(),
@@ -97,6 +130,7 @@ export const targetSchema = z.strictObject({
 });
 
 export type Target = z.infer<typeof targetSchema>;
+export type Stack = NonNullable<Target["stack"]>;
 export type Area = Target["areas"][number];
 export type Kind = (typeof KINDS)[number];
 
@@ -108,6 +142,9 @@ export function parseTargets(raw: unknown[]): Target[] {
     seen.add(t.id);
     const areas = new Set(t.areas.map((a) => a.id));
     if (areas.size !== t.areas.length) throw new Error(`${t.id}: duplicate area ids`);
+    for (const a of t.areas)
+      if (!t.stack && (!a.build.build || !a.build.out))
+        throw new Error(`${t.id}/${a.id}: build.build and build.out are needed without a stack`);
   }
   const channels = targets.flatMap((t) => t.slack.channels.filter((c) => !c.endsWith("TBD")));
   if (new Set(channels).size !== channels.length)
