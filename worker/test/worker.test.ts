@@ -2,6 +2,7 @@ import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import shipped from "../gen/targets.gen.json";
 import { createApp, drainQueue, loadPlanOwners, tick } from "../src/app.ts";
+import { BASELINE_TTL_S, baselineKey } from "../src/blobs.ts";
 import { designOf } from "../src/design.ts";
 import { daily, digestText } from "../src/digest.ts";
 import { GRANT_MS } from "../src/grants.ts";
@@ -26,6 +27,7 @@ import {
   OWNER,
   OWNER2,
   oidcKit,
+  privateTarget,
   QA,
   slackRequest,
   target,
@@ -1394,7 +1396,7 @@ describe("queue and cron", () => {
     });
     await s.updateTicket(t.id, { state: "running" });
     await env.DB.prepare("update tickets set running_at = ?")
-      .bind(new Date(Date.now() - 101 * 60_000).toISOString())
+      .bind(new Date(Date.now() - 131 * 60_000).toISOString())
       .run();
     await s.createGrant({
       hash: "h",
@@ -1419,7 +1421,7 @@ describe("queue and cron", () => {
     expect(retry).toBeTruthy();
   });
 
-  it("sends a follow-up past its time limit back to its PR, fails a fix, and gives both 100 minutes", async () => {
+  it("sends a follow-up past its time limit back to its PR, fails a fix, and gives both 130 minutes", async () => {
     const s = store();
     const running = async (id: string, mode: string, minutes: number) => {
       const t = await newTicket(s, { ...base, message_id: id, state: "queued" });
@@ -1430,10 +1432,10 @@ describe("queue and cron", () => {
         .run();
       return t.id;
     };
-    const followup = await running("a", "followup", 101);
-    const redo = await running("b", "redo", 101);
-    const fix = await running("c", "fix", 101);
-    const slow = await running("d", "followup", 80);
+    const followup = await running("a", "followup", 131);
+    const redo = await running("b", "redo", 131);
+    const fix = await running("c", "fix", 131);
+    const slow = await running("d", "followup", 120);
     const { deps } = makeDeps(s);
     await tick(deps);
     const state = async (id: string) => (await s.getTicket(id))?.state;
@@ -3162,5 +3164,173 @@ describe("Figma settings from Slack", () => {
     await app.fetch(await slackRequest("/slack/events", event(e)));
     await settle();
     expect(await s.getMessage(`${HOTFIX}-111.333`)).toBeNull();
+  });
+});
+
+describe("the read token and baselines", () => {
+  const PNG = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]);
+  const TOKEN = `ghs_${"a".repeat(36)}`;
+  const PATH = "e2e/baselines/a/b.png";
+
+  async function setup(running = true, on = "platform") {
+    const s = store();
+    const t = await newTicket(s, {
+      ...base,
+      target: on,
+      message_id: "p",
+      state: "queued",
+      channel: HOTFIX,
+      thread_ts: "700.000",
+    });
+    if (running) await s.updateTicket(t.id, { state: "running" });
+    await s.setInputs(t.id, JSON.stringify({ mode: "fix" }));
+    const kit = await oidcKit();
+    const made = makeDeps(s);
+    made.deps.targets = [target, privateTarget];
+    made.deps.fetcher = async () => Response.json(kit.jwks);
+    const app = createApp(made.deps);
+    const token = running
+      ? (
+          (await (
+            await app.fetch(
+              new Request("https://bot.test/oidc/exchange", {
+                method: "POST",
+                headers: { authorization: `Bearer ${await kit.sign()}` },
+                body: JSON.stringify({ ticket_id: t.id }),
+              }),
+            )
+          ).json()) as { token: string }
+        ).token
+      : "";
+    const send = (path: string, init: RequestInit = {}, auth = token) =>
+      app.fetch(
+        new Request(`https://bot.test${path}`, {
+          ...init,
+          headers: { ...(auth && { authorization: `Bearer ${auth}` }), ...init.headers },
+        }),
+      );
+    const putBaseline = (path: string, body: BodyInit = PNG, headers: HeadersInit = {}) =>
+      send(`/grant/baselines/${path}`, { method: "PUT", body, headers });
+    const putToken = (token: string, id = t.id) =>
+      app.fetch(
+        api(`/tickets/${id}/read-token`, { method: "PUT", body: JSON.stringify({ token }) }),
+      );
+    return { s, t, app, made, send, putBaseline, putToken };
+  }
+
+  it("hands the read token over once, only for a running private ticket", async () => {
+    const { t, send, putToken, app } = await setup();
+    expect((await putToken("ghs_short")).status).toBe(400);
+    expect((await putToken("nope")).status).toBe(400);
+    expect((await send("/grant/read-token")).status).toBe(404);
+    expect((await putToken(TOKEN)).status).toBe(204);
+    const got = await send("/grant/read-token");
+    expect(await got.json()).toEqual({ token: TOKEN });
+    expect((await send("/grant/read-token")).status).toBe(404);
+    expect((await send("/grant/read-token", {}, "f".repeat(48))).status).toBe(401);
+    expect((await send("/grant/read-token", {}, "")).status).toBe(401);
+    expect(await store().getSetting(`read_token:${t.id}`)).toBeNull();
+    expect(
+      (await app.fetch(api("/tickets/nope/read-token", { method: "PUT", body: "{}" }))).status,
+    ).toBe(404);
+  });
+
+  it("refuses a read token for a public target or a ticket that isn't running", async () => {
+    expect((await (await setup(true, T)).putToken(TOKEN)).status).toBe(409);
+    expect((await (await setup(false)).putToken(TOKEN)).status).toBe(409);
+  });
+
+  it("protects the new api routes with the api secret", async () => {
+    const { t, app } = await setup();
+    const routes = [
+      ["PUT", `/api/tickets/${t.id}/read-token`],
+      ["GET", `/api/tickets/${t.id}/baselines/${PATH}?run=1`],
+      ["DELETE", `/api/tickets/${t.id}/baselines?run=1`],
+    ];
+    for (const [method, path] of routes) {
+      const bare = await app.fetch(new Request(`https://bot.test${path}`, { method }));
+      expect(bare.status, `${method} ${path}`).toBe(401);
+      const wrong = await app.fetch(
+        new Request(`https://bot.test${path}`, {
+          method,
+          headers: { authorization: "Bearer nope" },
+        }),
+      );
+      expect(wrong.status, `${method} ${path}`).toBe(401);
+    }
+  });
+
+  it("stores a baseline under ticket/run/path and serves it back to the api", async () => {
+    const { t, made, putBaseline, app } = await setup();
+    const run = (await made.deps.store.getTicket(t.id))?.run_id as string;
+    expect((await putBaseline(PATH)).status).toBe(204);
+    expect(await made.deps.blobs.get(baselineKey(t.id, run, PATH))).toEqual(PNG);
+    const got = await app.fetch(api(`/tickets/${t.id}/baselines/${PATH}?run=${run}`));
+    expect(got.headers.get("content-type")).toBe("image/png");
+    expect(new Uint8Array(await got.arrayBuffer())).toEqual(PNG);
+    expect((await app.fetch(api(`/tickets/${t.id}/baselines/${PATH}?run=${run}x`))).status).toBe(
+      400,
+    );
+    expect((await app.fetch(api(`/tickets/${t.id}/baselines/${PATH}`))).status).toBe(400);
+    expect(
+      (await app.fetch(api(`/tickets/${t.id}/baselines/e2e/baselines/zz.png?run=${run}`))).status,
+    ).toBe(404);
+    const gone = await app.fetch(
+      api(`/tickets/${t.id}/baselines?run=${run}`, { method: "DELETE" }),
+    );
+    expect(gone.status).toBe(204);
+    expect(await made.deps.blobs.list(`${t.id}/${run}/`)).toEqual([]);
+    expect((await app.fetch(api(`/tickets/${t.id}/baselines/${PATH}?run=${run}`))).status).toBe(
+      404,
+    );
+  });
+
+  it("refuses bad baseline paths, non-PNG bodies and big files", async () => {
+    const { putBaseline, send, made } = await setup();
+    for (const p of [
+      "e2e/baselines/../x.png",
+      "/etc/x.png",
+      "docs/x.png",
+      "e2e/baselines/a.txt",
+      "e2e/baselines//a.png",
+      "e2e/baselines/%2e%2e/x.png",
+      "e2e/baselines/a%2F..%2Fb.png",
+    ]) {
+      expect((await putBaseline(p)).status, p).toBe(400);
+    }
+    expect(
+      (await send("/grant/baselines/e2e/baselines/%E0%A4%A.png", { method: "PUT", body: PNG }))
+        .status,
+    ).toBe(400);
+    expect((await putBaseline(PATH, new Uint8Array([1, 2, 3, 4]))).status).toBe(400);
+    const big = await putBaseline(PATH, PNG, { "content-length": String(10 * 1024 * 1024 + 1) });
+    expect(big.status).toBe(413);
+    const over = new Uint8Array(10 * 1024 * 1024 + 1);
+    over.set(PNG);
+    expect((await putBaseline(PATH, over)).status).toBe(413);
+    expect(made.deps.blobs).toBeTruthy();
+  });
+
+  it("needs a grant for a baseline", async () => {
+    const { send } = await setup();
+    expect((await send(`/grant/baselines/${PATH}`, { method: "PUT", body: PNG }, "")).status).toBe(
+      401,
+    );
+  });
+
+  it("needs a target with a stack for a baseline", async () => {
+    expect((await (await setup(true, T)).putBaseline(PATH)).status).toBe(404);
+  });
+
+  it("caps a grant at 120 baselines", async () => {
+    const { putBaseline } = await setup();
+    for (let i = 0; i < 120; i++)
+      expect((await putBaseline(`e2e/baselines/${i}.png`)).status).toBe(204);
+    expect((await putBaseline("e2e/baselines/over.png")).status).toBe(429);
+  });
+
+  it("gives grants 95 minutes and the cron 130 before it fails a job", () => {
+    expect(GRANT_MS).toBe(95 * 60_000);
+    expect(BASELINE_TTL_S).toBe(7 * 86_400);
   });
 });

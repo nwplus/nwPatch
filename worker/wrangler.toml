@@ -22,6 +22,11 @@ database_name = "hotfix-bot"
 database_id = "184a3bdf-0ea8-41b8-8bf2-9b6418d88659"
 migrations_dir = "migrations"
 
+# The e2e baselines a fix run re-records, held 7 days between the fix job and publish.
+[[kv_namespaces]]
+binding = "BASELINES"
+id = "BASELINES_KV_ID_TBD"
+
 # One trigger: every 5 minutes it fails stuck jobs, resends lost dispatches, drains the queue and
 # starts the watcher while a fix is out, and once a day at 17:00 UTC (9am in Vancouver) it posts the
 # digest and the Figma and plan token reminders.

@@ -203,3 +203,12 @@ export function parseFigmaLink(url: string): FigmaLink | null {
 // Saved-over-file merges use this: the first value that's set, where empty or TBD means not yet.
 export const firstSet = (...vs: (string | null | undefined)[]) =>
   vs.find((v) => v && !v.endsWith("TBD")) ?? null;
+
+// What a fix run may upload as e2e baselines. The fix job, the Worker and publish all check these.
+export const BASELINE_MAX_BYTES = 10 * 1024 * 1024;
+export const BASELINE_MAX_FILES = 120;
+export const baselinePathOk = (path: string, prefix: string) =>
+  path.startsWith(prefix) &&
+  !path.includes("..") &&
+  !path.includes("//") &&
+  /^[\w./-]+\.png$/.test(path);

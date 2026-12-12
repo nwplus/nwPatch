@@ -1,6 +1,7 @@
 import type { Target } from "@nwplus/hotfix-targets";
 import shipped from "../gen/targets.gen.json";
 import type { Deps } from "../src/app.ts";
+import { memoryBlobs } from "../src/blobs.ts";
 import { type EnvironmentState, GithubError } from "../src/github.ts";
 import type { Slack } from "../src/slack.ts";
 import type { NewTicket, Store } from "../src/store.ts";
@@ -36,6 +37,36 @@ export const noFixes: Target = {
 };
 
 export const newTicket = async (s: Store, t: NewTicket) => (await s.createTicket(t)).ticket;
+
+// A private target with a stack, copied from platform.yaml, for the read token and baselines.
+export const privateTarget: Target = {
+  ...target,
+  id: "platform",
+  private: true,
+  stack: {
+    postgres: {
+      image:
+        "postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67",
+      port: 55432,
+      user: "seplus",
+      password: "seplus",
+      db: "seplus",
+    },
+    setup: ["just migrate"],
+    serve: "pnpm turbo dev",
+    ready: { api: "http://localhost:4000/ready" },
+    generated: [],
+    e2e: {
+      image:
+        "mcr.microsoft.com/playwright:v1.65.0-noble@sha256:9beb546099e11f52d62e505537914870e01a67e0e6b00ae41da4775324e73dbe",
+      db: "seplus_e2e",
+      update: "just e2e-run --update-snapshots=changed",
+      verify: "just e2e-run",
+      baselines: "e2e/baselines/",
+      max_baselines: 10,
+    },
+  },
+};
 
 export type Call = { method: string; args: Record<string, unknown> };
 
@@ -107,6 +138,7 @@ export function makeDeps(store: Store, opts: { slowMs?: number } = {}) {
     oidc: OIDC,
     proxy: { models: ["claude-opus-5-5", "claude-haiku-5-5"], maxTokens: 32000 },
     planOwners: [],
+    blobs: memoryBlobs(),
     defer: (p) => pending.push(p),
     fetcher: async () => new Response("ok"),
   };

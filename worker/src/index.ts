@@ -1,6 +1,7 @@
 import type { Target } from "@nwplus/hotfix-targets";
 import targets from "../gen/targets.gen.json";
 import { createApp, type Deps, loadPlanOwners, tick } from "./app.ts";
+import { kvBlobs } from "./blobs.ts";
 import { dispatcher, githubReads } from "./github.ts";
 import { slackClient } from "./slack.ts";
 import { D1Store } from "./store.ts";
@@ -8,6 +9,7 @@ import { D1Store } from "./store.ts";
 // Everything Workers-specific lives in this file, so the app can move to @hono/node-server later.
 type Env = {
   DB: D1Database;
+  BASELINES: KVNamespace;
   BOT_REPO: string;
   SLACK_SIGNING_SECRET: string;
   SLACK_BOT_TOKEN: string;
@@ -32,6 +34,7 @@ async function deps(env: Env, ctx: ExecutionContext): Promise<Deps> {
     slack: slackClient(env.SLACK_BOT_TOKEN),
     dispatch: dispatcher(env, store),
     github: githubReads(env, store),
+    blobs: kvBlobs(env.BASELINES),
     targets: targets as Target[],
     secrets: {
       slackSigning: env.SLACK_SIGNING_SECRET,

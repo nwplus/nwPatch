@@ -1,6 +1,12 @@
-import { slackText } from "@nwplus/hotfix-targets/shared";
+import {
+  BASELINE_MAX_BYTES,
+  BASELINE_MAX_FILES,
+  baselinePathOk,
+  slackText,
+} from "@nwplus/hotfix-targets/shared";
 import type { Hono } from "hono";
 import type { Deps } from "./app.ts";
+import { BASELINE_TTL_S, baselineKey } from "./blobs.ts";
 import type { Grant, Ticket } from "./store.ts";
 
 // The fix job's VM runs the agent and the target's code, so it holds no secrets at all. It trades
@@ -33,8 +39,8 @@ export type Claims = {
   runner_environment?: string;
 };
 
-// ticket.yml's fix job timeout, plus 5 minutes.
-export const GRANT_MS = (60 + 5) * 60_000;
+// A plan run's 90 minutes, plus 5.
+export const GRANT_MS = (90 + 5) * 60_000;
 const ISSUER = "https://token.actions.githubusercontent.com";
 const enc = new TextEncoder();
 const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
@@ -361,6 +367,45 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
     const body = await c.req.text();
     if (body.length > 256 * 1024) return c.text("result over 256 KB", 413);
     await d.store.putResult(x.t.id, body);
+    return c.body(null, 204);
+  });
+
+  // The GitHub read token prepare minted for a private target. One read, then it's gone.
+  app.get("/grant/read-token", async (c) => {
+    const x = await lookup(bearer(c.req.header("authorization")));
+    if (!x) return c.text("unauthorized", 401);
+    const key = `read_token:${x.t.id}`;
+    const token = await d.store.getSetting(key);
+    if (!token) return c.notFound();
+    await d.store.deleteSetting(key);
+    return c.json({ token });
+  });
+
+  // Where the fix job leaves its re-recorded e2e baselines for publish. KV, capped by count and size.
+  app.put("/grant/baselines/*", async (c) => {
+    const x = await lookup(bearer(c.req.header("authorization")));
+    if (!x) return c.text("unauthorized", 401);
+    const stack = d.targets.find((t) => t.id === x.t.target)?.stack;
+    if (!stack) return c.notFound();
+    let path: string;
+    try {
+      const raw = new URL(c.req.url).pathname.slice("/grant/baselines/".length);
+      path = decodeURIComponent(raw);
+    } catch {
+      return c.text("bad path", 400);
+    }
+    if (!baselinePathOk(path, stack.e2e.baselines)) return c.text("bad baseline path", 400);
+    if (Number(c.req.header("content-length")) > BASELINE_MAX_BYTES)
+      return c.text("baseline over 10 MiB", 413);
+    const png = new Uint8Array(await c.req.arrayBuffer());
+    if (png.length > BASELINE_MAX_BYTES) return c.text("baseline over 10 MiB", 413);
+    if (!PNG_MAGIC.every((b, i) => png[i] === b)) return c.text("not a PNG", 400);
+    // shortcut: read then write, so parallel uploads can overshoot the cap by a few, tighten if it matters.
+    const key = `baselines:${x.g.hash}`;
+    const count = Number(await d.store.getSetting(key)) || 0;
+    if (count >= BASELINE_MAX_FILES) return c.text("too many baselines", 429);
+    await d.store.setSetting(key, String(count + 1));
+    await d.blobs.put(baselineKey(x.t.id, x.g.run_id, path), png, BASELINE_TTL_S);
     return c.body(null, 204);
   });
 

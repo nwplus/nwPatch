@@ -17,6 +17,7 @@ import {
   ticketNumber,
 } from "@nwplus/hotfix-targets/shared";
 import { Hono } from "hono";
+import { type Blobs, baselineKey } from "./blobs.ts";
 import { designOf } from "./design.ts";
 import { daily } from "./digest.ts";
 import { type Dispatch, type EnvironmentState, GithubError, type GithubReads } from "./github.ts";
@@ -53,6 +54,7 @@ export type Deps = {
   proxy: ProxyConfig;
   // Slack ids of the leads who've connected their own Claude plan. Empty turns the plan buttons off.
   planOwners: string[];
+  blobs: Blobs;
   defer: (p: Promise<unknown>) => void;
   fetcher?: typeof fetch;
 };
@@ -1091,9 +1093,9 @@ async function githubHook(d: Deps, event: string, p: Record<string, unknown>) {
 // Vancouver): the digest and the token reminder.
 export async function tick(d: Deps, now = new Date()) {
   const ago = (ms: number) => new Date(now.getTime() - ms).toISOString();
-  // Past the jobs' own limits. A follow-up or redo goes back to its open PR like every other crash
+  // Past the jobs' own limits (prepare, a 90-minute plan run and publish). A follow-up or redo goes back to its open PR like every other crash
   // path, and a fix gets Retry (no inputs: its prepare never finished, so it's a first fix).
-  for (const t of await d.store.staleRunning(ago(100 * 60_000))) {
+  for (const t of await d.store.staleRunning(ago(130 * 60_000))) {
     const { mode } = JSON.parse(t.inputs ?? "{}") as { mode?: string };
     const state = mode === "followup" || mode === "redo" ? "pr_open" : "failed";
     await move(d, t, { state, error: "the job ran past its time limit" });
@@ -1312,6 +1314,35 @@ export function createApp(d: Deps) {
     const t = await d.store.getTicket(c.req.param("id"));
     if (!t) return c.notFound();
     await d.store.setInputs(t.id, JSON.stringify(await c.req.json()));
+    return c.body(null, 204);
+  });
+
+  // The prepare job's GitHub read token for a private target, for the fix job to pick up once.
+  api.put("/tickets/:id/read-token", async (c) => {
+    const t = await d.store.getTicket(c.req.param("id"));
+    if (!t) return c.notFound();
+    const { token } = await c.req.json<{ token?: string }>().catch(() => ({ token: undefined }));
+    if (typeof token !== "string" || !/^ghs_[A-Za-z0-9_]{20,255}$/.test(token))
+      return c.text("not an installation token", 400);
+    if (t.state !== "running" || !d.targets.find((x) => x.id === t.target)?.private)
+      return c.text("no read token for this ticket", 409);
+    await d.store.setSetting(`read_token:${t.id}`, token);
+    return c.body(null, 204);
+  });
+
+  // publish downloads the baselines the fix job uploaded, and clears them when it's done.
+  api.get("/tickets/:id/baselines/*", async (c) => {
+    const run = c.req.query("run");
+    if (!run || !/^\d+$/.test(run)) return c.text("run needs digits", 400);
+    const path = c.req.path.slice(c.req.path.indexOf("/baselines/") + "/baselines/".length);
+    const png = await d.blobs.get(baselineKey(c.req.param("id"), run, path));
+    return png ? new Response(png, { headers: { "content-type": "image/png" } }) : c.notFound();
+  });
+  api.delete("/tickets/:id/baselines", async (c) => {
+    const run = c.req.query("run");
+    if (!run || !/^\d+$/.test(run)) return c.text("run needs digits", 400);
+    const prefix = `${c.req.param("id")}/${run}/`;
+    for (const k of await d.blobs.list(prefix)) await d.blobs.delete(k);
     return c.body(null, 204);
   });
 
