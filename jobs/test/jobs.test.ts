@@ -1,16 +1,20 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Stack } from "@nwplus/hotfix-targets";
+import { getTarget } from "@nwplus/hotfix-targets/load";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { usageLimit } from "../src/agent.ts";
+import { gitAuthEnv } from "../src/checkout.ts";
 import { cleanup, leftovers } from "../src/cleanup.ts";
 import { recheck } from "../src/design-check.ts";
 import { handOverReadToken, mergeForRedo, prepare } from "../src/fix.ts";
 import { load } from "../src/load.ts";
 import { ask } from "../src/model.ts";
 import { openPr } from "../src/open.ts";
-import { identity, publish, resetText } from "../src/publish.ts";
+import { addBaselines, identity, PREVIEW_OFF, publish, resetText } from "../src/publish.ts";
 import { pushFollowup } from "../src/push.ts";
 import { report } from "../src/report.ts";
 import { due, watch } from "../src/watch.ts";
@@ -1351,6 +1355,290 @@ describe("publish", () => {
     delete process.env.HOTFIX_APP_SLUG;
     on("GET", /api\.github\.com\/user$/, () => ({ id: 7, login: "someone" }));
     expect((await identity()).email).toBe("7+someone@users.noreply.github.com");
+  });
+
+  // The platform: private, so git's env holds the token, and pr_gate template, so publish opens the
+  // draft from its template and pushes follow-ups and redos straight to the PR's branch.
+  describe("on a private target with pr_gate template", () => {
+    // The signature and IHDR's length, whose zeros make git call it binary as it would a real one.
+    const PNG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]);
+    const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
+    const PLATFORM_PR = "https://github.com/nwplus/platform/pull/7";
+    const TEMPLATE =
+      "## Size\n\n<!-- the table\n     goes here -->\n\n## What\n\n<!-- what -->\n\n## Evidence\n\n<!-- flows -->\n\n## Preview\n\n- [x] **Preview** this pull request on its own stack\n";
+    const change = (from: string, to: string) =>
+      `diff --git a/apps/api/src/a.ts b/apps/api/src/a.ts\n--- a/apps/api/src/a.ts\n+++ b/apps/api/src/a.ts\n@@ -1 +1 @@\n-${from}\n+${to}\n`;
+    const home = { path: "e2e/baselines/home.png", sha256: sha(PNG) };
+    const e2e = getTarget("platform").stack?.e2e as Stack["e2e"];
+
+    // main with the template and, for a follow-up or redo, the PR's branch, with main moved on
+    // since. git's global config puts the bare remote in GitHub's place, since publish sets
+    // GIT_CONFIG_COUNT itself for a private repo.
+    function platform(o: { pr?: boolean; ref?: string } = {}) {
+      const d = mkdtempSync(join(tmpdir(), "platform-"));
+      const git = (cwd: string, ...a: string[]) =>
+        execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], {
+          cwd,
+          encoding: "utf8",
+        }).trim();
+      const seed = join(d, "seed");
+      mkdirSync(join(seed, "apps/api/src"), { recursive: true });
+      mkdirSync(join(seed, ".github"));
+      writeFileSync(join(seed, "apps/api/src/a.ts"), "one\n");
+      writeFileSync(join(seed, ".github/pull_request_template.md"), TEMPLATE);
+      git(seed, "init", "-q", "-b", "main");
+      git(seed, "add", ".");
+      git(seed, "commit", "-qm", "base");
+      if (o.pr) {
+        git(seed, "checkout", "-qb", "hotfix/x-abc123");
+        writeFileSync(join(seed, "apps/api/src/a.ts"), "two\n");
+        git(seed, "commit", "-qam", "fix");
+        git(seed, "checkout", "-q", "main");
+        writeFileSync(join(seed, "apps/api/src/b.ts"), "b\n");
+        git(seed, "add", ".");
+        git(seed, "commit", "-qm", "later");
+      }
+      const remote = join(d, "remote.git");
+      git(d, "init", "-q", "--bare", remote);
+      git(seed, "push", "-q", remote, "--all");
+      const co = join(d, "checkout");
+      git(d, "clone", "-q", "-b", o.ref ?? "main", remote, co);
+      writeFileSync(
+        join(d, "gitconfig"),
+        `[url "${remote}"]\n\tinsteadOf = https://github.com/nwplus/platform.git\n`,
+      );
+      vi.stubEnv("GIT_CONFIG_GLOBAL", join(d, "gitconfig"));
+      for (const k of Object.keys(gitAuthEnv("x"))) vi.stubEnv(k, undefined);
+      vi.stubEnv("GITHUB_RUN_ID", "560");
+      return {
+        co,
+        tip: (ref: string) => git(remote, "rev-parse", ref),
+        branches: (pattern: string) => git(remote, "branch", "--list", pattern),
+        show: (spec: string) => execFileSync("git", ["show", spec], { cwd: remote }),
+      };
+    }
+
+    function serve(o: {
+      inputs: Record<string, unknown>;
+      result?: Record<string, unknown>;
+      open?: boolean;
+    }) {
+      on("GET", /\/api\/tickets\/abc123$/, () =>
+        ticket({
+          target: "platform",
+          area: "api",
+          state: "running",
+          branch: "hotfix/x-abc123",
+          pr_number: o.open ? 7 : null,
+          inputs: JSON.stringify({ base: "main", hashes: [], ...o.inputs }),
+        }),
+      );
+      on("GET", /\/api\/tickets\/abc123\/result$/, () =>
+        result({ patch: change("one", "three"), baselines: [home], ...o.result }),
+      );
+      on("GET", /api\.github\.com\/repos\/nwplus\/platform\/pulls\?head=/, () =>
+        o.open ? [{ number: 7, html_url: PLATFORM_PR }] : [],
+      );
+      on("GET", /api\.github\.com\/user$/, () => ({ id: 7, login: "hotfix-bot" }));
+      on(
+        "GET",
+        /\/api\/tickets\/abc123\/baselines\/e2e\/baselines\/\w+\.png\?run=560$/,
+        () => new Response(PNG),
+      );
+      on("POST", /api\.github\.com\/repos\/nwplus\/platform\/pulls$/, () => ({
+        number: 7,
+        html_url: PLATFORM_PR,
+      }));
+      on(
+        "DELETE",
+        /\/api\/tickets\/abc123\/baselines\?run=560$/,
+        () => new Response(null, { status: 204 }),
+      );
+      on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+    }
+    const texts = () => sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text);
+
+    it("opens the draft from the template, with one unticked Preview line, a Size table and the checked baselines", async () => {
+      const { co, tip, show } = platform();
+      serve({ inputs: { mode: "fix" } });
+      await publish("abc123", co);
+
+      const pull = sent("POST", /api\.github\.com\/repos\/nwplus\/platform\/pulls$/)[0]?.body as {
+        body: string;
+      };
+      expect(pull).toMatchObject({ draft: true, base: "main", head: "hotfix/x-abc123" });
+      expect(pull.body.split(PREVIEW_OFF)).toHaveLength(2);
+      expect(pull.body).not.toMatch(/\[[xX]\]\s+\*\*Preview/);
+      expect(pull.body).toContain(
+        "goes here -->\n\n| Area | Files | + | − |\n|---|---:|---:|---:|\n| e2e baselines (images) | 1 | 0 | 0 |\n| Code | 1 | 1 | 1 |\n",
+      );
+      expect(pull.body).toContain(
+        "1 e2e baseline re-recorded in the Playwright image and checked with a second run: `e2e/baselines/home.png`.",
+      );
+      // This run's copy, checked, then in the bot's one commit byte for byte, and cleared after.
+      expect(sent("GET", /\/baselines\//).map((c) => c.url)).toEqual([
+        "https://bot.test/api/tickets/abc123/baselines/e2e/baselines/home.png?run=560",
+      ]);
+      expect(show("hotfix/x-abc123:e2e/baselines/home.png")).toEqual(PNG);
+      expect(tip("hotfix/x-abc123~1")).toBe(tip("main"));
+      expect(sent("DELETE", /\/baselines\?run=560$/)).toHaveLength(1);
+      // The token went in git's env, never the push's URL (the remote only stands in for the plain
+      // one) or .git/config.
+      expect(process.env.GIT_CONFIG_VALUE_0).toBe(gitAuthEnv("ghs_test").GIT_CONFIG_VALUE_0);
+      expect(readFileSync(join(co, ".git/config"), "utf8")).not.toContain("ghs_test");
+      expect(texts()).toEqual([`done\n<${PLATFORM_PR}|Draft PR>. 1 e2e baseline re-recorded.`]);
+    });
+
+    it("fails a baseline whose bytes changed since the fix job checked them, pushing nothing", async () => {
+      const { co, branches } = platform();
+      serve({
+        inputs: { mode: "fix" },
+        result: { baselines: [{ ...home, sha256: "0".repeat(64) }] },
+      });
+      await publish("abc123", co);
+      expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([
+        { state: "failed", error: "a baseline changed after the fix job checked it" },
+      ]);
+      expect(texts()).toEqual(["done"]);
+      expect(branches("hotfix/*")).toBe("");
+      expect(sent("POST", /api\.github\.com/)).toEqual([]);
+    });
+
+    it.each([
+      ["the e2e flows failed with the fix", "the e2e flows failed with the fix"],
+      [null, "the e2e run didn't finish"],
+    ])(
+      "fails with the fix job's baseline reason (%s), after what the agent found",
+      async (reason, error) => {
+        const { co, branches } = platform();
+        serve({
+          inputs: { mode: "fix" },
+          result: { baselines: [], baselines_ok: false, baselines_reason: reason },
+        });
+        await publish("abc123", co);
+        expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([
+          { state: "failed", error },
+        ]);
+        expect(texts()).toEqual(["done"]);
+        expect(sent("GET", /\/baselines\//)).toEqual([]);
+        expect(branches("hotfix/*")).toBe("");
+      },
+    );
+
+    it("pushes a follow-up straight to the PR's branch, with no side branch or Push to the PR", async () => {
+      const { co, tip, branches } = platform({ pr: true, ref: "hotfix/x-abc123" });
+      const head = tip("hotfix/x-abc123");
+      serve({
+        inputs: { mode: "followup" },
+        open: true,
+        result: {
+          patch: change("two", "three"),
+          baselines: [home, { ...home, path: "e2e/baselines/teams.png" }],
+        },
+      });
+      await publish("abc123", co);
+      expect(tip("hotfix/x-abc123~1")).toBe(head);
+      expect(branches("hotfix/abc123-*")).toBe("");
+      expect(sent("PUT", /\/api\/settings\/push:/)).toEqual([]);
+      expect(texts()).toEqual([
+        `done\n<${PLATFORM_PR}|Draft PR> (new commit). 2 e2e baselines re-recorded.`,
+      ]);
+      expect(JSON.stringify(sent("POST", /chat\.postMessage/).map(slackArgs))).not.toContain(
+        "push_followup",
+      );
+    });
+
+    it("redoes on the latest base and pushes it over the PR's branch", async () => {
+      const { co, tip, branches } = platform({ pr: true });
+      serve({ inputs: { mode: "redo", head: tip("hotfix/x-abc123") }, open: true });
+      await publish("abc123", co);
+      expect(tip("hotfix/x-abc123~1")).toBe(tip("main"));
+      expect(branches("hotfix/abc123-*")).toBe("");
+      expect(sent("PUT", /\/api\/settings\/push:/)).toEqual([]);
+      expect(texts()).toEqual([
+        "done\nRedone on the latest main and pushed to the PR. 1 e2e baseline re-recorded.",
+      ]);
+    });
+
+    it("leaves the PR's branch alone on a redo once it moved past the head the watcher saw", async () => {
+      const { co, tip } = platform({ pr: true });
+      const now = tip("hotfix/x-abc123");
+      serve({ inputs: { mode: "redo", head: tip("main~1") }, open: true });
+      await expect(publish("abc123", co)).rejects.toThrow(/stale info/);
+      expect(tip("hotfix/x-abc123")).toBe(now);
+      expect(sent("PATCH", /\/api\/tickets\/abc123$/).at(-1)?.body).toEqual({
+        state: "pr_open",
+        error: "publishing failed",
+      });
+    });
+
+    // KV is eventually consistent, so an upload from a minute ago may not show yet.
+    it("waits for a baseline the Worker doesn't show yet, but not for a bad one", async () => {
+      const co = checkout();
+      const url = /\/baselines\/e2e\/baselines\/home\.png\?run=560$/;
+      on("GET", url, () =>
+        sent("GET", url).length > 1 ? new Response(PNG) : new Response("no", { status: 404 }),
+      );
+      on("GET", /never\.png\?run=560$/, () => new Response("no", { status: 404 }));
+      const add = (list: { path: string; sha256: string }[], tries?: number) =>
+        addBaselines({ ticket: "abc123", run: "560", list, e2e, checkout: co, tries, waitMs: 0 });
+
+      expect(await add([home])).toBeNull();
+      expect(sent("GET", url)).toHaveLength(2);
+      expect(readFileSync(join(co, home.path))).toEqual(PNG);
+      expect(
+        execFileSync("git", ["diff", "--cached", "--name-only"], { cwd: co, encoding: "utf8" }),
+      ).toBe(`${home.path}\n`);
+      expect(await add([{ ...home, path: "e2e/baselines/never.png" }], 3)).toBe(
+        "a baseline never showed up on the Worker",
+      );
+      expect(sent("GET", /never\.png/)).toHaveLength(3);
+      // Wrong bytes stay wrong, so one read.
+      expect(await add([{ ...home, sha256: "0".repeat(64) }])).toBe(
+        "a baseline changed after the fix job checked it",
+      );
+      expect(sent("GET", url)).toHaveLength(3);
+    });
+
+    it("refuses every kind of bad baseline, and nothing reaches the checkout", async () => {
+      const co = checkout();
+      const text = Buffer.from("not a png at all");
+      const big = Buffer.concat([PNG, Buffer.alloc(10 * 1024 * 1024)]);
+      const bytes: Record<string, Buffer<ArrayBuffer>> = {
+        "text.png": text,
+        "big.png": big,
+        "home.png": PNG,
+      };
+      on(
+        "GET",
+        /\/baselines\/e2e\/baselines\/\w+\.png\?run=560$/,
+        (c) => new Response(bytes[c.url.match(/(\w+\.png)\?/)?.[1] ?? ""]),
+      );
+      const one = (path: string, body = PNG) => ({ path, sha256: sha(body) });
+      const notPng = "a baseline file wasn't a plain PNG";
+      const cases: [{ path: string; sha256: string }[], string][] = [
+        [
+          Array.from({ length: 11 }, (_, i) => one(`e2e/baselines/${i}.png`)),
+          "it changes 11 e2e baselines, more than the 10 a bot PR may",
+        ],
+        [[one("e2e/baselines/../x.png")], notPng],
+        [[one("/e2e/baselines/x.png")], notPng],
+        [[one("e2e/flows/x.png")], notPng],
+        [[one("e2e/baselines/x.txt")], notPng],
+        [[one("e2e/baselines/text.png", text)], notPng],
+        [[one("e2e/baselines/big.png", big)], notPng],
+        [[one("e2e/baselines/home.png", text)], "a baseline changed after the fix job checked it"],
+      ];
+      for (const [list, reason] of cases)
+        expect(
+          await addBaselines({ ticket: "abc123", run: "560", list, e2e, checkout: co, waitMs: 0 }),
+        ).toBe(reason);
+      // The count and the paths go first, so only the last three were fetched.
+      expect(sent("GET", /\/baselines\//)).toHaveLength(3);
+      expect(execFileSync("git", ["status", "--porcelain"], { cwd: co, encoding: "utf8" })).toBe(
+        "",
+      );
+    });
   });
 });
 

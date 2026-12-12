@@ -75,6 +75,16 @@ export async function apiText(path: string) {
   return res.text();
 }
 
+// No path in the error: publish's log is public, and a baseline's path names a platform file.
+export async function apiBytes(path: string) {
+  const res = await fetch(`${need("WORKER_URL")}/api${path}`, {
+    headers: { authorization: `Bearer ${need("HOTFIX_API_SECRET")}` },
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`api GET bytes: ${res.status}`);
+  return Buffer.from(await res.arrayBuffer());
+}
+
 // Posts and updates don't unfurl unless the call asks: only a ticket's post does, so its hidden
 // source link shows the reporter's message as a preview card.
 const QUIET = { unfurl_links: false, unfurl_media: false };

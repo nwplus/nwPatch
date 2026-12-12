@@ -65,7 +65,7 @@ jobs:
           HOTFIX_INSTALL_BROWSERS: "1"
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
-          GH_TOKEN: ${{ steps.app.outputs.token || secrets.HOTFIX_PAT }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           node jobs/src/watch.ts "$TARGET"
@@ -110,6 +110,6 @@ jobs:
       - name: Clean up
         env:
           HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
-          GH_TOKEN: ${{ steps.app.outputs.token || secrets.HOTFIX_PAT }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
           HOTFIX_APP_SLUG: ${{ vars.HOTFIX_APP_SLUG }}
         run: node jobs/src/cleanup.ts "$TARGET"

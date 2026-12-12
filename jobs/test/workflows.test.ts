@@ -267,6 +267,38 @@ describe("workflow secrets", () => {
     );
   });
 
+  // A private target needs the App's token to check out and fetch its base, kept in git's env. And
+  // publish waits for a prepare that passed: its read-token steps run after it sets go.
+  it("checks out a private target in publish with the App's token, only after prepare passed", () => {
+    const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
+    const job = ticket.jobs.publish as {
+      if: string;
+      steps: {
+        name?: string;
+        uses?: string;
+        with?: Record<string, unknown>;
+        env?: Record<string, string>;
+        run?: string;
+      }[];
+    };
+    expect(job.if).toBe(
+      "always() && needs.prepare.result == 'success' && needs.prepare.outputs.go == 'true'",
+    );
+    const target = job.steps.find(
+      (s) => s.uses?.startsWith("actions/checkout") && s.with?.repository,
+    );
+    expect(target?.with).toMatchObject({
+      token: expr("steps.app.outputs.token || github.token"),
+      "persist-credentials": false,
+    });
+    const base = job.steps.find((s) => s.name === "Fetch the base for the gate");
+    expect(base?.env).toMatchObject({ GH_TOKEN: expr("steps.app.outputs.token") });
+    expect(base?.run).toContain("GIT_CONFIG_KEY_0=http.https://github.com/.extraheader");
+    expect(base?.run).not.toMatch(/^\s*git\b.*GH_TOKEN/m);
+    // The PAT is gone: the App's token or nothing.
+    expect(workflows.filter(({ wf }) => secretsIn(wf).names.includes("HOTFIX_PAT"))).toEqual([]);
+  });
+
   it("never gives the fix jobs the App's key or the read token", () => {
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
     const holders = (wf: Workflow) =>

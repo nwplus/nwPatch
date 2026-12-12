@@ -389,7 +389,8 @@ jobs:
   # It never runs the patched code.
   publish:
     needs: [prepare, fix, fix-subscription]
-    if: always() && needs.prepare.outputs.go == 'true'
+    # prepare's read-token steps run after it sets go, so go alone isn't enough.
+    if: always() && needs.prepare.result == 'success' && needs.prepare.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -423,16 +424,24 @@ jobs:
           path: target
           fetch-depth: 50
           persist-credentials: false
+          token: ${{ steps.app.outputs.token || github.token }}
+      # A private repo needs the token, in git's env rather than its command line or .git/config.
       - name: Fetch the base for the gate
         env:
           BASE: ${{ needs.prepare.outputs.base }}
-        run: git -C target fetch --depth=50 origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          if [ -n "$GH_TOKEN" ]; then
+            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          fi
+          git -C target fetch --depth=50 origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
       - name: Publish
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
-          # The App token triggers the target's own workflows (preview, CI); the PAT is the fallback.
-          GH_TOKEN: ${{ steps.app.outputs.token || secrets.HOTFIX_PAT }}
+          # The App token triggers the target's own workflows (preview, CI).
+          GH_TOKEN: ${{ steps.app.outputs.token }}
           HOTFIX_APP_SLUG: ${{ vars.HOTFIX_APP_SLUG }}
         run: node jobs/src/publish.ts "$TICKET_ID" "$GITHUB_WORKSPACE/target"
 
@@ -477,7 +486,7 @@ jobs:
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
-          GH_TOKEN: ${{ steps.app.outputs.token || secrets.HOTFIX_PAT }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
         run: node jobs/src/push.ts "$TICKET_ID" "$COMMIT"
 
   # A lead read the diff and pressed Open the PR (pr_gate none). GitHub's API only, with no checkout
@@ -521,7 +530,7 @@ jobs:
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
-          GH_TOKEN: ${{ steps.app.outputs.token || secrets.HOTFIX_PAT }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
         run: node jobs/src/open.ts "$TICKET_ID" "$COMMIT"
 
   # Anything above that crashed: mark the ticket failed so the Worker posts a Retry button.
