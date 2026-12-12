@@ -65,9 +65,24 @@ export function assemblePrompt(o: {
   const { target, area, ticket, frame } = o;
   const viewport = reportViewport(ticket.viewport);
   const iphone = iphoneReport(ticket);
+  const { stack } = target;
+  // fill() runs once, so these carry their own values already.
+  const shotArgs = "--viewport WxH [--browser webkit] [--section id] --out file.png";
+  const shotUsage = stack
+    ? `\`node ${SHOT} --url <app url> ${shotArgs}\``
+    : `\`node ${SHOT} --serve <out dir> ${shotArgs}\``;
+  const localNote = stack
+    ? "The stack is already running, so open its URLs straight in the browser. Hot reload picks up your edits."
+    : `The local build is served at ${o.localUrl}, straight from \`${area.build.out ?? ""}/\`, so after a rebuild just navigate to it again.`;
   const vars: Record<string, string> = {
     REPORT_DIR: o.reportDir,
     LOCAL_URL: o.localUrl,
+    SHOT_USAGE: shotUsage,
+    LOCAL_NOTE: localNote,
+    STACK_URLS: Object.entries(stack?.ready ?? {})
+      .map(([name, url]) => `${name} ${new URL(url).origin}`)
+      .join(", "),
+    BASELINES: stack?.e2e.baselines ?? "",
     URLS: [area.urls.staging, area.urls.prod].join(", "),
     PATHS: area.paths.join(", "),
     MAX_FILES: String(area.max_diff.files),
@@ -96,7 +111,7 @@ export function assemblePrompt(o: {
   parts.push(
     `# This area: ${target.name}, ${area.id}\n\n${area.notes.trim() || "No extra notes."}`,
   );
-  parts.push(fill(playbook("site-bug"), vars));
+  parts.push(fill(playbook(stack ? "platform" : "site-bug"), vars));
   if (ticket.kind !== "site-bug") {
     parts.push(
       `# Why this one is running\n\nA lead pressed Fix it anyway on a ${ticket.kind} ticket.\n\n${fill(playbook(ticket.kind), vars)}`,

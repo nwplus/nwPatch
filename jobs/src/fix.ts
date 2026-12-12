@@ -67,9 +67,10 @@ export async function runAgentStep(o: {
   transcript: string;
 }) {
   mkdirSync(join(o.reportDir, "shots"), { recursive: true });
-  const { url, server } = await serve(join(o.cwd, o.area.build.out ?? "."));
+  // A stack target runs its own dev servers, so there's no folder to serve.
+  const served = o.target.stack ? null : await serve(join(o.cwd, o.area.build.out ?? "."));
   try {
-    const prompt = assemblePrompt({ ...o, reportDir: o.reportDir, localUrl: url });
+    const prompt = assemblePrompt({ ...o, reportDir: o.reportDir, localUrl: served?.url ?? "" });
     writeFileSync(join(o.reportDir, "prompt.md"), prompt);
     return await runAgent({
       prompt,
@@ -81,9 +82,9 @@ export async function runAgentStep(o: {
       iphone: iphoneReport(o.ticket),
     });
   } finally {
-    server.close();
+    served?.server.close();
     // chromium keeps its sockets open
-    server.closeAllConnections();
+    served?.server.closeAllConnections();
   }
 }
 

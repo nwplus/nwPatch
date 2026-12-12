@@ -15,6 +15,7 @@ export const ALLOWED_TOOLS = [
   "Bash(npx playwright *)",
   "Bash(git status*)",
   "Bash(git diff*)",
+  "Bash(just gen-client)",
 ];
 
 export const BROWSER_TOOLS = [

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  ALLOWED_TOOLS,
   agentEnv,
   BROWSER_TOOLS,
   browserServer,
@@ -253,5 +254,11 @@ describe("the agent's browser", () => {
       "Read(//proc/**)",
     ]);
     expect(BROWSER_TOOLS.filter((t) => DENIED_TOOLS.includes(t))).toEqual([]);
+  });
+});
+
+describe("allowed tools", () => {
+  it("lets the agent regenerate the client", () => {
+    expect(ALLOWED_TOOLS).toContain("Bash(just gen-client)");
   });
 });
