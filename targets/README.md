@@ -1,9 +1,9 @@
 # @nwplus/hotfix-targets
 
-The registry of repos the bot works on. One YAML file per repo (`*.yaml` in this folder), validated by `src/schema.ts`. A target has one or more areas (path scopes with their own risk, kinds, build and diff limits), so a site repo has one area and a monorepo has one per app. A new launch is a new file, not new code. How to write one: `docs/add-a-target.md`.
+The registry of repos the bot works on. One YAML file per repo (`*.yaml` in this folder), validated by `src/schema.ts`. A target has one or more areas (path scopes with their own risk, kinds, build and diff limits), so a monorepo has one per app. A new repo is a new file, not new code. How to write one: `docs/add-a-target.md`.
 
 - `src/schema.ts`: the zod schema and `parseTargets` (also checks ids and channels are unique).
-- `src/helpers.ts`: phase and routing helpers (`baseBranch`, `siteUrl`, `targetForChannel`, `isLead`). Type-only imports, so the Worker can use it without bundling zod.
+- `src/helpers.ts`: routing helpers (`baseBranch`, `siteUrl`, `targetForChannel`, `isLead`). Type-only imports, so the Worker can use it without bundling zod.
 - `src/load.ts`: reads and validates every YAML file here (Node only).
 - `src/to-json.ts`: writes `worker/gen/targets.gen.json`, which the Worker bundles since it can't read files at runtime.
 

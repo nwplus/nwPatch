@@ -30,7 +30,7 @@ env:
 jobs:
   # Its own VM, no agent, no target code.
   # The anthropic-triage environment puts its name in the OIDC subject, which is what Anthropic's
-  # federation rule matches. With all four ids set (docs/setup.md step 13) the model calls use
+  # federation rule matches. With all four ids set (docs/setup.md step 9) the model calls use
   # federation; until then, the key.
   triage:
     if: github.event.action == 'triage' || inputs.message_id != ''

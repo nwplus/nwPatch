@@ -29,7 +29,7 @@ const MEDIA: Record<string, "image/png" | "image/jpeg" | "image/gif" | "image/we
   ".webp": "image/webp",
 };
 
-// Workload identity federation (docs/setup.md step 13) once all four are set, the key until then.
+// Workload identity federation (docs/setup.md step 9) once all four are set, the key until then.
 const FEDERATION = [
   "ANTHROPIC_FEDERATION_RULE_ID",
   "ANTHROPIC_ORGANIZATION_ID",
@@ -44,7 +44,7 @@ export async function ask<T>(a: Ask): Promise<Answer<T>> {
   if (!process.env.GITHUB_ACTIONS) return viaCli<T>(a);
   const missing = FEDERATION.filter((k) => !process.env[k]).join(", ");
   throw new Error(
-    `No Anthropic access in this job: set the ANTHROPIC_API_KEY repo secret (docs/setup.md step 8), or all four federation variables (missing ${missing}; step 13).`,
+    `No Anthropic access in this job: set the ANTHROPIC_API_KEY repo secret (docs/setup.md step 7), or all four federation variables (missing ${missing}; step 9).`,
   );
 }
 

@@ -1174,7 +1174,7 @@ describe("publish", () => {
     });
     const msg = sent("POST", /chat\.postMessage/).map(slackArgs)[0];
     expect(msg?.text).toBe(
-      "Sam's Claude plan token was refused, so it has expired or been revoked. They can reconnect it (setup step 12) and press again, or use your own plan.",
+      "Sam's Claude plan token was refused, so it has expired or been revoked. They can reconnect it (setup step 8) and press again, or use your own plan.",
     );
     expect(msg?.blocks).toContain("fix_subscription");
   });
@@ -2132,7 +2132,7 @@ describe("model seam", () => {
       ANTHROPIC_API_KEY: "",
     });
     await expect(ask(simple)).rejects.toThrow(
-      "set the ANTHROPIC_API_KEY repo secret (docs/setup.md step 8), or all four federation variables (missing ANTHROPIC_ORGANIZATION_ID, ANTHROPIC_WORKSPACE_ID; step 13)",
+      "set the ANTHROPIC_API_KEY repo secret (docs/setup.md step 7), or all four federation variables (missing ANTHROPIC_ORGANIZATION_ID, ANTHROPIC_WORKSPACE_ID; step 9)",
     );
     expect(calls).toEqual([]);
   });

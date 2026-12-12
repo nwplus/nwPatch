@@ -217,7 +217,7 @@ async function planLimit(
     : { user: {} as { real_name?: string; profile?: { display_name?: string } } };
   const name = slackText(user.profile?.display_name || user.real_name || "Someone");
   const text = refused
-    ? `${name}'s Claude plan token was refused, so it has expired or been revoked. They can reconnect it (setup step 12) and press again, or use your own plan.`
+    ? `${name}'s Claude plan token was refused, so it has expired or been revoked. They can reconnect it (setup step 8) and press again, or use your own plan.`
     : `${name}'s Claude plan hit its usage limit.${resetText(resets)} Press again later, or use your own plan.`;
   const again =
     mode === "redo"
