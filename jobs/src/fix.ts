@@ -189,6 +189,8 @@ export type Inputs = {
   images: number[];
   frame: { file: number; label: string; page: boolean; width: number } | null;
   hashes: string[];
+  // Private targets only ever run on a plan, and later steps keep their code out of public logs.
+  private: boolean;
   // A redo: the PR head the watcher saw conflicting. Push to the PR only replaces that head.
   head?: string;
 };
@@ -248,6 +250,25 @@ async function prepareRun(
   // Whose plan: only ever the presser, as the Worker confirms from the unused press it holds.
   // Nothing in the dispatch names an owner, and nothing falls back to anyone else's plan.
   const plan = auth === "subscription";
+  // A private repo never runs on the club's key, so an API run goes back to the plan button.
+  if (target.private && !plan) {
+    const pressed = mode === "fix" && ticket.state === "queued";
+    if (pressed) await api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "routed" } });
+    const text = "This repo is private, so its fixes only run on a lead's Claude plan.";
+    if (ticket.channel && ticket.thread_ts)
+      await post(
+        ticket.channel,
+        ticket.thread_ts,
+        text,
+        pressed
+          ? [
+              { type: "section", text: { type: "mrkdwn", text } },
+              { type: "actions", elements: [planButton(ticket.id)] },
+            ]
+          : undefined,
+      );
+    return null;
+  }
   let planOwner: string | null = null;
   if (plan) {
     const claimed =
@@ -413,6 +434,7 @@ async function prepareRun(
     images,
     frame,
     hashes,
+    private: !!target.private,
     head: conflict?.head,
   };
   await api(`/tickets/${ticket.id}/inputs`, { method: "PUT", body: inputs });
@@ -599,6 +621,9 @@ if (import.meta.main) {
       output("ref", inputs.mode === "followup" ? inputs.branch : inputs.base);
       output("base", inputs.base);
       output("build_env", area?.build.env ?? "");
+      const t = getTarget(inputs.ticket.target);
+      output("private", String(!!t.private));
+      output("stack", String(!!t.stack));
       output("auth", auth);
       // The only source of the plan environment's name: the presser, as the Worker confirmed.
       if (inputs.plan_owner && PLAN_OWNER_ID.test(inputs.plan_owner))

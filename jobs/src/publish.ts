@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Area } from "@nwplus/hotfix-targets";
+import type { Area, Target } from "@nwplus/hotfix-targets";
 import { gatePaths } from "@nwplus/hotfix-targets/helpers";
 import { getTarget } from "@nwplus/hotfix-targets/load";
 import { planButton, redoButton, slackText } from "@nwplus/hotfix-targets/shared";
@@ -102,7 +102,13 @@ export function resetText(resets: string | null) {
 
 // A plan out of usage isn't a failure: the ticket waits again with the buttons, so the same lead
 // can press later or someone else can use their own plan.
-async function planLimit(t: Ticket, mode: Inputs["mode"], resets: string | null, refused = false) {
+async function planLimit(
+  t: Ticket,
+  target: Target,
+  mode: Inputs["mode"],
+  resets: string | null,
+  refused = false,
+) {
   await api(`/tickets/${t.id}`, {
     method: "PATCH",
     body: {
@@ -135,7 +141,9 @@ async function planLimit(t: Ticket, mode: Inputs["mode"], resets: string | null,
         : [
             planButton(t.id),
             // Fix it anyway runs on the API, so only while the Worker holds the agent's key.
-            ...((await plansOn()).api ? [button("Fix it anyway", "fix_anyway", t.id)] : []),
+            ...((await plansOn()).api && !target.private
+              ? [button("Fix it anyway", "fix_anyway", t.id)]
+              : []),
           ];
   await post(t.channel, t.thread_ts, text, [
     { type: "section", text: { type: "mrkdwn", text } },
@@ -204,9 +212,9 @@ async function publishRun(ticketId: string, checkout: string) {
   if (!parsed.success) return fail("the fix job didn't hand back a result");
   const result: Result = parsed.data;
   if (result.agent_limit && t.auth === "subscription")
-    return planLimit(t, inputs.mode, result.agent_limit.resets);
+    return planLimit(t, target, inputs.mode, result.agent_limit.resets);
   if (t.auth === "subscription" && !result.agent_ok && result.agent_error === "plan token refused")
-    return planLimit(t, inputs.mode, null, true);
+    return planLimit(t, target, inputs.mode, null, true);
   if (!result.agent_ok) return fail(`the agent stopped (${result.agent_error ?? "unknown"})`);
   // The summary goes in Slack and, under pr_gate environment, the PR. A run that commits nothing
   // posts it too, so a lead sees what the agent found, like where a fix it couldn't make belongs.

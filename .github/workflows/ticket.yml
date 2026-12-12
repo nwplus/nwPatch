@@ -142,6 +142,8 @@ jobs:
       ref: ${{ steps.prepare.outputs.ref }}
       base: ${{ steps.prepare.outputs.base }}
       build_env: ${{ steps.prepare.outputs.build_env }}
+      private: ${{ steps.prepare.outputs.private }}
+      stack: ${{ steps.prepare.outputs.stack }}
       auth: ${{ steps.prepare.outputs.auth }}
       plan_owner: ${{ steps.prepare.outputs.plan_owner }}
     env:
@@ -175,7 +177,7 @@ jobs:
   # Worker's metered proxy), the screenshot upload and the hand-off to publish all go through it.
   fix:
     needs: prepare
-    if: needs.prepare.outputs.go == 'true' && needs.prepare.outputs.auth != 'subscription'
+    if: needs.prepare.outputs.go == 'true' && needs.prepare.outputs.auth != 'subscription' && needs.prepare.outputs.private != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:

@@ -2381,11 +2381,16 @@ describe("fixes on a lead's own Claude plan", () => {
       actions: [{ action_id, value }],
     });
 
-  async function setup(state = "routed", auth: "api" | "subscription" = "api") {
+  async function setup(
+    state = "routed",
+    auth: "api" | "subscription" = "api",
+    on: string = base.target,
+  ) {
     const s = store();
     await message(s, `${QA}-50.000`, MEMBER);
     let t = await newTicket(s, {
       ...base,
+      target: on,
       message_id: `${QA}-50.000`,
       state: "queued",
       channel: HOTFIX,
@@ -2395,6 +2400,7 @@ describe("fixes on a lead's own Claude plan", () => {
       t = (await s.updateTicket(t.id, { state: state as "routed" })) as Ticket;
     if (auth === "subscription") await s.setAuth(t.id, "subscription");
     const made = makeDeps(s);
+    made.deps.targets = [target, privateTarget];
     made.deps.planOwners = [OWNER, OWNER2];
     const replies: string[] = [];
     made.deps.fetcher = async (_u, init) => {
@@ -2676,6 +2682,31 @@ describe("fixes on a lead's own Claude plan", () => {
     expect(waiting?.args.text).toMatch(
       new RegExp(`^<@${OWNER}> <@${OWNER2}>, this waits for your Claude plan\\. `),
     );
+  });
+
+  it("treats a private target as having no key: the queue sends it to the plan button", async () => {
+    const { s, t, deps, calls, dispatched } = await setup("queued", "api", "platform");
+    expect(deps.secrets.anthropic).not.toBe("");
+    await drainQueue(deps, privateTarget);
+    expect(dispatched).toEqual([]);
+    expect((await s.getTicket(t.id))?.state).toBe("routed");
+    const waiting = calls.find((c) =>
+      JSON.stringify(c.args.blocks ?? "").includes("Fix with my Claude plan"),
+    );
+    expect(waiting?.args.text).toContain("Fixes only run on a lead's Claude plan right now");
+  });
+
+  it("leaves Retry off a stopped private ticket even with a key", async () => {
+    const { t, app, deps, calls, settle } = await setup("running", "api", "platform");
+    expect(deps.secrets.anthropic).not.toBe("");
+    const body = JSON.stringify({ state: "failed", error: "the agent stopped" });
+    await app.fetch(api(`/tickets/${t.id}`, { method: "PATCH", body }));
+    await settle();
+    const stopped = calls.find((c) => String(c.args.text).includes("This one stopped"));
+    const blocks = JSON.stringify(stopped?.args.blocks);
+    expect(blocks).toContain("fix_subscription");
+    expect(blocks).not.toContain('"retry"');
+    expect(blocks).not.toContain("fix_anyway");
   });
 
   it("tells the jobs whether the plan buttons are on, who has them, and whether the Worker holds a key", async () => {

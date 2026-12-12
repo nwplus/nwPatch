@@ -701,6 +701,48 @@ describe("prepare on the owner's plan", () => {
   });
 });
 
+describe("prepare on a private target", () => {
+  const priv = () => ticket({ target: "platform", area: "api" });
+
+  it("refuses an API run, back to routed with the plan button, and stores no inputs", async () => {
+    on("GET", /\/api\/tickets\/abc123$/, priv);
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket({ state: "routed" }));
+    expect(await prepare("abc123")).toBeNull();
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([
+      { state: "routed" },
+    ]);
+    expect(sent("PUT", /\/inputs$/)).toEqual([]);
+    const note = sent("POST", /chat\.postMessage/)
+      .map(slackArgs)
+      .at(-1);
+    expect(note?.text).toBe("This repo is private, so its fixes only run on a lead's Claude plan.");
+    expect(note?.blocks).toContain("fix_subscription");
+  });
+
+  it("marks the inputs of a confirmed press as private", async () => {
+    process.env.GITHUB_RUN_ID = "560";
+    on("GET", /\/api\/tickets\/abc123$/, () => ({ ...priv(), auth: "subscription" }));
+    on("POST", /\/api\/tickets\/abc123\/claim-press$/, () => ({ owner: "U0OWNER002" }));
+    on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 0, per_day_usd: 40 }));
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket({ state: "running" }));
+    on("GET", /\/api\/messages\//, () => ({
+      channel: "C0QA",
+      ts: "100.000",
+      thread_ts: null,
+      user: "U1",
+      target: "platform",
+      ticket: null,
+    }));
+    on("POST", /conversations\.history/, () => ({ ok: true, messages: [{ ts: "100.000" }] }));
+    on("POST", /conversations\.replies/, () => ({ ok: true, messages: [] }));
+    on("GET", /files\.slack\.com\/a\.png/, () => new Response(new Uint8Array([1])));
+    on("PUT", /\/inputs$/, () => new Response(null, { status: 204 }));
+    const r = await prepare("abc123", undefined, "subscription");
+    delete process.env.GITHUB_RUN_ID;
+    expect(r?.private).toBe(true);
+  });
+});
+
 describe("publish", () => {
   function checkout() {
     const d = mkdtempSync(join(tmpdir(), "publish-"));

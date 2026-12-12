@@ -212,7 +212,14 @@ export async function report(dir: string) {
           update.channel,
           update.thread_ts,
           "Thanks, that's enough to go on.",
-          ticketBlocks(ticket, extra, link, plans.on, area.risk !== "never", plans.api),
+          ticketBlocks(
+            ticket,
+            extra,
+            link,
+            plans.on,
+            area.risk !== "never",
+            plans.api && !target.private,
+          ),
           PREVIEW,
         );
         // This post has the buttons now, so it's the one that changes when the ticket closes.
@@ -264,7 +271,7 @@ export async function report(dir: string) {
             null,
             plans.on,
             area.risk !== "never",
-            plans.api,
+            plans.api && !target.private,
             numbered ? n : null,
           ),
           PREVIEW,
@@ -273,7 +280,14 @@ export async function report(dir: string) {
           hotfix,
           null,
           fallback,
-          ticketBlocks(ticket, extra, link, plans.on, area.risk !== "never", plans.api),
+          ticketBlocks(
+            ticket,
+            extra,
+            link,
+            plans.on,
+            area.risk !== "never",
+            plans.api && !target.private,
+          ),
           PREVIEW,
         );
     await api(`/tickets/${ticket.id}`, {

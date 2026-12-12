@@ -101,6 +101,9 @@ const filesJson = (files: SlackFile[] = []) =>
 
 const targetOf = (d: Deps, t: Pick<Ticket, "target">) => d.targets.find((x) => x.id === t.target);
 
+// A private repo never runs on the club's key, even when the Worker holds one.
+const apiOn = (d: Deps, t: Target | undefined) => !!d.secrets.anthropic && !t?.private;
+
 // The channel's own target, or the only live one when a QA thread sits in a general channel.
 function pickTarget(d: Deps, channel: string) {
   const own = targetForChannel(d.targets, channel);
@@ -211,9 +214,9 @@ export async function drainQueue(d: Deps, target: Target) {
   )) {
     // The API path can't run: with a plan owner set, the ticket waits with their button instead.
     // That takes no run slot, so it happens before the limits below.
-    const noApi = !d.secrets.anthropic || (over && !t.force);
+    const noApi = !apiOn(d, target) || (over && !t.force);
     if (noApi && d.planOwners.length) {
-      const text = d.secrets.anthropic
+      const text = apiOn(d, target)
         ? "Today's budget is used up, so this waits for a person."
         : "Fixes only run on a lead's Claude plan right now, so this waits for Fix with my Claude plan.";
       await d.store.updateTicket(t.id, { state: "routed" });
@@ -304,7 +307,7 @@ export async function afterChange(d: Deps, before: Ticket, after: Ticket, outcom
       { type: "section", text: { type: "mrkdwn", text: `This one stopped: ${why}.` } },
       ...(plan ? [plan] : []),
       // Retry runs on the API, so it needs the Worker's key.
-      ...(off || !d.secrets.anthropic
+      ...(off || !apiOn(d, target)
         ? []
         : [
             {
@@ -804,7 +807,7 @@ async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promis
     if (!canMove(t.state, "queued"))
       return reply(`This ticket is ${t.state}, so there's nothing to start.`);
     // With no key the queue sends it back to the plan button, with its own note.
-    if (d.secrets.anthropic) await note(d, t, `<@${user}> started a fix. A job is on its way.`);
+    if (apiOn(d, target)) await note(d, t, `<@${user}> started a fix. A job is on its way.`);
     // A lead's Fix it anyway or Retry always runs on the API, even for a ticket the owner ran before.
     await d.store.setAuth(t.id, "api");
     await move(d, t, { state: "queued", force: action.action_id === "fix_anyway" ? 1 : t.force });

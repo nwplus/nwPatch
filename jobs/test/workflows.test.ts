@@ -204,6 +204,13 @@ describe("workflow secrets", () => {
     expect(caching(poisoned)).toEqual(["publish"]);
   });
 
+  it("never starts the API fix job for a private target", () => {
+    const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
+    expect(String(ticket.jobs.fix?.if)).toContain("needs.prepare.outputs.private != 'true'");
+    const outputs = (ticket.jobs.prepare as { outputs: Record<string, string> }).outputs;
+    expect(Object.keys(outputs)).toEqual(expect.arrayContaining(["private", "stack"]));
+  });
+
   // GitHub keeps its own value for these whatever a workflow's env says (GITHUB_TOKEN is just a
   // name), so the plan job's agent user once looked for the grant in the runner's temp folder.
   it("sets none of GitHub's own RUNNER_ or GITHUB_ variables in an env", () => {
