@@ -1639,6 +1639,14 @@ describe("ticket API", () => {
     expect((await app.fetch(api(closed, { method: "DELETE" }))).status).toBe(204);
     expect((await app.fetch(api(closed))).status).toBe(404);
     expect((await app.fetch(api("/settings/pr_closing:abc234"))).status).toBe(403);
+    // The watcher's note that a ticket's PR reached staging.
+    const staged = "/settings/staged:abc234";
+    const at = JSON.stringify({ at: "2026-12-12T00:00:00.000Z" });
+    expect((await app.fetch(api(staged, { method: "PUT", body: at }))).status).toBe(204);
+    expect(await (await app.fetch(api(staged))).json()).toEqual({ at: "2026-12-12T00:00:00.000Z" });
+    expect((await app.fetch(api(staged, { method: "DELETE" }))).status).toBe(204);
+    expect((await app.fetch(api(staged))).status).toBe(404);
+    expect((await app.fetch(api("/settings/staging:abc234"))).status).toBe(403);
     // The Figma settings a lead saves from Slack.
     const design = `/settings/design:${T}:site`;
     expect((await app.fetch(api(design, { method: "PUT", body: "{}" }))).status).toBe(204);

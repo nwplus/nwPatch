@@ -1156,7 +1156,7 @@ export async function tick(d: Deps, now = new Date()) {
 
 // What a job holding the API secret may read and write. Never gh_token, the JWKS or pause state.
 const SETTINGS =
-  /^(frames:[a-z0-9-]+|design:[a-z0-9-]+:[a-z0-9-]+|figma:[a-z0-9-]+:[a-z0-9-]+|(push|pr|pr_closed|conflict):[a-z0-9]{6})$/;
+  /^(frames:[a-z0-9-]+|design:[a-z0-9-]+:[a-z0-9-]+|figma:[a-z0-9-]+:[a-z0-9-]+|(push|pr|pr_closed|conflict|staged):[a-z0-9]{6})$/;
 const isPressKind = (k?: string): k is PressKind => k === "fix" || k === "followup" || k === "redo";
 const LEASES = /^figma-render:[a-z0-9-]+$/;
 
