@@ -1,4 +1,4 @@
-import type { Area, Target } from "@nwplus/hotfix-targets";
+import type { Target } from "@nwplus/hotfix-targets";
 import { activeLead, fixesOff, isLead, targetForChannel } from "@nwplus/hotfix-targets/helpers";
 import {
   canMove,
@@ -10,6 +10,7 @@ import {
   ticketBlocks,
 } from "@nwplus/hotfix-targets/shared";
 import { Hono } from "hono";
+import { designOf } from "./design.ts";
 import { daily } from "./digest.ts";
 import type { Dispatch, GithubReads } from "./github.ts";
 import { grantRoutes, type OidcConfig, type ProxyConfig } from "./grants.ts";
@@ -821,22 +822,6 @@ async function resume(d: Deps, target: Target) {
   }
   await drainQueue(d, target);
   for (const t of open) if (t.state === "pr_open") await tryFollowup(d, t);
-}
-
-export type Design = { file: string | null; page: string | null; thread: string | null };
-
-// What a lead saved from Slack wins over the target file, and TBD there means not set up yet.
-export async function designOf(d: Deps, t: Target, area: Area): Promise<Design> {
-  let saved: Partial<Design> = {};
-  try {
-    saved = JSON.parse((await d.store.getSetting(`design:${t.id}:${area.id}`)) ?? "{}");
-  } catch {}
-  const set = (v?: string | null) => (v && !v.endsWith("TBD") ? v : null);
-  return {
-    file: set(saved.file) ?? set(area.design?.figma?.file),
-    page: set(saved.page) ?? set(area.design?.figma?.page),
-    thread: set(saved.thread) ?? set(area.design?.frame_pack.slack_thread),
-  };
 }
 
 // At most one refresh run an hour, however it was asked for.

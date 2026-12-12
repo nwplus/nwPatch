@@ -69,4 +69,4 @@ areas:
           - U09L859D3CH   # Sarah
           - U071P1Z2CAH   # Angela
           - U08QV6CJBGB   # Mackenzie
-      figma: { file: FIGMA_FILE_KEY_TBD, page: FINAL_FOR_DEV_NODE_ID_TBD, token_expires: TBD }   # with FIGMA_TOKEN set, the bot keeps the frame pack itself
+      figma: { file: FIGMA_FILE_KEY_TBD, page: FINAL_FOR_DEV_NODE_ID_TBD }   # with FIGMA_TOKEN set, the bot keeps the frame pack itself

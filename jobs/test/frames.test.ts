@@ -321,7 +321,7 @@ describe("Figma settings saved in the Worker", () => {
     design: {
       ...area.design,
       frame_pack: { ...area.design.frame_pack, slack_thread: "TBD" },
-      figma: { file: "FIGMA_FILE_KEY_TBD", page: "PAGE_TBD", token_expires: "TBD" },
+      figma: { file: "FIGMA_FILE_KEY_TBD", page: "PAGE_TBD" },
     },
   };
   const worker = (reply: Response) => {

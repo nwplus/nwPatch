@@ -1,6 +1,8 @@
 import type { Target } from "@nwplus/hotfix-targets";
+import { isLead } from "@nwplus/hotfix-targets/helpers";
 import { slackText } from "@nwplus/hotfix-targets/shared";
 import type { Deps } from "./app.ts";
+import { designOf } from "./design.ts";
 import type { Ticket } from "./store.ts";
 
 const line = (t: Ticket) => `• ${slackText(t.summary)} (\`${t.id}\`)`;
@@ -43,25 +45,52 @@ export function digestText(target: Target, tickets: Ticket[], api: boolean) {
 
 const DAY = 86_400_000;
 
+const daysSince = (iso: string, now: Date) => Math.floor((now.getTime() - Date.parse(iso)) / DAY);
+
+// A GitHub read that fails just skips that reminder.
+async function secretAge(d: Deps, now: Date, secret: string, env?: string) {
+  try {
+    const at = await d.github.secretUpdatedAt(secret, env);
+    return at ? daysSince(at, now) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function figmaDue(d: Deps, t: Target, now: Date) {
+  const designs = await Promise.all(t.areas.filter((a) => a.design).map((a) => designOf(d, t, a)));
+  if (!designs.some((x) => x.file)) return false;
+  const age = await secretAge(d, now, "FIGMA_TOKEN");
+  return age === 76 || age === 83 || age === 89;
+}
+
+async function planReminders(d: Deps, now: Date) {
+  for (const user of d.planOwners) {
+    const t = d.targets.find((x) => x.phase !== "frozen" && isLead(x, user));
+    const channel = t?.slack.channels.find((c) => !c.endsWith("TBD"));
+    if (!channel) continue;
+    const age = await secretAge(d, now, "CLAUDE_CODE_OAUTH_TOKEN", `claude-plan-${user}`);
+    if (age !== 351 && age !== 358 && age !== 364) continue;
+    await d.slack.call("chat.postMessage", {
+      channel,
+      text: `<@${user}> your Claude plan token is nearly a year old and will stop working. Run \`/hotfix connect\` again to renew it.`,
+    });
+  }
+}
+
 export async function daily(d: Deps, now = new Date()) {
+  await planReminders(d, now);
   for (const t of d.targets) {
     if (t.phase === "frozen") continue;
     // The hotfix channel only; any later channels are just for intake.
     const channels = t.slack.channels.slice(0, 1).filter((c) => !c.endsWith("TBD"));
 
-    const expires = t.areas
-      .map((a) => a.design?.figma?.token_expires)
-      .find((x) => x && x !== "TBD");
-    if (expires) {
-      const days = Math.round((Date.parse(expires) - now.getTime()) / DAY);
-      if (days === 14 || days === 7 || days === 1) {
-        for (const channel of channels) {
-          await d.slack.call("chat.postMessage", {
-            channel,
-            text: `${t.slack.leads.map((l) => `<@${l}>`).join(" ")} the Figma token for ${t.name} expires in ${days} days (${expires}). Make a new one and update FIGMA_TOKEN and figma.token_expires (docs/runbook.md).`,
-          });
-        }
-      }
+    if (await figmaDue(d, t, now)) {
+      for (const channel of channels)
+        await d.slack.call("chat.postMessage", {
+          channel,
+          text: `${t.slack.leads.map((l) => `<@${l}>`).join(" ")} the Figma token for ${t.name} is nearly 90 days old. Run \`gh secret set FIGMA_TOKEN --repo ${d.oidc.repo}\` with a new one.`,
+        });
     }
 
     const open = await d.store.listTickets({ target: t.id, open: true });

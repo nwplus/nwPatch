@@ -1,7 +1,8 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
-import { createApp, designOf, drainQueue, loadPlanOwners, tick } from "../src/app.ts";
-import { digestText } from "../src/digest.ts";
+import { createApp, drainQueue, loadPlanOwners, tick } from "../src/app.ts";
+import { designOf } from "../src/design.ts";
+import { daily, digestText } from "../src/digest.ts";
 import { GRANT_MS } from "../src/grants.ts";
 import worker from "../src/index.ts";
 import { slackClient, verifySlack } from "../src/slack.ts";
@@ -1281,7 +1282,7 @@ describe("queue and cron", () => {
     expect(await state(slow)).toBe("running");
   });
 
-  it("posts the digest once a day, with the Figma reminder 14 days out, escaped", async () => {
+  it("posts the digest once a day, escaped", async () => {
     const s = store();
     await newTicket(s, {
       ...base,
@@ -1291,20 +1292,13 @@ describe("queue and cron", () => {
       summary: "<!here> sticky navbar",
       section: "navbar",
     });
-    const expiring = {
+    const two = {
       ...target,
       // A second listed channel is only for intake: nothing posts there.
       slack: { ...target.slack, channels: [HOTFIX, QA] },
-      areas: target.areas.map((a) => ({
-        ...a,
-        design: a.design && {
-          ...a.design,
-          figma: { file: "K", page: "1:2", token_expires: "2026-12-16" },
-        },
-      })),
     };
     const { deps, calls } = makeDeps(s);
-    deps.targets = [expiring];
+    deps.targets = [two];
     const at = new Date("2026-12-01T17:02:00Z");
     await tick(deps, at);
     await tick(deps, at);
@@ -1313,11 +1307,92 @@ describe("queue and cron", () => {
       .map((c) => String(c.args.text));
     expect(posts.filter((p) => p.includes("digest"))).toHaveLength(1);
     expect(posts.find((p) => p.includes("digest"))).toContain("&lt;!here&gt; sticky navbar");
-    expect(posts.some((p) => p.includes("expires in 14 days"))).toBe(true);
     expect(calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args.channel)).toEqual(
-      [HOTFIX, HOTFIX],
+      [HOTFIX],
     );
     expect(digestText(target, [], true)).toBeNull();
+  });
+});
+
+describe("token reminders", () => {
+  const at = new Date("2026-12-01T17:02:00Z");
+  const ago = (days: number) => new Date(at.getTime() - days * 86_400_000).toISOString();
+  const posted = (calls: { method: string; args: Record<string, unknown> }[]) =>
+    calls
+      .filter((c) => c.method === "chat.postMessage")
+      .map((c) => ({ channel: c.args.channel, text: String(c.args.text) }));
+  const planKey = `claude-plan-${LEAD}/CLAUDE_CODE_OAUTH_TOKEN`;
+
+  it("reminds a plan owner 14, 7 and 1 days before their token is a year old, in one hotfix channel", async () => {
+    const { deps, calls, github } = makeDeps(store());
+    deps.planOwners = [LEAD];
+    const days = async (n: number) => {
+      calls.length = 0;
+      github.secrets[planKey] = ago(n);
+      await daily(deps, at);
+      return posted(calls);
+    };
+    expect(await days(350)).toEqual([]);
+    expect(await days(351)).toEqual([
+      { channel: HOTFIX, text: expect.stringContaining(`<@${LEAD}>`) },
+    ]);
+    expect((await days(351))[0]?.text).toContain("/hotfix connect");
+    expect(await days(358)).toHaveLength(1);
+    expect(await days(364)).toHaveLength(1);
+    expect(await days(365)).toEqual([]);
+  });
+
+  it("skips a plan owner with no date, and carries on when GitHub fails", async () => {
+    const s = store();
+    await newTicket(s, {
+      ...base,
+      kind: "opinion",
+      message_id: "m",
+      state: "routed",
+      summary: "sticky navbar",
+      section: "navbar",
+    });
+    const { deps, calls, github } = makeDeps(s);
+    deps.planOwners = [LEAD];
+    await tick(deps, at);
+    expect(posted(calls)).toHaveLength(1);
+    expect(posted(calls)[0]?.text).toContain("digest");
+    github.fail = true;
+    github.secrets[planKey] = ago(351);
+    github.secrets.FIGMA_TOKEN = ago(76);
+    calls.length = 0;
+    await newTicket(s, {
+      ...base,
+      message_id: "n",
+      state: "routed",
+      kind: "opinion",
+      summary: "x",
+    });
+    await tick(deps, new Date(at.getTime() + 86_400_000));
+    expect(posted(calls).filter((p) => p.text.includes("digest"))).toHaveLength(1);
+    expect(posted(calls).filter((p) => !p.text.includes("digest"))).toEqual([]);
+  });
+
+  it("reminds the leads before FIGMA_TOKEN is 90 days old, for targets with Figma set", async () => {
+    const s = store();
+    const { deps, calls, github } = makeDeps(s);
+    const area = target.areas.find((a) => a.design);
+    if (!area) throw new Error("fixture needs a design area");
+    const days = async (n: number) => {
+      calls.length = 0;
+      github.secrets.FIGMA_TOKEN = ago(n);
+      await daily(deps, at);
+      return posted(calls);
+    };
+    expect(await days(76)).toEqual([]);
+    await s.setSetting(`design:${target.id}:${area.id}`, JSON.stringify({ file: "K" }));
+    expect(await days(75)).toEqual([]);
+    const one = await days(76);
+    expect(one).toEqual([{ channel: HOTFIX, text: expect.stringContaining(`<@${LEAD}>`) }]);
+    expect(one[0]?.text).toContain(`gh secret set FIGMA_TOKEN --repo ${OIDC.repo}`);
+    expect(await days(83)).toHaveLength(1);
+    expect(await days(89)).toHaveLength(1);
+    expect(await days(90)).toEqual([]);
   });
 });
 

@@ -71,7 +71,6 @@ const area = z.strictObject({
         .strictObject({
           file: z.string().regex(/^[A-Za-z0-9_]+$/),
           page: z.string().regex(/^[A-Za-z0-9_:-]+$/),
-          token_expires: z.union([z.iso.date(), z.literal("TBD")]),
         })
         .optional(),
     })
