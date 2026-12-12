@@ -1,6 +1,7 @@
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseFigmaLink } from "@nwplus/hotfix-targets/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { bandRows } from "../src/frame.ts";
 import {
@@ -8,7 +9,6 @@ import {
   indexPack,
   labelFor,
   type PackFile,
-  parseFigmaLink,
   pickFrame,
   refresh,
   slackPack,

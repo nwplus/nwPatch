@@ -1377,6 +1377,12 @@ describe("ticket API", () => {
     expect((await app.fetch(api(closed, { method: "DELETE" }))).status).toBe(204);
     expect((await app.fetch(api(closed))).status).toBe(404);
     expect((await app.fetch(api("/settings/pr_closing:abc234"))).status).toBe(403);
+    // The Figma settings a lead saves from Slack.
+    const design = `/settings/design:${T}:site`;
+    expect((await app.fetch(api(design, { method: "PUT", body: "{}" }))).status).toBe(204);
+    expect(
+      (await app.fetch(api("/settings/designer:x", { method: "PUT", body: "{}" }))).status,
+    ).toBe(403);
   });
 
   it("hands out the Figma render lease to one holder at a time", async () => {
@@ -2579,5 +2585,151 @@ describe("connecting a Claude plan", () => {
       `gh secret delete CLAUDE_CODE_OAUTH_TOKEN --env claude-plan-${MEMBER} --repo ${OIDC.repo}`,
     );
     expect((await s.planOwnerRows()).map((r) => r.user)).toEqual([LEAD]);
+  });
+});
+
+describe("Figma settings from Slack", () => {
+  const LINK = "https://www.figma.com/design/AbC123/Site?node-id=12-34";
+  const site = target.areas[0] as (typeof target.areas)[number];
+  const withThread = (slack_thread: string) => ({
+    ...target,
+    areas: [
+      {
+        ...site,
+        ...(site.design && {
+          design: { ...site.design, frame_pack: { ...site.design.frame_pack, slack_thread } },
+        }),
+      },
+    ],
+  });
+  const key = `design:${T}:site`;
+
+  function setup(t = withThread("TBD"), channel = HOTFIX) {
+    const s = store();
+    const made = makeDeps(s);
+    made.deps.targets = [t];
+    const app = createApp(made.deps);
+    const cmd = async (text: string, user = LEAD, ch = channel) => {
+      const res = await app.fetch(
+        await slackRequest(
+          "/slack/commands",
+          new URLSearchParams({ text, user_id: user, channel_id: ch }).toString(),
+        ),
+      );
+      await made.settle();
+      return ((await res.json()) as { text: string }).text;
+    };
+    const saved = async (k = key) => JSON.parse((await s.getSetting(k)) ?? "{}");
+    return { s, app, cmd, saved, ...made };
+  }
+
+  it("saves the Figma file and page from a link, keeping the key's case", async () => {
+    const { s, cmd } = setup();
+    await cmd(`figma ${LINK}`);
+    expect(JSON.parse((await s.getSetting(key)) ?? "{}")).toMatchObject({
+      file: "AbC123",
+      page: "12:34",
+    });
+  });
+
+  it("refuses a link that isn't to a Figma page, and saves nothing", async () => {
+    const { s, cmd } = setup();
+    for (const bad of ["https://www.figma.com/design/AbC123/Site", "https://example.com/x"]) {
+      expect(await cmd(`figma ${bad}`)).toContain("isn't a link to a Figma page");
+    }
+    expect(await s.getSetting(key)).toBeNull();
+  });
+
+  it("makes the frames thread once, and not at all when the target file has one", async () => {
+    const { cmd, saved, calls } = setup();
+    const posts = () => calls.filter((c) => c.method === "chat.postMessage");
+    await cmd(`figma ${LINK}`);
+    await cmd(`figma ${LINK}`);
+    expect(posts().length).toBe(1);
+    expect(posts()[0]?.args.channel).toBe(HOTFIX);
+    expect(String(posts()[0]?.args.text)).toContain("Frame pack");
+    expect((await saved()).thread).toBe("1790000000.000100");
+
+    const shipped = setup(withThread("1796176525.099519"));
+    await shipped.cmd(`figma ${LINK}`);
+    expect(shipped.calls.filter((c) => c.method === "chat.postMessage")).toEqual([]);
+  });
+
+  it("asks for FIGMA_TOKEN when it isn't set, and starts one refresh when it is", async () => {
+    const { cmd, github, dispatched } = setup();
+    const text = await cmd(`figma ${LINK}`);
+    expect(text).toContain(`gh secret set FIGMA_TOKEN --repo ${OIDC.repo}`);
+    expect(dispatched.filter((x) => x.type === "frames")).toEqual([]);
+    github.secrets.FIGMA_TOKEN = "2026-11-01T00:00:00Z";
+    await cmd(`figma ${LINK}`);
+    await cmd(`figma ${LINK}`);
+    expect(dispatched.filter((x) => x.type === "frames")).toEqual([
+      { type: "frames", payload: { target: T, force: false } },
+    ]);
+  });
+
+  it("still saves the link when GitHub can't be read, and says the token check failed", async () => {
+    const { cmd, github, saved, dispatched } = setup();
+    github.fail = true;
+    expect(await cmd(`figma ${LINK}`)).toContain("Couldn't check FIGMA_TOKEN");
+    expect(await saved()).toMatchObject({ file: "AbC123", page: "12:34" });
+    expect(dispatched.filter((x) => x.type === "frames")).toEqual([]);
+  });
+
+  it("shows what's saved, and when FIGMA_TOKEN last changed, for /hotfix figma with no link", async () => {
+    const { s, cmd, github } = setup();
+    await s.setSetting(key, JSON.stringify({ file: "AbC123", page: "12:34", thread: "111.222" }));
+    github.secrets.FIGMA_TOKEN = "2026-11-01T00:00:00Z";
+    const text = await cmd("figma");
+    for (const part of ["AbC123", "12:34", "2026-11-01"]) expect(text).toContain(part);
+  });
+
+  it("needs the area when a target has more than one design area", async () => {
+    const two = { ...withThread("1.1"), areas: [site, { ...site, id: "app" }] };
+    const { cmd, saved } = setup(two);
+    const text = await cmd(`figma ${LINK}`);
+    expect(text).toContain("site");
+    expect(text).toContain("app");
+    expect(await saved()).toEqual({});
+    await cmd(`figma app ${LINK}`);
+    expect(await saved(`design:${T}:app`)).toMatchObject({ file: "AbC123" });
+    expect(await saved()).toEqual({});
+  });
+
+  it("only lets leads set up Figma, in a target's channel", async () => {
+    const { s, cmd } = setup();
+    expect(await cmd(`figma ${LINK}`, MEMBER)).toContain("Only leads");
+    expect(await cmd(`figma ${LINK}`, LEAD, OUTSIDE)).toContain(
+      "Run this in a target's hotfix channel.",
+    );
+    expect(await s.getSetting(key)).toBeNull();
+  });
+
+  it("doesn't take a reply in the saved frames thread in as a report", async () => {
+    const { s, app, settle } = setup(withThread("TBD"));
+    await s.setSetting(key, JSON.stringify({ thread: "111.222" }));
+    await s.insertMessage({
+      id: `${HOTFIX}-111.222`,
+      channel: HOTFIX,
+      ts: "111.222",
+      thread_ts: null,
+      user: LEAD,
+      text: "t",
+      files: "[]",
+      target: T,
+      source: "channel",
+      ticket: null,
+    });
+    const e = {
+      type: "message",
+      channel: HOTFIX,
+      ts: "111.333",
+      thread_ts: "111.222",
+      user: MEMBER,
+      text: "x",
+    };
+    await app.fetch(await slackRequest("/slack/events", event(e)));
+    await settle();
+    expect(await s.getMessage(`${HOTFIX}-111.333`)).toBeNull();
   });
 });

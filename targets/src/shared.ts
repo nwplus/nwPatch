@@ -172,3 +172,22 @@ export function ticketBlocks(
   if (actions.length) blocks.push({ type: "actions", elements: actions });
   return blocks;
 }
+
+export type FigmaLink = { file: string; node: string | null };
+
+// design, file, proto and board URLs; branch URLs read from the branch; node-id 12-34 means 12:34.
+export function parseFigmaLink(url: string): FigmaLink | null {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return null;
+  }
+  if (!/(^|\.)figma\.com$/.test(u.hostname)) return null;
+  const m = u.pathname.match(
+    /^\/(?:design|file|proto|board)\/([A-Za-z0-9]+)(?:\/branch\/([A-Za-z0-9]+))?/,
+  );
+  if (!m) return null;
+  const node = u.searchParams.get("node-id");
+  return { file: m[2] ?? (m[1] as string), node: node ? node.replace(/-/g, ":") : null };
+}

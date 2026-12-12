@@ -1,9 +1,10 @@
-import type { Target } from "@nwplus/hotfix-targets";
+import type { Area, Target } from "@nwplus/hotfix-targets";
 import { activeLead, fixesOff, isLead, targetForChannel } from "@nwplus/hotfix-targets/helpers";
 import {
   canMove,
   isState,
   OPEN_STATES,
+  parseFigmaLink,
   pingOwners,
   slackText,
   ticketBlocks,
@@ -398,7 +399,11 @@ async function onMessage(d: Deps, e: MessageEvent, team?: string) {
     }
     // In a listed channel, a reply under an ordinary post (one the bot took in) counts like a
     // QA-thread reply. That leaves out the bot's own posts and the frame pack's thread.
-    const frames = target?.areas.some((a) => a.design?.frame_pack.slack_thread === thread);
+    const frames =
+      target &&
+      (await Promise.all(target.areas.map((a) => designOf(d, target, a)))).some(
+        (x) => x.thread === thread,
+      );
     if (!target || frames || !(await d.store.getMessage(`${e.channel}-${thread}`))) return;
   }
   if (target && (await isMember(d.slack, e.user)))
@@ -818,6 +823,93 @@ async function resume(d: Deps, target: Target) {
   for (const t of open) if (t.state === "pr_open") await tryFollowup(d, t);
 }
 
+export type Design = { file: string | null; page: string | null; thread: string | null };
+
+// What a lead saved from Slack wins over the target file, and TBD there means not set up yet.
+export async function designOf(d: Deps, t: Target, area: Area): Promise<Design> {
+  let saved: Partial<Design> = {};
+  try {
+    saved = JSON.parse((await d.store.getSetting(`design:${t.id}:${area.id}`)) ?? "{}");
+  } catch {}
+  const set = (v?: string | null) => (v && v !== "TBD" ? v : null);
+  return {
+    file: set(saved.file) ?? set(area.design?.figma?.file),
+    page: set(saved.page) ?? set(area.design?.figma?.page),
+    thread: set(saved.thread) ?? set(area.design?.frame_pack.slack_thread),
+  };
+}
+
+// At most one refresh run an hour, however it was asked for.
+async function requestRefresh(d: Deps, t: Target): Promise<boolean> {
+  if (!(await d.store.lease(`frames_dispatch:${t.id}`, Date.now() + 3_600_000, Date.now())))
+    return false;
+  await d.dispatch("frames", { target: t.id, force: false });
+  return true;
+}
+
+async function figma(
+  d: Deps,
+  text: string,
+  user: string,
+  own: Target | undefined,
+): Promise<string> {
+  if (!own) return "Run this in a target's hotfix channel.";
+  if (!isLead(own, user)) return "Only leads can set up Figma.";
+  const areas = own.areas.filter((a) => a.design);
+  if (!areas.length) return `${own.name} has no design area.`;
+  // Original case: the file key is case sensitive.
+  const rest = text.trim().split(/\s+/).slice(1);
+  const named = areas.find((a) => a.id === rest[0]?.toLowerCase());
+  const area = named ?? (areas.length === 1 ? areas[0] : undefined);
+  const arg = rest
+    .slice(named ? 1 : 0)
+    .join(" ")
+    .replace(/^<|[|>].*$/g, "");
+  if (!area)
+    return `Which area? Try \`/hotfix figma <area> <link>\` with one of: ${areas.map((a) => a.id).join(", ")}.`;
+
+  let tokenAt: string | null | undefined;
+  try {
+    tokenAt = await d.github.secretUpdatedAt("FIGMA_TOKEN");
+  } catch {}
+  const setToken = `Run \`gh secret set FIGMA_TOKEN --repo ${d.oidc.repo}\` with a Figma token that can read the file.`;
+
+  if (!arg) {
+    const x = await designOf(d, own, area);
+    const token =
+      tokenAt === undefined
+        ? "couldn't check FIGMA_TOKEN"
+        : tokenAt
+          ? `FIGMA_TOKEN changed ${tokenAt.slice(0, 10)}`
+          : "FIGMA_TOKEN isn't set";
+    return `${area.id}: file ${x.file ?? "not set"}, page ${x.page ?? "not set"}, thread ${x.thread ?? "not set"}. ${token}.`;
+  }
+
+  const link = parseFigmaLink(arg);
+  if (!link?.node)
+    return "That isn't a link to a Figma page. Copy the link to the page from Figma.";
+  const key = `design:${own.id}:${area.id}`;
+  const before = await designOf(d, own, area);
+  let thread = before.thread;
+  if (!thread) {
+    const post = await d.slack
+      .call("chat.postMessage", {
+        channel: own.slack.channels[0],
+        text: "Frame pack. Pin this message; the bot keeps the frames in this thread.",
+      })
+      .catch(() => null);
+    thread = (post as { ts?: string } | null)?.ts ?? null;
+  }
+  await d.store.setSetting(key, JSON.stringify({ file: link.file, page: link.node, thread }));
+  const saved = `Saved ${area.id}: file ${link.file}, page ${link.node}.`;
+  if (tokenAt === undefined)
+    return `${saved} Couldn't check FIGMA_TOKEN, so no refresh yet. Try again in a bit.`;
+  if (!tokenAt) return `${saved} ${setToken}`;
+  return (await requestRefresh(d, own))
+    ? `${saved} Refreshing the frame pack.`
+    : `${saved} The frame pack was refreshed in the last hour.`;
+}
+
 async function command(
   d: Deps,
   text: string,
@@ -840,6 +932,7 @@ async function command(
     return "Refreshing the frame pack. The bot posts in the frames thread when it's done.";
   }
   if (words[0] === "frames") return frames(d, targets);
+  if (words[0] === "figma") return figma(d, text, user, targetForChannel(d.targets, channel));
   if (words[0] === "connect") return connect(d, user);
   if (words[0] === "disconnect") return disconnect(d, user, await d.store.planOwnerRows());
   if (words[0] === "pause" || words[0] === "resume") {
@@ -981,7 +1074,7 @@ export async function tick(d: Deps, now = new Date()) {
 
 // What a job holding the API secret may read and write. Never gh_token, the JWKS or pause state.
 const SETTINGS =
-  /^(frames:[a-z0-9-]+|figma:[a-z0-9-]+:[a-z0-9-]+|(push|pr|pr_closed|conflict):[a-z0-9]{6})$/;
+  /^(frames:[a-z0-9-]+|design:[a-z0-9-]+:[a-z0-9-]+|figma:[a-z0-9-]+:[a-z0-9-]+|(push|pr|pr_closed|conflict):[a-z0-9]{6})$/;
 const isPressKind = (k?: string): k is PressKind => k === "fix" || k === "followup" || k === "redo";
 const LEASES = /^figma-render:[a-z0-9-]+$/;
 
@@ -1213,11 +1306,7 @@ export function createApp(d: Deps) {
     const { target } = await c.req.json<{ target?: string }>();
     const t = d.targets.find((x) => x.id === target);
     if (!t) return c.notFound();
-    if (await d.store.lease(`frames_dispatch:${t.id}`, Date.now() + 3_600_000, Date.now())) {
-      await d.dispatch("frames", { target: t.id, force: false });
-      return c.body(null, 202);
-    }
-    return c.body(null, 204);
+    return c.body(null, (await requestRefresh(d, t)) ? 202 : 204);
   });
 
   grantRoutes(app, d, fetcher);
