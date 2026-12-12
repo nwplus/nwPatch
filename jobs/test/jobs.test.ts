@@ -2185,6 +2185,105 @@ describe("watch", () => {
     await watch("abc123");
     expect(sent("POST", /chat\.postMessage/)).toEqual([]);
   });
+
+  describe("promote", () => {
+    const pf = (path: string) => new RegExp(`api\\.github\\.com/repos/nwplus/platform${path}`);
+    const merge = "m".repeat(40);
+    const deployed = "d".repeat(40);
+    const key = /\/api\/settings\/staged:abc123$/;
+    let t = ticket();
+    let prod = "behind";
+    let main = "ahead";
+    let staged: unknown = null;
+    let pr: Record<string, unknown> = {};
+
+    beforeEach(() => {
+      main = "ahead";
+      prod = "behind";
+      pr = { state: "closed", merged: true, merge_commit_sha: merge, base: { ref: "main" } };
+      staged = null;
+      t = ticket({ target: "platform", area: "portal", state: "merged", pr_number: 7 });
+      on("GET", /\/api\/tickets\/abc123$/, () => t);
+      on("GET", /\/api\/tickets\?message_id=/, () => [t]);
+      on("GET", pf("/pulls/7$"), () => pr);
+      on(
+        "GET",
+        pf("/actions/workflows/deploy\\.yml/runs\\?branch=main&status=success&per_page=1$"),
+        () => ({
+          workflow_runs: [{ head_sha: deployed }],
+        }),
+      );
+      on("GET", pf(`/compare/${merge}\\.\\.\\.${deployed}$`), () => ({ status: main }));
+      on("GET", pf(`/compare/${merge}\\.\\.\\.prod$`), () => ({ status: prod }));
+      on("GET", key, () => staged ?? new Response("none", { status: 404 }));
+      on("PUT", key, (c) => {
+        staged = c.body;
+        return new Response(null, { status: 204 });
+      });
+      on("DELETE", key, () => {
+        staged = null;
+        return new Response(null, { status: 204 });
+      });
+      on("PATCH", /\/api\/tickets\/abc123$/, (c) => {
+        t = { ...t, ...(c.body as object) };
+        return t;
+      });
+    });
+    const said = () => sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text);
+
+    it("says on staging once the deploy contains the merge, and only once", async () => {
+      await watch("abc123");
+      await watch("abc123");
+      expect(said()).toEqual(["On staging: https://portal.seminus.io"]);
+      expect(t.state).toBe("merged");
+    });
+
+    it("says nothing while the deploy on main doesn't contain the merge yet", async () => {
+      main = "behind";
+      await watch("abc123");
+      expect(said()).toEqual([]);
+      expect(staged).toBeNull();
+    });
+
+    it("keeps the ticket merged while prod is behind, then goes live once prod has it", async () => {
+      await watch("abc123");
+      expect(t.state).toBe("merged");
+      prod = "identical";
+      await watch("abc123");
+      expect(t).toMatchObject({ state: "live", error: null });
+      expect(said()).toEqual([
+        "On staging: https://portal.seminus.io",
+        "Live on https://portal.nwplus.io",
+      ]);
+      expect(staged).toBeNull();
+      // never a screenshot for the platform
+      expect(sent("POST", /files\.getUploadURLExternal/)).toEqual([]);
+    });
+
+    it("goes live when prod is ahead of the merge too, and never opens a sync PR", async () => {
+      prod = "ahead";
+      await watch("abc123");
+      expect(t.state).toBe("live");
+      expect(sent("POST", pf("/pulls$"))).toEqual([]);
+    });
+
+    it("leaves a pr_open ticket on an area without a preview alone", async () => {
+      t = ticket({ target: "platform", area: "portal", state: "pr_open", pr_number: 7 });
+      pr = {
+        state: "open",
+        merged: false,
+        merge_commit_sha: null,
+        mergeable: true,
+        base: { ref: "main" },
+      };
+      on("GET", /\/api\/settings\/conflict:abc123$/, () => new Response("none", { status: 404 }));
+      await watch("abc123", Date.now() + 3_600_000);
+      expect(said()).toEqual([]);
+      expect(sent("GET", /api\.github\.com\/repos\/nwplus\/platform\/issues\/7\/comments/)).toEqual(
+        [],
+      );
+    });
+  });
 });
 
 describe("cleanup", () => {

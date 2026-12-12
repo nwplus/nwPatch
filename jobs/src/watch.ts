@@ -76,6 +76,14 @@ export async function syncReactions(messageId: string) {
   if (done) await react(channel, ts, "white_check_mark");
 }
 
+// Whether `ref` has the commit in its history. The commit is a 40-hex SHA, so only the ref needs encoding.
+export async function contains(repo: string, commit: string, ref: string) {
+  const { status } = await github<{ status: string }>(
+    `/repos/${repo}/compare/${commit}...${encodeURIComponent(ref)}`,
+  );
+  return status === "ahead" || status === "identical";
+}
+
 async function syncPr(target: Target) {
   const { prod, staging } = target.branches;
   const owner = target.repo.split("/")[0];
@@ -217,6 +225,29 @@ export async function watch(ticketId: string, now = Date.now()) {
     await say("Merged. Waiting for the deploy.");
   }
   if (state !== "merged" || !pr.merge_commit_sha || !area.deploy_workflow) return;
+  if (target.phase === "promote") {
+    const { merge_commit_sha: merge } = pr;
+    const staged = `/settings/staged:${t.id}`;
+    // Fixes land on staging first. A person promotes prod later, so there's no deploy-failed message.
+    if (!(await api(staged))) {
+      const [deploy] = (
+        await github<{ workflow_runs: { head_sha: string }[] }>(
+          `/repos/${target.repo}/actions/workflows/${area.deploy_workflow}/runs?branch=${encodeURIComponent(target.branches.staging)}&status=success&per_page=1`,
+        )
+      ).workflow_runs;
+      if (deploy && (await contains(target.repo, merge, deploy.head_sha))) {
+        await api(staged, { method: "PUT", body: { at: new Date(now).toISOString() } });
+        await say(`On staging: ${area.urls.staging}`);
+      }
+    }
+    if (!(await contains(target.repo, merge, target.branches.prod))) return;
+    if (!(await move(t, { state: "live", error: null }))) return;
+    await say(`Live on ${area.urls.prod}`);
+    if (area.deployed_screenshots !== "never") await screenshot(area.urls.prod, t, "Live");
+    await syncReactions(t.message_id);
+    await api(staged, { method: "DELETE" });
+    return;
+  }
   const runs = await github<{ workflow_runs: { status: string; conclusion: string | null }[] }>(
     `/repos/${target.repo}/actions/workflows/${area.deploy_workflow}/runs?branch=${encodeURIComponent(pr.base.ref)}&head_sha=${pr.merge_commit_sha}`,
   );

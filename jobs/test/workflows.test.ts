@@ -457,7 +457,8 @@ describe("workflow secrets", () => {
       ((watch.jobs[job]?.steps as { uses?: string; with?: object }[] | undefined) ?? []).find((s) =>
         s.uses?.startsWith("actions/create-github-app-token"),
       )?.with;
-    expect(appToken("watch")).not.toHaveProperty("permission-contents");
+    // Read only, for the compare API on a private repo.
+    expect(appToken("watch")).toMatchObject({ "permission-contents": "read" });
     expect(appToken("cleanup")).toMatchObject({ "permission-contents": "write" });
     expect(watch.jobs.cleanup?.needs).toBe("watch");
     const cleanup = JSON.stringify(watch.jobs.cleanup);
