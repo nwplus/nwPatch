@@ -609,10 +609,106 @@ async function onPlanButton(
   return note(d, t, `<@${p.user.id}> started a fix on their Claude plan.`);
 }
 
+const TRY_AGAIN = "GitHub didn't answer, so I can't check. Try again in a minute.";
+const SEE_LINE =
+  "If you're sure you did it, the bot's GitHub token may not be able to see it. Tell Mackenzie.";
+const planEnv = (user: string) => `claude-plan-${user}`;
+const deleteLine = (d: Deps, user: string) =>
+  `gh secret delete CLAUDE_CODE_OAUTH_TOKEN --env ${planEnv(user)} --repo ${d.oidc.repo}`;
+
+type Reply = { text: string; blocks?: unknown[] };
+
+const section = (text: string) => ({ type: "section", text: { type: "mrkdwn", text } });
+
+async function connect(d: Deps, user: string): Promise<string | Reply> {
+  if (!activeLead(d.targets, user)) return "Only leads can connect a plan.";
+  const repo = d.oidc.repo;
+  const env = planEnv(user);
+  const state = await d.github.environment(env).catch(() => null);
+  if (!state) return TRY_AGAIN;
+  const steps: object[] = [
+    section("*Step 1.* Make a token on your Claude plan, then copy it:\n```claude setup-token```"),
+  ];
+  if (state !== "main-only") {
+    steps.push(
+      section(
+        `*Step 2* (a repo admin runs this). Makes your environment, limited to \`main\`:\n\`\`\`gh api -X PUT repos/${repo}/environments/${env} -F "deployment_branch_policy[protected_branches]=false" -F "deployment_branch_policy[custom_branch_policies]=true"\ngh api -X POST repos/${repo}/environments/${env}/deployment-branch-policies -f name=main -f type=branch\`\`\``,
+      ),
+    );
+  }
+  steps.push(
+    section(
+      `*Step 3.* Store it. \`gh\` asks for the token, so it never goes in Slack:\n\`\`\`gh secret set CLAUDE_CODE_OAUTH_TOKEN --env ${env} --repo ${repo}\`\`\``,
+    ),
+    { type: "actions", elements: [button("Check", "plan_check", user)] },
+  );
+  return { text: "Connect your Claude plan. Run these, then press Check.", blocks: steps };
+}
+
+function disconnect(
+  d: Deps,
+  user: string,
+  rows: { user: string; connected_at: string }[],
+): Reply | string {
+  const mine = activeLead(d.targets, user) ? rows : rows.filter((r) => r.user === user);
+  if (!mine.length) return "No plans are connected.";
+  const blocks = mine.flatMap((r) => [
+    {
+      ...section(`<@${r.user}> connected ${r.connected_at.slice(0, 10)}`),
+      accessory: button("Disconnect", "plan_disconnect", r.user),
+    },
+  ]);
+  return { text: "Connected plans.", blocks };
+}
+
+async function onPlanCheck(d: Deps, user: string, reply: (text: string) => Promise<unknown>) {
+  if (!activeLead(d.targets, user)) return reply("Only leads can connect a plan.");
+  const env = planEnv(user);
+  let state: Awaited<ReturnType<Deps["github"]["environment"]>>;
+  let updated: string | null = null;
+  try {
+    state = await d.github.environment(env);
+    if (state === "main-only")
+      updated = await d.github.secretUpdatedAt("CLAUDE_CODE_OAUTH_TOKEN", env);
+  } catch {
+    return reply(TRY_AGAIN);
+  }
+  if (state === "missing") return reply(`Step 2 isn't done: ${env} doesn't exist. ${SEE_LINE}`);
+  if (state === "open") return reply(`Step 2 isn't done: ${env} isn't limited to \`main\`.`);
+  if (!updated) return reply(`Step 3 isn't done: no token in ${env}. ${SEE_LINE}`);
+  if (await d.store.addPlanOwner(user, updated)) {
+    const t = d.targets.find((x) => x.phase !== "frozen" && isLead(x, user));
+    const channel = t?.slack.channels[0];
+    if (channel)
+      await d.slack.call("chat.postMessage", {
+        channel,
+        text: `<@${user}> connected their Claude plan.`,
+      });
+  }
+  return reply("Connected. Your plan can now run fixes when you press its button.");
+}
+
+async function onPlanDisconnect(
+  d: Deps,
+  user: string,
+  owner: string,
+  reply: (text: string) => Promise<unknown>,
+) {
+  if (owner !== user && !activeLead(d.targets, user))
+    return reply("Only leads can disconnect someone else's plan.");
+  await d.store.removePlanOwner(owner);
+  return reply(
+    `Disconnected <@${owner}>. To delete the token too, run:\n\`\`\`${deleteLine(d, owner)}\`\`\``,
+  );
+}
+
 async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promise<unknown>) {
   if (!(await allowed(d, p))) return reply(NOT_MEMBER);
   const action = p.actions?.[0];
   if (!action) return;
+  if (action.action_id === "plan_check") return onPlanCheck(d, p.user.id, reply);
+  if (action.action_id === "plan_disconnect")
+    return onPlanDisconnect(d, p.user.id, action.value, reply);
   if (["fix_subscription", "followup_subscription", "redo_subscription"].includes(action.action_id))
     return onPlanButton(d, p, action, reply);
   const [id = "", commit = ""] = action.value.split(":");
@@ -722,7 +818,12 @@ async function resume(d: Deps, target: Target) {
   for (const t of open) if (t.state === "pr_open") await tryFollowup(d, t);
 }
 
-async function command(d: Deps, text: string, user: string, channel: string) {
+async function command(
+  d: Deps,
+  text: string,
+  user: string,
+  channel: string,
+): Promise<string | Reply> {
   if (!(await isMember(d.slack, user))) return NOT_MEMBER;
   const own = pickTarget(d, channel);
   const targets = own ? [own] : d.targets;
@@ -739,6 +840,8 @@ async function command(d: Deps, text: string, user: string, channel: string) {
     return "Refreshing the frame pack. The bot posts in the frames thread when it's done.";
   }
   if (words[0] === "frames") return frames(d, targets);
+  if (words[0] === "connect") return connect(d, user);
+  if (words[0] === "disconnect") return disconnect(d, user, await d.store.planOwnerRows());
   if (words[0] === "pause" || words[0] === "resume") {
     if (!own) return "Run this in a target's hotfix channel.";
     if (!isLead(own, user)) return "Only leads can pause the bot.";
@@ -748,7 +851,7 @@ async function command(d: Deps, text: string, user: string, channel: string) {
     d.defer(resume(d, own));
     return `Resumed ${own.name}. Anything parked while paused goes back in the queue.`;
   }
-  return "Try `/hotfix status`, `/hotfix frames`, `/hotfix frames refresh`, `/hotfix pause` or `/hotfix resume`.";
+  return "Try `/hotfix status`, `/hotfix frames`, `/hotfix frames refresh`, `/hotfix pause`, `/hotfix resume`, `/hotfix connect`, `/hotfix disconnect` or `/hotfix figma`.";
 }
 
 type Repo = { full_name?: string };
@@ -942,13 +1045,13 @@ export function createApp(d: Deps) {
     const body = await slackBody(c);
     if (body === null) return c.text("bad signature", 401);
     const f = new URLSearchParams(body);
-    const text = await command(
+    const r = await command(
       d,
       f.get("text") ?? "",
       f.get("user_id") ?? "",
       f.get("channel_id") ?? "",
     );
-    return c.json({ response_type: "ephemeral", text });
+    return c.json({ response_type: "ephemeral", ...(typeof r === "string" ? { text: r } : r) });
   });
 
   app.post("/github/webhooks", async (c) => {

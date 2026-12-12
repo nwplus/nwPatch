@@ -19,6 +19,7 @@ import {
   makeDeps,
   newTicket,
   noFixes,
+  OIDC,
   OUTSIDE,
   OWNER,
   OWNER2,
@@ -2453,5 +2454,130 @@ describe("fixes on a lead's own Claude plan", () => {
       `<@${OWNER}> <@${OWNER2}>, this waits for your Claude plan. Fixes only run on a lead's Claude plan right now, so this waits for Fix with my Claude plan.`,
     ]);
     expect(JSON.stringify(notes[0]?.args.blocks)).toContain("fix_subscription");
+  });
+});
+
+describe("connecting a Claude plan", () => {
+  const SECRET = `claude-plan-${LEAD}/CLAUDE_CODE_OAUTH_TOKEN`;
+
+  function setup() {
+    const s = store();
+    const made = makeDeps(s);
+    const replies: string[] = [];
+    made.deps.fetcher = async (_u, init) => {
+      replies.push(JSON.parse(String(init?.body)).text);
+      return new Response("ok");
+    };
+    const app = createApp(made.deps);
+    const cmd = async (text: string, user = LEAD) =>
+      (await (
+        await app.fetch(
+          await slackRequest(
+            "/slack/commands",
+            new URLSearchParams({ text, user_id: user, channel_id: OUTSIDE }).toString(),
+          ),
+        )
+      ).json()) as { text: string; blocks?: unknown[] };
+    const press = async (user: string, action_id: string, value: string) => {
+      await app.fetch(
+        await slackRequest(
+          "/slack/interactions",
+          interaction({
+            type: "block_actions",
+            user: { id: user },
+            channel: { id: OUTSIDE },
+            message: { ts: "1" },
+            response_url: "https://hooks.slack.test/r",
+            actions: [{ action_id, value }],
+          }),
+        ),
+      );
+      await made.settle();
+    };
+    return { s, cmd, press, replies, ...made };
+  }
+
+  it("gives a lead the commands to connect their plan, with the environment step only when it's needed", async () => {
+    const { cmd, github } = setup();
+    const body = await cmd("connect");
+    const blocks = JSON.stringify(body.blocks);
+    expect(body.text + blocks).toContain("claude setup-token");
+    expect(blocks).toContain(`gh api -X PUT repos/${OIDC.repo}/environments/claude-plan-${LEAD}`);
+    expect(blocks).toContain(
+      `gh secret set CLAUDE_CODE_OAUTH_TOKEN --env claude-plan-${LEAD} --repo ${OIDC.repo}`,
+    );
+    expect(blocks).toContain('"action_id":"plan_check"');
+    github.envs[`claude-plan-${LEAD}`] = "main-only";
+    const done = JSON.stringify((await cmd("connect")).blocks);
+    expect(done).not.toContain("gh api");
+    expect(done).toContain("gh secret set");
+  });
+
+  it("only lets leads connect a plan", async () => {
+    const { cmd } = setup();
+    expect((await cmd("connect", MEMBER)).text).toContain("Only leads");
+  });
+
+  it("records a plan on Check once the environment and the token are there, and says so once in the hotfix channel", async () => {
+    const { s, press, github, calls } = setup();
+    github.envs[`claude-plan-${LEAD}`] = "main-only";
+    github.secrets[SECRET] = "2026-12-11T00:00:00Z";
+    await press(LEAD, "plan_check", LEAD);
+    await press(LEAD, "plan_check", LEAD);
+    expect(await s.planOwnerRows()).toEqual([{ user: LEAD, connected_at: "2026-12-11T00:00:00Z" }]);
+    const posts = calls.filter(
+      (c) =>
+        c.method === "chat.postMessage" &&
+        String(c.args.text).includes(`<@${LEAD}> connected their Claude plan`),
+    );
+    expect(posts.map((c) => c.args.channel)).toEqual([HOTFIX]);
+  });
+
+  it("says which step is missing on Check, and records nothing", async () => {
+    const { s, press, github, replies } = setup();
+    await press(LEAD, "plan_check", LEAD);
+    expect(replies.at(-1)).toContain("Step 2");
+    expect(replies.at(-1)).toContain("may not be able to see it");
+    github.envs[`claude-plan-${LEAD}`] = "open";
+    await press(LEAD, "plan_check", LEAD);
+    expect(replies.at(-1)).toContain("Step 2");
+    github.envs[`claude-plan-${LEAD}`] = "main-only";
+    await press(LEAD, "plan_check", LEAD);
+    expect(replies.at(-1)).toContain("Step 3");
+    expect(replies.at(-1)).toContain("may not be able to see it");
+    expect(await s.planOwnerRows()).toEqual([]);
+  });
+
+  it("says to try again when GitHub doesn't answer, and records nothing", async () => {
+    const { s, cmd, press, github, replies } = setup();
+    github.fail = true;
+    expect((await cmd("connect")).text).toContain("Try again");
+    await press(LEAD, "plan_check", LEAD);
+    expect(replies.at(-1)).toContain("Try again");
+    expect(await s.planOwnerRows()).toEqual([]);
+  });
+
+  it("lets a lead disconnect any plan and anyone else only their own, with the gh line to delete the token", async () => {
+    const { s, cmd, press, replies } = setup();
+    await s.addPlanOwner(LEAD, "2026-12-11T00:00:00Z");
+    await s.addPlanOwner(MEMBER, "2026-12-11T00:00:00Z");
+    const buttons = (b: { blocks?: unknown[] }) =>
+      JSON.stringify(b.blocks).match(/"action_id":"plan_disconnect"/g)?.length;
+    const lead = await cmd("disconnect");
+    expect(buttons(lead)).toBe(2);
+    expect(JSON.stringify(lead.blocks)).toContain(`<@${LEAD}>`);
+    expect(JSON.stringify(lead.blocks)).toContain(`<@${MEMBER}>`);
+    const own = await cmd("disconnect", MEMBER);
+    expect(buttons(own)).toBe(1);
+    expect(JSON.stringify(own.blocks)).toContain(`<@${MEMBER}>`);
+    expect(JSON.stringify(own.blocks)).not.toContain(`<@${LEAD}>`);
+    await press(MEMBER, "plan_disconnect", LEAD);
+    expect(replies.at(-1)).toContain("Only leads");
+    expect((await s.planOwnerRows()).length).toBe(2);
+    await press(MEMBER, "plan_disconnect", MEMBER);
+    expect(replies.at(-1)).toContain(
+      `gh secret delete CLAUDE_CODE_OAUTH_TOKEN --env claude-plan-${MEMBER} --repo ${OIDC.repo}`,
+    );
+    expect((await s.planOwnerRows()).map((r) => r.user)).toEqual([LEAD]);
   });
 });
