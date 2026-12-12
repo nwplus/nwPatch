@@ -1056,6 +1056,154 @@ describe("done tickets", () => {
   });
 });
 
+describe("a thread with several tickets", () => {
+  async function setup(user = MEMBER) {
+    const s = store();
+    await message(s, `${QA}-50.000`, MEMBER);
+    const make = (summary: string) =>
+      newTicket(s, {
+        ...base,
+        summary,
+        message_id: `${QA}-50.000`,
+        state: "pr_open",
+        channel: HOTFIX,
+        thread_ts: "200.000",
+        post_ts: `20${summary.length}.000`,
+      });
+    const one = await make("first");
+    const two = await make("second one");
+    const made = makeDeps(s);
+    const app = createApp(made.deps);
+    const reply = async (text: string, ts = "301.000", from = user) => {
+      await app.fetch(
+        await slackRequest(
+          "/slack/events",
+          event({ type: "message", channel: HOTFIX, ts, thread_ts: "200.000", user: from, text }),
+        ),
+      );
+      await made.settle();
+    };
+    const posts = () =>
+      made.calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args);
+    return { s, one, two, app, reply, posts, ...made };
+  }
+
+  it("sends a reply that starts with a number to that ticket", async () => {
+    const { s, two, reply, posts, dispatched } = await setup();
+    for (const text of ["2 still broken", "#2 still broken", "2. still broken"]) {
+      await s.deleteSetting(`followup_at:${two.id}`);
+      dispatched.length = 0;
+      await reply(text);
+      expect(dispatched).toEqual([
+        { type: "followup", payload: { ticket_id: two.id, ts: "301.000", target: T } },
+      ]);
+      expect(posts().some((p) => p.text === "Which one is this about?")).toBe(false);
+    }
+  });
+
+  it("asks which one a reply with no number is about", async () => {
+    const { one, two, reply, posts, dispatched } = await setup();
+    await reply("still broken");
+    expect(dispatched).toEqual([]);
+    const ask = posts().find((p) => p.text === "Which one is this about?");
+    expect(ask).toMatchObject({ channel: HOTFIX, thread_ts: "200.000" });
+    type Btn = { action_id: string; value: string; text: { text: string } };
+    const blocks = (ask?.blocks ?? []) as { type: string; elements?: Btn[] }[];
+    const buttons = blocks.filter((b) => b.type === "actions").flatMap((b) => b.elements ?? []);
+    expect(buttons.map((b) => [b.action_id, b.value, b.text.text])).toEqual([
+      ["pick_ticket", `${one.id}:301.000`, "1. first"],
+      ["pick_ticket", `${two.id}:301.000`, "2. second one"],
+    ]);
+  });
+
+  it("ignores a reply from someone who isn't the reporter, a lead or a claimer", async () => {
+    const { reply, posts, dispatched } = await setup();
+    await reply("still broken", "301.000", "U0RANDOM01");
+    expect(posts()).toEqual([]);
+    expect(dispatched).toEqual([]);
+  });
+
+  it("asks rather than guessing when the number is bigger than the thread", async () => {
+    const { reply, posts } = await setup();
+    await reply("12 things");
+    expect(posts().some((p) => p.text === "Which one is this about?")).toBe(true);
+  });
+
+  it("routes the stored reply on a press, once", async () => {
+    const { s, one, reply } = await setup();
+    await reply("still broken");
+    const replies: string[] = [];
+    const made = makeDeps(s);
+    made.deps.fetcher = async (_u, init) => {
+      replies.push(JSON.parse(String(init?.body)).text);
+      return new Response("ok");
+    };
+    const second = createApp(made.deps);
+    const press = async () => {
+      await second.fetch(
+        await slackRequest(
+          "/slack/interactions",
+          interaction({
+            type: "block_actions",
+            user: { id: MEMBER },
+            channel: { id: HOTFIX },
+            message: { ts: "1" },
+            response_url: "https://hooks.slack.test/r",
+            actions: [{ action_id: "pick_ticket", value: `${one.id}:301.000` }],
+          }),
+        ),
+      );
+      await made.settle();
+    };
+    await press();
+    expect(made.dispatched).toEqual([
+      { type: "followup", payload: { ticket_id: one.id, ts: "301.000", target: T } },
+    ]);
+    await press();
+    expect(made.dispatched).toHaveLength(1);
+    expect(replies).toEqual(["Sent to 1.", "That reply already went to a ticket."]);
+  });
+
+  it("lets only the reply's author or a lead pick", async () => {
+    const { s, one, reply } = await setup();
+    await reply("still broken");
+    const made = makeDeps(s);
+    const replies: string[] = [];
+    made.deps.fetcher = async (_u, init) => {
+      replies.push(JSON.parse(String(init?.body)).text);
+      return new Response("ok");
+    };
+    await createApp(made.deps).fetch(
+      await slackRequest(
+        "/slack/interactions",
+        interaction({
+          type: "block_actions",
+          user: { id: OWNER },
+          channel: { id: HOTFIX },
+          message: { ts: "1" },
+          response_url: "https://hooks.slack.test/r",
+          actions: [{ action_id: "pick_ticket", value: `${one.id}:301.000` }],
+        }),
+      ),
+    );
+    await made.settle();
+    expect(replies).toEqual(["Only the person who wrote it or a lead can pick."]);
+    expect(made.dispatched).toEqual([]);
+  });
+
+  it("keeps a ticket's number on its post when another closes", async () => {
+    const { two, app, settle, calls } = await setup();
+    await app.fetch(
+      api(`/tickets/${two.id}`, { method: "PATCH", body: JSON.stringify({ state: "closed" }) }),
+    );
+    await settle();
+    const u = calls.find((c) => c.method === "chat.update")?.args as {
+      blocks: { text: { text: string } }[];
+    };
+    expect(u.blocks[0]?.text.text.startsWith("*2.* ")).toBe(true);
+  });
+});
+
 describe("slack client", () => {
   it("turns unfurls off on posts and updates unless the call asks for them", async () => {
     const sent: Record<string, string>[] = [];

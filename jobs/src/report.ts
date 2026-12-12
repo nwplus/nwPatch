@@ -138,6 +138,9 @@ export async function report(dir: string) {
   let answering = asked?.state === "needs_info" ? asked : null;
   let answered = !!asked && !answering;
   let created = 0;
+  // Tickets of this message made so far (this run or an earlier one), so each keeps its number.
+  let n = 0;
+  const numbered = topLevelHere && reportable.length > 1;
 
   for (const [index, it] of t.items.entries()) {
     if (it.kind === "not_site") continue;
@@ -229,15 +232,17 @@ export async function report(dir: string) {
         state: start.state,
       },
     });
+    n++;
     if (!ticket.created && ticket.post_ts) continue;
     created++;
+    const prefix = numbered ? `${n}. ` : "";
 
     if (it.kind === "needs_info") {
       // Ask where the reporter is; the answer comes back through triage, tied to this ticket.
       const q = await post(
         r.channel,
         thread,
-        slackText(it.question ?? "Which section is this, and on what screen?"),
+        prefix + slackText(it.question ?? "Which section is this, and on what screen?"),
       );
       await api(`/tickets/${ticket.id}`, {
         method: "PATCH",
@@ -245,15 +250,23 @@ export async function report(dir: string) {
       });
       continue;
     }
-    // A single report posted in the hotfix channel keeps its own thread; anything else gets a post.
-    const single = topLevelHere && reportable.length === 1;
-    const fallback = slackText(ticket.summary);
-    const posted = single
+    // From a top-level message here, every ticket lives in that message's thread. Anything else gets
+    // a post in the hotfix channel that links back, so the bot doesn't fill someone else's thread.
+    const fallback = prefix + slackText(ticket.summary);
+    const posted = topLevelHere
       ? await post(
           r.channel,
           r.ts,
           fallback,
-          ticketBlocks(ticket, extra, null, plans.on, area.risk !== "never", plans.api),
+          ticketBlocks(
+            ticket,
+            extra,
+            null,
+            plans.on,
+            area.risk !== "never",
+            plans.api,
+            numbered ? n : null,
+          ),
           PREVIEW,
         )
       : await post(
@@ -265,7 +278,7 @@ export async function report(dir: string) {
         );
     await api(`/tickets/${ticket.id}`, {
       method: "PATCH",
-      body: single
+      body: topLevelHere
         ? { channel: r.channel, thread_ts: r.ts, post_ts: posted.ts }
         : { channel: hotfix, thread_ts: posted.ts, post_ts: posted.ts },
     });

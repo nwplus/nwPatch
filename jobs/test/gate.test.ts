@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { Area } from "@nwplus/hotfix-targets";
 import { gatePaths } from "@nwplus/hotfix-targets/helpers";
 import { getTarget } from "@nwplus/hotfix-targets/load";
-import { ticketBlocks } from "@nwplus/hotfix-targets/shared";
+import { ticketBlocks, ticketNumber } from "@nwplus/hotfix-targets/shared";
 import { describe, expect, it } from "vitest";
 import { agentEnv } from "../src/agent.ts";
 import { shotPairs } from "../src/fix.ts";
@@ -363,6 +363,30 @@ describe("job plumbing", () => {
       { name: "a.png", url: "https://files.slack.com/a.png" },
       { name: "rec.mov (still)", url: "https://files.slack.com/rec-thumb.png" },
     ]);
+  });
+
+  it("numbers the header only when given a number", () => {
+    const t = {
+      id: "abc123",
+      kind: "site-bug",
+      section: "faq",
+      device: "phone",
+      viewport: "393x852",
+      summary: "x",
+      state: "routed" as const,
+    };
+    const header = (n?: number) =>
+      (ticketBlocks(t, [], null, false, true, true, n)[0] as { text: { text: string } }).text.text;
+    expect(header(3).startsWith("*3.* ")).toBe(true);
+    expect(header().startsWith("*3.*")).toBe(false);
+    expect(header()).toBe(header(undefined));
+  });
+
+  it("numbers a ticket by its place in a thread of two or more", () => {
+    const thread = [{ id: "a" }, { id: "b" }, { id: "c" }];
+    expect(ticketNumber(thread, "b")).toBe(2);
+    expect(ticketNumber(thread, "z")).toBeNull();
+    expect(ticketNumber([{ id: "a" }], "a")).toBeNull();
   });
 
   it("adds the plan button only when an owner is set", () => {

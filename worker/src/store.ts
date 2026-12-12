@@ -343,7 +343,7 @@ export class D1Store implements Store {
   async ticketsInThread(channel: string, threadTs: string) {
     return (
       await this.db
-        .prepare("select * from tickets where channel = ? and thread_ts = ?")
+        .prepare("select * from tickets where channel = ? and thread_ts = ? order by rowid")
         .bind(channel, threadTs)
         .all<Ticket>()
     ).results;

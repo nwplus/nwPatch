@@ -14,6 +14,7 @@ import {
   pingOwners,
   slackText,
   ticketBlocks,
+  ticketNumber,
 } from "@nwplus/hotfix-targets/shared";
 import { Hono } from "hono";
 import { designOf } from "./design.ts";
@@ -273,11 +274,12 @@ async function settlePost(d: Deps, t: Ticket, outcome: string) {
             () => null,
           );
   // Like the post itself, so the preview card stays (and no attachments, which would replace it).
+  const n = ticketNumber(await d.store.ticketsInThread(t.channel, t.thread_ts ?? ""), t.id);
   await d.slack.call("chat.update", {
     channel: t.channel,
     ts: t.post_ts,
     text: slackText(t.summary),
-    blocks: ticketBlocks(t, [outcome], link),
+    blocks: ticketBlocks(t, [outcome], link, false, true, true, n),
     unfurl_links: true,
   });
 }
@@ -348,6 +350,42 @@ async function onTicketThread(d: Deps, e: MessageEvent, tickets: Ticket[]) {
   const target = targetOf(d, t);
   if (!target) return;
   const lead = isLead(target, user);
+  const live = tickets.filter((x) => OPEN_STATES.includes(x.state));
+  if (live.length > 1) {
+    // A number up front picks the ticket. Positions count every ticket, so a closed one keeps its number.
+    const n = Number(/^\s*#?(\d{1,2})(?!\d)/.exec(e.text ?? "")?.[1]);
+    const picked = tickets[n - 1];
+    if (picked && OPEN_STATES.includes(picked.state)) return onTicketThread(d, e, [picked]);
+    const source = await d.store.getMessage(t.message_id);
+    if (!lead && user !== source?.user && !live.some((x) => x.claimed_by === user)) return;
+    await d.store.setSetting(
+      `pick:${e.channel}:${e.ts}`,
+      JSON.stringify({
+        user,
+        ts: e.ts,
+        thread_ts: e.thread_ts,
+        channel: e.channel,
+        text: e.text,
+        files: e.files,
+      }),
+    );
+    const text = "Which one is this about?";
+    const buttons = tickets.flatMap((x, i) =>
+      OPEN_STATES.includes(x.state)
+        ? [button(`${i + 1}. ${x.summary.slice(0, 60)}`, "pick_ticket", `${x.id}:${e.ts}`)]
+        : [],
+    );
+    await d.slack.call("chat.postMessage", {
+      channel: e.channel,
+      thread_ts: e.thread_ts,
+      text,
+      blocks: [
+        { type: "section", text: { type: "mrkdwn", text } },
+        { type: "actions", elements: buttons },
+      ],
+    });
+    return;
+  }
   const designer = lead || target.areas.some((a) => a.design?.frame_pack.uploaders.includes(user));
   if (FIGMA_LINK.test(e.text ?? "")) {
     await note(
@@ -744,6 +782,19 @@ async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promis
   if (!t || !target) return reply("That ticket is gone.");
   if (!OPEN_STATES.includes(t.state)) return reply(alreadyDone(t));
   const user = p.user.id;
+  if (action.action_id === "pick_ticket") {
+    // Same channel as the ticket: the reply was made in its thread.
+    const key = `pick:${t.channel}:${commit}`;
+    const raw = await d.store.getSetting(key);
+    if (!raw) return reply("That reply already went to a ticket.");
+    const saved = JSON.parse(raw) as MessageEvent;
+    if (user !== saved.user && !isLead(target, user))
+      return reply("Only the person who wrote it or a lead can pick.");
+    await d.store.deleteSetting(key);
+    const thread = await d.store.ticketsInThread(t.channel ?? "", t.thread_ts ?? "");
+    await onTicketThread(d, saved, [t]);
+    return reply(`Sent to ${thread.findIndex((x) => x.id === t.id) + 1}.`);
+  }
   if (!isLead(target, user)) return reply("Only leads can do that.");
 
   if (action.action_id === "fix_anyway" || action.action_id === "retry") {

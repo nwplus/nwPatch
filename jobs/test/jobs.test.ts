@@ -304,6 +304,75 @@ describe("report", () => {
     }
   });
 
+  describe("a top-level message in the hotfix channel", () => {
+    const top = {
+      channel: "C0HOTFIX",
+      ts: "100.000",
+      thread_ts: null,
+      message_id: "C0HOTFIX-100.000",
+    };
+    function mocks() {
+      on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 0, per_day_usd: 40 }));
+      on(
+        "POST",
+        /\/api\/tickets$/,
+        (c) => ({
+          ...ticket({ summary: (c.body as { summary: string }).summary, post_ts: null }),
+          created: true,
+        }),
+        201,
+      );
+      on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+      on("POST", /\/api\/messages\/.+\/triaged$/, () => new Response(null, { status: 204 }));
+    }
+
+    it("posts every ticket of a top-level message in its thread, numbered", async () => {
+      over.channels = ["C0HOTFIX"];
+      try {
+        mocks();
+        await report(dir([item({ summary: "one" }), item({ summary: "two" })], top));
+        const posts = sent("POST", /chat\.postMessage/).map(slackArgs);
+        expect(posts.map((p) => p.thread_ts)).toEqual(["100.000", "100.000"]);
+        expect(posts.map((p) => p.text)).toEqual(["1. one", "2. two"]);
+        expect(String(posts[0]?.blocks)).toContain("*1.* ");
+        expect(String(posts[1]?.blocks)).toContain("*2.* ");
+        for (const c of sent("PATCH", /\/api\/tickets\/abc123$/))
+          expect(c.body).toMatchObject({ channel: "C0HOTFIX", thread_ts: "100.000" });
+      } finally {
+        over.channels = null;
+      }
+    });
+
+    it("keeps a single ticket unnumbered", async () => {
+      over.channels = ["C0HOTFIX"];
+      try {
+        mocks();
+        await report(dir([item({ summary: "one" })], top));
+        const post = sent("POST", /chat\.postMessage/).map(slackArgs)[0];
+        expect(post?.text).toBe("one");
+        expect(String(post?.blocks)).not.toContain("*1.*");
+        expect(post?.thread_ts).toBe("100.000");
+      } finally {
+        over.channels = null;
+      }
+    });
+
+    it("still posts tracked-thread reports top-level in the hotfix channel, with the link", async () => {
+      over.channels = ["C0HOTFIX"];
+      try {
+        mocks();
+        await report(dir([item({ summary: "one" }), item({ summary: "two" })]));
+        const posts = sent("POST", /chat\.postMessage/).map(slackArgs);
+        expect(posts.map((p) => p.channel)).toEqual(["C0HOTFIX", "C0HOTFIX"]);
+        expect(posts.map((p) => p.thread_ts)).toEqual([undefined, undefined]);
+        expect(posts.map((p) => p.text)).toEqual(["one", "two"]);
+        expect(String(posts[0]?.blocks)).toContain("https://slack.test/p");
+      } finally {
+        over.channels = null;
+      }
+    });
+  });
+
   it("posts only Not a bug and the plan button when fixes run on a lead's plan alone", async () => {
     // As for QA: risk ask, a connected plan, and no key in the Worker.
     over.risk = "ask";
