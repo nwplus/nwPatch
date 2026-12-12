@@ -10,6 +10,7 @@ import { readPlain, writeJson } from "./lib.ts";
 export const PG_CONTAINER = "hotfix-pg";
 
 // On the host network, so the agent's traffic to it stays on lo whatever Docker's proxy does.
+// 70 is the alpine image's postgres user, which the workflow holds to loopback with no DNS.
 export function postgresArgs(pg: Stack["postgres"]) {
   return [
     "run",
@@ -18,6 +19,12 @@ export function postgresArgs(pg: Stack["postgres"]) {
     PG_CONTAINER,
     "--network",
     "host",
+    "--user",
+    "70:70",
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges",
     "-e",
     `POSTGRES_USER=${pg.user}`,
     "-e",

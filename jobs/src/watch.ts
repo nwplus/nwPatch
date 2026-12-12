@@ -228,24 +228,27 @@ export async function watch(ticketId: string, now = Date.now()) {
   if (target.phase === "promote") {
     const { merge_commit_sha: merge } = pr;
     const staged = `/settings/staged:${t.id}`;
-    // Fixes land on staging first. A person promotes prod later, so there's no deploy-failed message.
-    if (!(await api(staged))) {
-      const [deploy] = (
-        await github<{ workflow_runs: { head_sha: string }[] }>(
-          `/repos/${target.repo}/actions/workflows/${area.deploy_workflow}/runs?branch=${encodeURIComponent(target.branches.staging)}&status=success&per_page=1`,
-        )
-      ).workflow_runs;
-      if (deploy && (await contains(target.repo, merge, deploy.head_sha))) {
-        await api(staged, { method: "PUT", body: { at: new Date(now).toISOString() } });
-        await say(`On staging: ${area.urls.staging}`);
-      }
+    // Prod first, so a staging lookup that throws never holds up Live. A fix that reaches prod
+    // before the watcher saw it on staging just goes live.
+    if (await contains(target.repo, merge, target.branches.prod)) {
+      if (!(await move(t, { state: "live", error: null }))) return;
+      await say(`Live on ${area.urls.prod}`);
+      if (area.deployed_screenshots !== "never") await screenshot(area.urls.prod, t, "Live");
+      await syncReactions(t.message_id);
+      await api(staged, { method: "DELETE" });
+      return;
     }
-    if (!(await contains(target.repo, merge, target.branches.prod))) return;
-    if (!(await move(t, { state: "live", error: null }))) return;
-    await say(`Live on ${area.urls.prod}`);
-    if (area.deployed_screenshots !== "never") await screenshot(area.urls.prod, t, "Live");
-    await syncReactions(t.message_id);
-    await api(staged, { method: "DELETE" });
+    // Fixes land on staging first. A person promotes prod later, so there's no deploy-failed message.
+    if (await api(staged)) return;
+    const [deploy] = (
+      await github<{ workflow_runs: { head_sha: string }[] }>(
+        `/repos/${target.repo}/actions/workflows/${area.deploy_workflow}/runs?branch=${encodeURIComponent(target.branches.staging)}&status=success&per_page=1`,
+      )
+    ).workflow_runs;
+    if (deploy && (await contains(target.repo, merge, deploy.head_sha))) {
+      await api(staged, { method: "PUT", body: { at: new Date(now).toISOString() } });
+      await say(`On staging: ${area.urls.staging}`);
+    }
     return;
   }
   const runs = await github<{ workflow_runs: { status: string; conclusion: string | null }[] }>(

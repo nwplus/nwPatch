@@ -1,6 +1,11 @@
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
 import { sizeTable } from "../src/pr-size.ts";
 import { PREVIEW_OFF, previewOff, templateBody } from "../src/publish.ts";
+
+const PUBLISH = new URL("../src/publish.ts", import.meta.url).pathname;
 
 // Our own stand-in for the platform's template: the same headings, comments over several lines,
 // and a ticked Preview line.
@@ -108,6 +113,50 @@ describe("templateBody", () => {
     const body = templateBody(null, { ...o, summary, baselines: [] });
     oneUnticked(body);
     expect(body.split("\n## ").at(-1)).toBe(`Preview\n\n${PREVIEW_OFF}`);
+  });
+});
+
+// git's errors name the branch and the platform's files, and publish's log is public.
+describe("publish's command line", () => {
+  // A Worker with one running ticket that has no branch, which publish can't get past.
+  async function crash(target: string, area: string) {
+    const ticket = { id: "abc123", target, area, state: "running", branch: null, inputs: "{}" };
+    const worker = createServer((req, res) => {
+      const found = req.method === "GET" && req.url === "/api/tickets/abc123";
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(found ? ticket : {}));
+    });
+    await new Promise<void>((done) => worker.listen(0, "127.0.0.1", done));
+    const { port } = worker.address() as AddressInfo;
+    try {
+      return await new Promise<[number | null, string]>((done) => {
+        const run = spawn(process.execPath, ["--no-warnings", PUBLISH, "abc123", "/nowhere"], {
+          env: {
+            ...process.env,
+            WORKER_URL: `http://127.0.0.1:${port}`,
+            HOTFIX_API_SECRET: "api",
+            GH_TOKEN: "ghs_test",
+          },
+        });
+        let err = "";
+        run.stderr.on("data", (d) => {
+          err += d;
+        });
+        run.on("close", (code) => done([code, err]));
+      });
+    } finally {
+      worker.close();
+    }
+  }
+
+  it("prints one fixed line when a private target's publish fails, and the error otherwise", async () => {
+    expect(await crash("platform", "api")).toEqual([
+      1,
+      "publishing failed, and a private target's error stays out of this log\n",
+    ]);
+    const [code, err] = await crash("nwhacks-2027", "site");
+    expect(code).toBe(1);
+    expect(err).toContain("ticket has no branch");
   });
 });
 

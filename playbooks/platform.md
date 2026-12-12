@@ -37,4 +37,4 @@ A fix a user can see adds or extends its flow in `e2e/flows/`. Never touch `{{BA
 
 ## 6. Verify
 
-Take after shots at the same viewports, as `{{REPORT_DIR}}/shots/after-<W>x<H>.png`, and look at each one. Then run {{CHECKS}}. They must pass.
+Take after shots at the same viewports, as `{{REPORT_DIR}}/shots/after-<W>x<H>.png`, and look at each one. Then run the checks you can with pnpm, like `pnpm biome check .`, `pnpm turbo typecheck` and `pnpm turbo test`. The gate runs the full list after you ({{CHECKS}}), and they must pass.

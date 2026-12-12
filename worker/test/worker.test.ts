@@ -5,7 +5,7 @@ import { createApp, drainQueue, loadPlanOwners, tick } from "../src/app.ts";
 import { BASELINE_TTL_S, baselineKey } from "../src/blobs.ts";
 import { designOf } from "../src/design.ts";
 import { daily, digestText } from "../src/digest.ts";
-import { GRANT_MS } from "../src/grants.ts";
+import { GRANT_MS, sha256 } from "../src/grants.ts";
 import worker from "../src/index.ts";
 import { slackClient, verifySlack } from "../src/slack.ts";
 import { D1Store, type Ticket, today } from "../src/store.ts";
@@ -3246,7 +3246,7 @@ describe("the read token and baselines", () => {
       app.fetch(
         api(`/tickets/${id}/read-token`, { method: "PUT", body: JSON.stringify({ token }) }),
       );
-    return { s, t, app, made, send, putBaseline, putToken };
+    return { s, t, app, made, send, putBaseline, putToken, token };
   }
 
   it("hands the read token over once, only for a running private ticket", async () => {
@@ -3317,7 +3317,7 @@ describe("the read token and baselines", () => {
   });
 
   it("refuses bad baseline paths, non-PNG bodies and big files", async () => {
-    const { putBaseline, send, made } = await setup();
+    const { s, t, putBaseline, send, made, token } = await setup();
     for (const p of [
       "e2e/baselines/../x.png",
       "/etc/x.png",
@@ -3339,7 +3339,13 @@ describe("the read token and baselines", () => {
     const over = new Uint8Array(10 * 1024 * 1024 + 1);
     over.set(PNG);
     expect((await putBaseline(PATH, over)).status).toBe(413);
-    expect(made.deps.blobs).toBeTruthy();
+    // Nothing stored, and none of them used up any of the grant's 120.
+    expect(await made.deps.blobs.list(`${t.id}/`)).toEqual([]);
+    const count = `baselines:${await sha256(token)}`;
+    expect(await s.getSetting(count)).toBeNull();
+    // The counter really is that key: the first good one counts there.
+    expect((await putBaseline(PATH)).status).toBe(204);
+    expect(await s.getSetting(count)).toBe("1");
   });
 
   it("needs a grant for a baseline", async () => {

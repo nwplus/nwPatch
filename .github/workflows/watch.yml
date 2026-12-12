@@ -46,7 +46,7 @@ jobs:
       - name: Target repos
         id: repos
         run: |
-          node --input-type=module -e 'import { loadTargets } from "./targets/src/load.ts"; console.log("names=" + [...new Set(loadTargets().map((t) => t.repo.split("/")[1]))].join(","))' >> "$GITHUB_OUTPUT"
+          node --input-type=module -e 'import { loadTargets } from "./targets/src/load.ts"; console.log("names=" + [...new Set(loadTargets().filter((t) => t.phase !== "frozen").map((t) => t.repo.split("/")[1]))].join(","))' >> "$GITHUB_OUTPUT"
       # Only the target repos, and only what watching needs: contents is read-only, for the compare API.
       - name: App token
         id: app
@@ -97,7 +97,7 @@ jobs:
       - name: Target repos
         id: repos
         run: |
-          node --input-type=module -e 'import { loadTargets } from "./targets/src/load.ts"; console.log("names=" + [...new Set(loadTargets().map((t) => t.repo.split("/")[1]))].join(","))' >> "$GITHUB_OUTPUT"
+          node --input-type=module -e 'import { loadTargets } from "./targets/src/load.ts"; console.log("names=" + [...new Set(loadTargets().filter((t) => t.phase !== "frozen").map((t) => t.repo.split("/")[1]))].join(","))' >> "$GITHUB_OUTPUT"
       - name: App token
         id: app
         if: vars.HOTFIX_APP_CLIENT_ID != ''

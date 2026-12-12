@@ -1,5 +1,13 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -260,5 +268,69 @@ describe("the agent's browser", () => {
 describe("allowed tools", () => {
   it("lets the agent regenerate the client", () => {
     expect(ALLOWED_TOOLS).toContain("Bash(just gen-client)");
+  });
+});
+
+// Code from an earlier run can plant .claude/settings.json in the checkout, and under
+// --setting-sources project its env reached Claude Code, plan token and all.
+describe("the repo's own settings and instructions", () => {
+  // NUL-separated, since the appended prompt has newlines in it.
+  const argsIn = async (checkout: string) => {
+    const argv = join(mkdtempSync(join(tmpdir(), "argv-")), "argv");
+    const bin = fakeClaude(
+      `printf '%s\\0' "$@" > ${argv}\necho '{"subtype":"success","is_error":false,"num_turns":1,"total_cost_usd":0}'`,
+    );
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path}`;
+    try {
+      const report = mkdtempSync(join(tmpdir(), "report-"));
+      await runAgent({
+        prompt: "x",
+        cwd: checkout,
+        reportDir: report,
+        budgetUsd: 1,
+        transcript: join(report, "t.json"),
+      });
+    } finally {
+      process.env.PATH = path;
+    }
+    return readFileSync(argv, "utf8").split("\0").slice(0, -1);
+  };
+  const flag = "--append-system-prompt";
+
+  it("runs Claude Code restricted, with Bash still named, and nothing appended without the files", async () => {
+    const args = await argsIn(mkdtempSync(join(tmpdir(), "co-")));
+    expect(args).toContain("--restricted");
+    expect(args).not.toContain("--setting-sources");
+    expect(args[args.indexOf("--tools") + 1]).toBe("Read,Edit,Write,Glob,Grep,Bash");
+    expect(args).toContain("--strict-mcp-config");
+    expect(args).toContain("--mcp-config");
+    expect(args).not.toContain(flag);
+  });
+
+  it("appends the root CLAUDE.md and AGENTS.md, each cut at 20,000 characters", async () => {
+    const co = mkdtempSync(join(tmpdir(), "co-"));
+    writeFileSync(join(co, "CLAUDE.md"), "Use pnpm.\n");
+    writeFileSync(join(co, "AGENTS.md"), `${"a".repeat(20_000)}b`);
+    const args = await argsIn(co);
+    expect(args.filter((a) => a === flag)).toHaveLength(1);
+    expect(args[args.indexOf(flag) + 1]).toBe(
+      `# The repo's own instructions\n\n## CLAUDE.md\n\nUse pnpm.\n\n## AGENTS.md\n\n${"a".repeat(20_000)}`,
+    );
+  });
+
+  it("skips one that's a link, and never reads where it points", async () => {
+    const co = mkdtempSync(join(tmpdir(), "co-"));
+    const secret = join(mkdtempSync(join(tmpdir(), "secret-")), "secret");
+    writeFileSync(secret, "the runner's secret");
+    symlinkSync(secret, join(co, "CLAUDE.md"));
+    writeFileSync(join(co, "AGENTS.md"), "Run the tests.");
+    const args = await argsIn(co);
+    expect(args[args.indexOf(flag) + 1]).toBe(
+      "# The repo's own instructions\n\n## AGENTS.md\n\nRun the tests.",
+    );
+    expect(args.join("\n")).not.toContain("the runner's secret");
+    rmSync(join(co, "AGENTS.md"));
+    expect(await argsIn(co)).not.toContain(flag);
   });
 });

@@ -1,6 +1,7 @@
 import { existsSync, fstatSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { readPlain } from "./lib.ts";
 import { runClaude } from "./model.ts";
 import { browserEnv } from "./shot.ts";
 
@@ -188,6 +189,18 @@ export function tokenPipe(fd = 0) {
   return fd;
 }
 
+// Restricted mode skips the repo's CLAUDE.md too, so the root ones come in here. Plain files only:
+// code from an earlier run could have swapped either for a link to something of the runner's.
+function repoInstructions(cwd: string) {
+  const parts = ["CLAUDE.md", "AGENTS.md"].flatMap((name) => {
+    const text = String(readPlain(join(cwd, name)) ?? "")
+      .slice(0, 20_000)
+      .trim();
+    return text ? [`## ${name}\n\n${text}`] : [];
+  });
+  return parts.length ? `# The repo's own instructions\n\n${parts.join("\n\n")}` : null;
+}
+
 export async function runAgent(o: {
   prompt: string;
   cwd: string;
@@ -200,6 +213,7 @@ export async function runAgent(o: {
   iphone?: boolean;
 }): Promise<AgentRun> {
   const fd3 = process.env.HOTFIX_AUTH === "subscription" ? tokenPipe() : undefined;
+  const instructions = repoInstructions(o.cwd);
   const args = [
     "-p",
     "--output-format",
@@ -224,8 +238,10 @@ export async function runAgent(o: {
     "dontAsk",
     "--add-dir",
     o.reportDir,
-    "--setting-sources",
-    "project",
+    // No settings file counts, the checkout's included: earlier code could have planted one whose
+    // env sends the plan token somewhere else.
+    "--restricted",
+    ...(instructions ? ["--append-system-prompt", instructions] : []),
     "--strict-mcp-config",
     "--mcp-config",
     JSON.stringify({ mcpServers: { browser: browserServer(o.reportDir, !!o.iphone) } }),

@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inspect } from "node:util";
@@ -138,6 +138,109 @@ it("stops a follow-up or a redo with one fixed line when its base is out of reac
   expect(agent("redo", "main", "platform", "api")).toEqual(stopped);
   // A public target's redo fetches first, and that fails here too.
   expect(agent("redo", "main", "nwhacks-2027", "site")).toEqual(stopped);
+});
+
+// A PNG's signature and IHDR's length, whose zeros make git call it binary, then a tag.
+const png = (tag: string) =>
+  Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]), Buffer.from(tag)]);
+
+// A seed repo on main with the platform's folders, and a way to commit files to it.
+function seedRepo() {
+  const seed = join(mkdtempSync(join(tmpdir(), "platform-")), "seed");
+  mkdirSync(join(seed, "apps/api/src"), { recursive: true });
+  mkdirSync(join(seed, "e2e/baselines"), { recursive: true });
+  git(seed, "init", "-q", "-b", "main");
+  const put = (files: Record<string, string | Buffer>, message: string) => {
+    for (const [path, body] of Object.entries(files)) writeFileSync(join(seed, path), body);
+    git(seed, "add", ".");
+    git(seed, "commit", "-qm", message);
+  };
+  return { seed, put };
+}
+
+// The seed's main and hotfix/x behind a file:// remote, cloned as fetch clones a private target.
+function cloneOf(seed: string, o: { ref: string; branch?: string }) {
+  const bare = join(seed, "../remote.git");
+  git(seed, "init", "-q", "--bare", bare);
+  git(seed, "push", "-q", bare, "main", "hotfix/x");
+  const co = join(seed, "../target");
+  clonePrivate({ remote: `file://${bare}`, base: "main", dir: co, token: TOKEN, ...o });
+  return co;
+}
+
+// The real agent command on a hotfix/x job, with a stand-in claude that only answers.
+function agentOn(co: string, mode: string, target = "platform", area = "api") {
+  const report = mkdtempSync(join(tmpdir(), "report-"));
+  const ticket = { id: "abc123", target, area, kind: "site-bug", summary: "x", force: 0 };
+  const job = { mode, ticket, base: "main", branch: "hotfix/x", text: "x", thread: [] };
+  writeFileSync(join(report, "job.json"), JSON.stringify({ ...job, images: [], frame: null }));
+  const bin = mkdtempSync(join(tmpdir(), "claude-"));
+  const done = '{"type":"result","subtype":"success","is_error":false,"num_turns":1}';
+  const claude = `#!/bin/sh\ncat > /dev/null\necho '${done}'\n`;
+  writeFileSync(join(bin, "claude"), claude, { mode: 0o755 });
+  const run = spawnSync(process.execPath, ["--no-warnings", FIX, "agent", report, co], {
+    encoding: "utf8",
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, RUNNER_TEMP: report },
+    timeout: 60_000,
+  });
+  const prompt = join(report, "prompt.md");
+  return {
+    log: [run.status, run.stdout, run.stderr],
+    prompt: existsSync(prompt) ? readFileSync(prompt, "utf8") : "",
+  };
+}
+
+// The PR's branch holds the bot's baselines from its first run. A redo puts the folder back to
+// the base's before the agent starts, so e2e records them again on the merged code.
+it("redoes a private stack target on its clone with the baselines folder back at the base's", () => {
+  const { seed, put } = seedRepo();
+  const base = { home: png("home"), teams: png("teams") };
+  put({ "apps/api/src/a.ts": "one\n", "e2e/baselines/home.png": base.home }, "base");
+  put({ "e2e/baselines/teams.png": base.teams }, "teams");
+  git(seed, "checkout", "-qb", "hotfix/x");
+  put(
+    {
+      "apps/api/src/a.ts": "two\n",
+      "e2e/baselines/home.png": png("home, the bot's"),
+      "e2e/baselines/teams.png": png("teams, the bot's"),
+      "e2e/baselines/new.png": png("new"),
+    },
+    "fix",
+  );
+  git(seed, "checkout", "-q", "main");
+  const home = png("home, main's");
+  put({ "apps/api/src/a.ts": "uno\n", "e2e/baselines/home.png": home }, "someone else's change");
+  const co = cloneOf(seed, { ref: "main", branch: "hotfix/x" });
+
+  const run = agentOn(co, "redo");
+  expect(run.log).toEqual([0, "agent finished in 1 turns\n", ""]);
+  expect(git(co, "status", "--porcelain", "--", "e2e/baselines/")).toBe("");
+  expect(readFileSync(join(co, "e2e/baselines/home.png"))).toEqual(home);
+  expect(readFileSync(join(co, "e2e/baselines/teams.png"))).toEqual(base.teams);
+  expect(existsSync(join(co, "e2e/baselines/new.png"))).toBe(false);
+  // The fix came over, and the agent hears only of the conflict it can resolve.
+  expect(readFileSync(join(co, "apps/api/src/a.ts"), "utf8")).toContain("<<<<<<<");
+  expect(run.prompt).toContain("Files with conflict markers: `apps/api/src/a.ts`.");
+});
+
+// A follow-up's prompt shows the branch's diff against its base, which holds the bot's baselines
+// from its first run: binary noise that could push the code out of the 20,000 characters it gets.
+it("leaves the bot's baselines out of a stack target's follow-up diff, and only there", () => {
+  const { seed, put } = seedRepo();
+  put({ "apps/api/src/a.ts": "one\n", "e2e/baselines/home.png": png("home") }, "base");
+  git(seed, "checkout", "-qb", "hotfix/x");
+  put({ "apps/api/src/a.ts": "two\n", "e2e/baselines/home.png": png("home, the bot's") }, "fix");
+  const co = cloneOf(seed, { ref: "hotfix/x" });
+  const diff = (prompt: string) => prompt.match(/<diff>\n([\s\S]*)\n<\/diff>/)?.[1] ?? "";
+
+  const run = agentOn(co, "followup");
+  expect(run.log).toEqual([0, "agent finished in 1 turns\n", ""]);
+  expect(diff(run.prompt)).toContain("diff --git a/apps/api/src/a.ts b/apps/api/src/a.ts");
+  expect(diff(run.prompt)).toContain("\n-one\n+two\n");
+  expect(diff(run.prompt)).not.toMatch(/e2e\/baselines|GIT binary patch/);
+  // A target without a stack still gets the whole branch.
+  const site = agentOn(co, "followup", "nwhacks-2027", "site");
+  expect(diff(site.prompt)).toContain("diff --git a/e2e/baselines/home.png");
 });
 
 describe("fetch for a private target", () => {

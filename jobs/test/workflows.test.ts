@@ -1,5 +1,8 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { loadTargets } from "@nwplus/hotfix-targets/load";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 
@@ -359,6 +362,27 @@ describe("workflow secrets", () => {
     expect(yama).toBeLessThan(at(/fix\.ts (?:install|stack)\b/));
   });
 
+  // Postgres runs as uid 70 on the host network, where its superuser's COPY ... TO PROGRAM would
+  // otherwise reach past the agent's allowlist. DNS is refused too, since a name can carry data.
+  it("holds Postgres's uid to loopback with no DNS, before Postgres starts", () => {
+    const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
+    const steps = (ticket.jobs[PLAN_JOB]?.steps ?? []) as { name?: string; run?: string }[];
+    const at = (re: RegExp) => steps.findIndex((s) => re.test(s.run ?? ""));
+    const rules = at(/--uid-owner 70 /);
+    expect(steps[rules]?.name).toBe("The agent user and its egress allowlist");
+    expect(rules).toBeLessThan(at(/fix\.ts db\b/));
+    const block = steps[rules]?.run?.match(/^for t in iptables ip6tables; do$[\s\S]*?^done$/m)?.[0];
+    const sudo = spawnSync("bash", ["-c", `sudo() { echo "$*"; }\n${block}`], { encoding: "utf8" });
+    const pg = "-I OUTPUT -m owner --uid-owner 70";
+    expect(sudo.stdout.trim().split("\n")).toEqual(
+      ["iptables", "ip6tables"].flatMap((t) => [
+        `${t} ${pg} -p udp --dport 53 -j REJECT`,
+        `${t} ${pg} -p tcp --dport 53 -j REJECT`,
+        `${t} ${pg} ! -o lo -j REJECT`,
+      ]),
+    );
+  });
+
   it("gives the agent user its own temp folder through sudo", () => {
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
     // Commands sudo runs as the agent user, not ones aimed at it like pkill -u.
@@ -464,6 +488,36 @@ describe("workflow secrets", () => {
     const cleanup = JSON.stringify(watch.jobs.cleanup);
     expect(cleanup).toContain("node jobs/src/cleanup.ts");
     expect(cleanup).not.toMatch(/watch\.ts|playwright|BROWSERS|SLACK_BOT_TOKEN/);
+  });
+
+  // The jobs App is on the platform only, and asking for a repo it isn't on fails the token step.
+  it("leaves frozen targets out of the App token steps' repos, like the watcher and cleanup do", () => {
+    const steps = workflows.flatMap(({ file, wf }) =>
+      Object.entries(wf.jobs).flatMap(([job, def]) =>
+        ((def.steps as { id?: string; run?: string }[] | undefined) ?? [])
+          .filter((s) => s.id === "repos")
+          .map((s) => ({ at: `${file}:${job}`, run: s.run ?? "" })),
+      ),
+    );
+    expect(steps.map((s) => s.at)).toEqual([
+      "ticket.yml:push-followup",
+      "ticket.yml:open-pr",
+      "watch.yml:watch",
+      "watch.yml:cleanup",
+    ]);
+    expect(new Set(steps.map((s) => s.run)).size).toBe(1);
+    const out = join(mkdtempSync(join(tmpdir(), "repos-")), "output");
+    const r = spawnSync("bash", ["-c", steps[0]?.run ?? ""], {
+      cwd: join(DIR, "../.."),
+      env: { ...process.env, GITHUB_OUTPUT: out },
+      encoding: "utf8",
+    });
+    expect(r.status, r.stderr).toBe(0);
+    const name = (t: { repo: string }) => t.repo.split("/")[1];
+    const active = loadTargets().filter((t) => t.phase !== "frozen");
+    // Only means something while a frozen target's repo isn't also an active one's.
+    expect(loadTargets().map(name)).not.toEqual(active.map(name));
+    expect(readFileSync(out, "utf8")).toBe(`names=${[...new Set(active.map(name))].join(",")}\n`);
   });
 
   it("never triggers on pull_request_target, and the job workflows only on dispatch or schedule", () => {

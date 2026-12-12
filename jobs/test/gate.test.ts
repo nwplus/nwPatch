@@ -1,5 +1,13 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Area } from "@nwplus/hotfix-targets";
@@ -8,7 +16,7 @@ import { getTarget } from "@nwplus/hotfix-targets/load";
 import { ticketBlocks, ticketNumber } from "@nwplus/hotfix-targets/shared";
 import { describe, expect, it } from "vitest";
 import { agentEnv } from "../src/agent.ts";
-import { shotPairs } from "../src/fix.ts";
+import { gateStep, shotPairs } from "../src/fix.ts";
 import { type Change, fileSha256, gate, inspect, mergeBase } from "../src/gate.ts";
 import { prBody, prText, prTitle } from "../src/publish.ts";
 import { imageRefs, startState } from "../src/report.ts";
@@ -51,6 +59,32 @@ function repo() {
     git,
     check: () => gate(inspect(dir, "main").changes, area, { patch: inspect(dir, "main").patch }),
   };
+}
+
+const BASELINES_CHANGED = "the agent changed e2e baselines, which only the bot re-records";
+// The signature and IHDR's length, whose zeros make git call it binary, then random bytes that
+// deflate can't shrink, so a big one is over the patch limit the way a real PNG is.
+const png = (size = 16) =>
+  Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]), randomBytes(size)]);
+
+// The platform's main with a baseline, and the bot's PR on top: a fix and the baseline re-recorded.
+function platformPr() {
+  const dir = mkdtempSync(join(tmpdir(), "gate-pr-"));
+  const git = (...a: string[]) =>
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: dir });
+  mkdirSync(join(dir, "apps/api/src"), { recursive: true });
+  mkdirSync(join(dir, "e2e/baselines"), { recursive: true });
+  writeFileSync(join(dir, "apps/api/src/a.ts"), "one\n");
+  writeFileSync(join(dir, "e2e/baselines/home.png"), png());
+  git("init", "-q", "-b", "main");
+  git("add", ".");
+  git("commit", "-qm", "base");
+  git("update-ref", "refs/remotes/origin/main", "HEAD");
+  git("checkout", "-qb", "hotfix/x");
+  writeFileSync(join(dir, "apps/api/src/a.ts"), "two\n");
+  writeFileSync(join(dir, "e2e/baselines/home.png"), png(80 * 1024));
+  git("commit", "-qam", "the fix and its baseline");
+  return dir;
 }
 
 describe("gate", () => {
@@ -233,6 +267,82 @@ describe("gate", () => {
         .changes.map((c) => c.path)
         .sort(),
     ).toEqual(["src/a.ts", "src/b.ts"]);
+  });
+
+  it("leaves an excluded folder out of the changes and the patch, and nothing else", () => {
+    const dir = platformPr();
+    writeFileSync(join(dir, "apps/api/src/a.ts"), "three\n");
+    const all = inspect(dir, "origin/main");
+    expect(all.changes.map((c) => c.path)).toEqual(["apps/api/src/a.ts", "e2e/baselines/home.png"]);
+    const left = inspect(dir, "origin/main", ["e2e/baselines/"]);
+    expect(left.changes.map((c) => c.path)).toEqual(["apps/api/src/a.ts"]);
+    expect(left.patch).toBe(all.patch.slice(0, all.patch.indexOf("diff --git a/e2e/")));
+  });
+
+  // A follow-up's whole-branch diff holds the bot's own re-recorded baselines: outside the area,
+  // binary, and over the patch limit.
+  it("lets a follow-up through the gate step when its PR already has the bot's baselines", () => {
+    const dir = platformPr();
+    writeFileSync(join(dir, "apps/api/src/a.ts"), "three\n");
+    const platform = getTarget("platform");
+    const api = platform.areas.find((a) => a.id === "api") as Area;
+    const step = (exclude?: string[]) =>
+      gateStep({
+        area: { ...api, paths: gatePaths(platform, api), build: { ...api.build, checks: [] } },
+        cwd: dir,
+        base: "origin/main",
+        reportDir: mkdtempSync(join(tmpdir(), "report-")),
+        exclude,
+      }).gate;
+    expect(step(["e2e/baselines/"])).toMatchObject({ ok: true, reasons: [], files: 1, lines: 2 });
+    expect(step().reasons).toEqual([
+      expect.stringMatching(/^e2e\/baselines\/home\.png is outside /),
+      "e2e/baselines/home.png is a binary file",
+      "the patch is over 64 KB",
+    ]);
+  });
+
+  // A pipe's 1 MiB buffer used to hold each check's output, and a longer one failed the check.
+  it("keeps every check's output in the report folder's log, however long it is", () => {
+    const r = repo();
+    writeFileSync(join(r.dir, "src/a.ts"), "two\n");
+    const site = getTarget("nwhacks-2027").areas[0] as Area;
+    const big = "yes x | head -c 2097152";
+    const failing = "echo nope >&2; exit 3";
+    const reportDir = mkdtempSync(join(tmpdir(), "report-"));
+    const { failedChecks } = gateStep({
+      area: { ...site, paths: ["src/**"], build: { ...site.build, checks: [big, failing] } },
+      cwd: r.dir,
+      base: "main",
+      reportDir,
+    });
+    expect(failedChecks).toEqual([failing]);
+    expect(readFileSync(join(reportDir, "checks.log"), "utf8")).toBe(
+      `$ ${big}\n${"x\n".repeat(1024 * 1024)}$ ${failing}\nnope\n`,
+    );
+  });
+
+  it("refuses a baseline the run changed itself, on a stack target only", () => {
+    const gateOn = (target: string, area: string) => {
+      const dir = platformPr();
+      writeFileSync(join(dir, "apps/api/src/a.ts"), "three\n");
+      writeFileSync(join(dir, "e2e/baselines/home.png"), png());
+      const report = mkdtempSync(join(tmpdir(), "report-"));
+      const job = { ticket: { target, area }, base: "main" };
+      writeFileSync(join(report, "job.json"), JSON.stringify(job));
+      const out = spawnSync(process.execPath, ["--no-warnings", FIX, "gate", report, dir], {
+        encoding: "utf8",
+      });
+      const { reasons } = JSON.parse(readFileSync(join(report, "gate.json"), "utf8"));
+      return { log: [out.status, out.stdout, out.stderr], reasons };
+    };
+    const platform = gateOn("platform", "api");
+    expect(platform.log).toEqual([0, "gate failed: 1 files, 2 lines\n", ""]);
+    expect(platform.reasons).toEqual([BASELINES_CHANGED]);
+    // Without a stack the folder is gated like any other path.
+    const site = gateOn("nwhacks-2027", "site");
+    expect(site.reasons).toContain("e2e/baselines/home.png is a binary file");
+    expect(site.reasons).not.toContain(BASELINES_CHANGED);
   });
 });
 

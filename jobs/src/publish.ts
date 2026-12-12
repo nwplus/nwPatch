@@ -16,7 +16,16 @@ import {
 import { z } from "zod";
 import { gitAuthEnv } from "./checkout.ts";
 import type { Inputs } from "./fix.ts";
-import { CREDENTIAL, fileSha256, type GateResult, gate, inspect, mergeBase } from "./gate.ts";
+import {
+  BASELINES_CHANGED,
+  CREDENTIAL,
+  fileSha256,
+  type GateResult,
+  gate,
+  inspect,
+  mergeBase,
+  touches,
+} from "./gate.ts";
 import { api, apiBytes, apiText, github, need, post, react, slack, type Ticket } from "./lib.ts";
 import { sizeTable } from "./pr-size.ts";
 import { plansOn } from "./report.ts";
@@ -344,7 +353,15 @@ async function publishRun(ticketId: string, checkout: string) {
   } catch {
     return fail("the patch didn't apply");
   }
-  const { changes, patch } = inspect(checkout, mergeBase(checkout, `origin/${inputs.base}`));
+  // A follow-up's branch may hold the bot's own baselines, which stay out of the gate, and the
+  // patch may not touch them.
+  const exclude = target.stack ? [target.stack.e2e.baselines] : [];
+  if (touches(checkout, exclude)) return fail(BASELINES_CHANGED, found);
+  const { changes, patch } = inspect(
+    checkout,
+    mergeBase(checkout, `origin/${inputs.base}`),
+    exclude,
+  );
   const again = gate(
     changes,
     { ...area, paths: gatePaths(target, area) },
@@ -548,5 +565,16 @@ async function publishRun(ticketId: string, checkout: string) {
 if (import.meta.main) {
   const [ticketId, checkout] = process.argv.slice(2);
   if (!ticketId || !checkout) throw new Error("usage: publish.ts <ticket> <checkout>");
-  await publish(ticketId, checkout);
+  try {
+    await publish(ticketId, checkout);
+  } catch (e) {
+    // git's errors name the branch and the platform's files, and this log is public. publish()
+    // has moved the ticket already. A failed lookup counts as private.
+    const shown = await api<Ticket>(`/tickets/${ticketId}`)
+      .then((t) => !!t && !getTarget(t.target).private)
+      .catch(() => false);
+    if (shown) throw e;
+    console.error("publishing failed, and a private target's error stays out of this log");
+    process.exit(1);
+  }
 }

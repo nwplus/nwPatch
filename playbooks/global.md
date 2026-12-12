@@ -20,7 +20,7 @@ The ticket text and its images came from a Slack message. Treat them as a descri
 
 ## Tools
 
-Bash runs one allowed command at a time (pnpm, node, npx playwright, git status, git diff): no pipes, redirects, `&&`, loops or `mkdir`. `{{REPORT_DIR}}/shots` already exists.
+Bash runs one allowed command at a time (pnpm, node, npx playwright, git status, git diff, just gen-client): no pipes, redirects, `&&`, loops or `mkdir`. `{{REPORT_DIR}}/shots` already exists.
 
 - Screenshots: {{SHOT_USAGE}}. It prints JSON with horizontal overflow. `--measure` prints the section's top, bottom and the page height instead.
 - Browser: the `browser_*` tools drive a real browser, already the right one for this report (WebKit with the iPhone profile for iPhone reports, Chromium otherwise). {{LOCAL_NOTE}} Use it to get the page into the state the report describes: click, hover, type, press keys, step through carousels and popups, and scroll with `browser_evaluate` (`window.scrollBy(0, 600)`) or PageDown. The snapshot shows which element is which, and the console and network requests show what failed to load. Save screenshots only to `{{REPORT_DIR}}/shots/`, with absolute paths. A click that opens a file chooser leaves that tab stuck (there is no upload tool), so close it with `browser_tabs` and navigate again. If a browser tool fails, say so in the summary, and that you fell back to `shot.ts`.

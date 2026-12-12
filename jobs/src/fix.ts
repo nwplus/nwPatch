@@ -29,7 +29,15 @@ import { runAgent, transcriptPath } from "./agent.ts";
 import { clonePrivate, revokeToken } from "./checkout.ts";
 import { readPng } from "./frame.ts";
 import { cutBand, deviceBucket, fileUrl, loadPack, pickFrame } from "./frames.ts";
-import { fileSha256, gate, inspect, mergeBase, runChecks } from "./gate.ts";
+import {
+  BASELINES_CHANGED,
+  fileSha256,
+  gate,
+  inspect,
+  mergeBase,
+  runChecks,
+  touches,
+} from "./gate.ts";
 import {
   api,
   need,
@@ -59,8 +67,11 @@ export const PLAN_OWNER_ID = /^U[A-Z0-9]{8,12}$/;
 
 import { measure, serve } from "./shot.ts";
 
-export const branchName = (section: string, summary: string, id: string) =>
-  `hotfix/${slug(section, 20)}-${slug(summary, 28)}-${id}`;
+// A private target's branch shows up in public logs, so its name leaves out the summary.
+export const branchName = (section: string, summary: string, id: string, isPrivate = false) =>
+  isPrivate
+    ? `hotfix/${slug(section, 20)}-${id}`
+    : `hotfix/${slug(section, 20)}-${slug(summary, 28)}-${id}`;
 
 export async function runAgentStep(o: {
   target: Target;
@@ -113,13 +124,23 @@ export function gateStep(o: {
   base: string;
   reportDir: string;
   forbidden?: Set<string>;
+  // A stack's baselines folder: the bot's commits there stay out of the gate, and this run's
+  // change may not touch it.
+  exclude?: string[];
 }) {
-  const { changes, patch } = inspect(o.cwd, mergeBase(o.cwd, o.base));
+  const exclude = o.exclude ?? [];
+  const { changes, patch } = inspect(o.cwd, mergeBase(o.cwd, o.base), exclude);
   const result = gate(changes, o.area, {
     patch,
     forbidden: o.forbidden ?? inputHashes(o.reportDir),
   });
-  const failedChecks = result.ok ? runChecks(o.cwd, o.area.build.checks) : [];
+  if (touches(o.cwd, exclude)) {
+    result.reasons.push(BASELINES_CHANGED);
+    result.ok = false;
+  }
+  const failedChecks = result.ok
+    ? runChecks(o.cwd, o.area.build.checks, join(o.reportDir, "checks.log"))
+    : [];
   if (failedChecks.length) result.reasons.push(`checks failed: ${failedChecks.join(", ")}`);
   result.ok = result.ok && failedChecks.length === 0;
   writeFileSync(join(o.reportDir, "diff.patch"), patch);
@@ -422,7 +443,12 @@ async function prepareRun(
 
   const branch =
     ticket.branch ??
-    branchName(item.same_cause ?? ticket.section ?? "site", ticket.summary, ticket.id);
+    branchName(
+      item.same_cause ?? ticket.section ?? "site",
+      ticket.summary,
+      ticket.id,
+      !!target.private,
+    );
   // Settled here, before the agent runs: publish trusts the ticket, not the agent's VM.
   if (!ticket.branch) await api(`/tickets/${ticket.id}`, { method: "PATCH", body: { branch } });
   const inputs: Inputs = {
@@ -796,10 +822,23 @@ if (import.meta.main) {
       // Past the clone's depth the merge base needs a deeper fetch, which a revoked token can't do.
       try {
         if (job.mode === "followup") {
-          const diff = inspect(cwd, mergeBase(cwd, `origin/${job.base}`)).patch;
+          // The bot's baselines on the branch are binary noise that can push the code out of view.
+          const exclude = target.stack ? [target.stack.e2e.baselines] : [];
+          const diff = inspect(cwd, mergeBase(cwd, `origin/${job.base}`), exclude).patch;
           followup = { thread: job.thread, diff };
         } else if (job.mode === "redo") {
-          const conflicts = mergeForRedo(cwd, job.branch, job.base, !target.private);
+          let conflicts = mergeForRedo(cwd, job.branch, job.base, !target.private);
+          // The bot's baselines on the PR go back to the base's, so e2e records them again on the
+          // merged code, and the agent only hears of conflicts it may resolve.
+          const baselines = target.stack?.e2e.baselines;
+          if (baselines) {
+            execFileSync(
+              "git",
+              ["restore", "--source=HEAD", "--staged", "--worktree", "--", baselines],
+              { cwd, stdio: "pipe" },
+            );
+            conflicts = conflicts.filter((p) => !p.startsWith(baselines));
+          }
           redo = { base: job.base, conflicts };
         }
       } catch {
@@ -829,6 +868,7 @@ if (import.meta.main) {
           cwd,
           base: `origin/${job.base}`,
           reportDir: dir,
+          exclude: target.stack ? [target.stack.e2e.baselines] : [],
         });
         // Only this run's change; a follow-up's earlier commits are already on the branch.
         writeFileSync(

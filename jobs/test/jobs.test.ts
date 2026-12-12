@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -744,6 +744,11 @@ describe("prepare on a private target", () => {
     const r = await prepare("abc123", undefined, "subscription");
     delete process.env.GITHUB_RUN_ID;
     expect(r?.private).toBe(true);
+    // The branch shows in public logs (publish's checkout of a follow-up), so no summary in it.
+    expect(r?.branch).toBe("hotfix/faq-abc123");
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toContainEqual({
+      branch: "hotfix/faq-abc123",
+    });
   });
 
   // api() reads a 404 as nothing there, which here would mean the token went nowhere.
@@ -1372,7 +1377,8 @@ describe("publish", () => {
     const e2e = getTarget("platform").stack?.e2e as Stack["e2e"];
 
     // main with the template and, for a follow-up or redo, the PR's branch, with main moved on
-    // since. git's global config puts the bare remote in GitHub's place, since publish sets
+    // since. The PR holds a baseline the bot re-recorded on its first run, as big as a real one.
+    // git's global config puts the bare remote in GitHub's place, since publish sets
     // GIT_CONFIG_COUNT itself for a private repo.
     function platform(o: { pr?: boolean; ref?: string } = {}) {
       const d = mkdtempSync(join(tmpdir(), "platform-"));
@@ -1392,7 +1398,10 @@ describe("publish", () => {
       if (o.pr) {
         git(seed, "checkout", "-qb", "hotfix/x-abc123");
         writeFileSync(join(seed, "apps/api/src/a.ts"), "two\n");
-        git(seed, "commit", "-qam", "fix");
+        mkdirSync(join(seed, "e2e/baselines"), { recursive: true });
+        writeFileSync(join(seed, home.path), Buffer.concat([PNG, randomBytes(80 * 1024)]));
+        git(seed, "add", ".");
+        git(seed, "commit", "-qm", "fix");
         git(seed, "checkout", "-q", "main");
         writeFileSync(join(seed, "apps/api/src/b.ts"), "b\n");
         git(seed, "add", ".");
@@ -1504,6 +1513,22 @@ describe("publish", () => {
       expect(sent("POST", /api\.github\.com/)).toEqual([]);
     });
 
+    // The fix job's gate refuses this too, but its VM ran the agent, so publish checks again.
+    it("refuses a patch that changes e2e baselines itself, pushing nothing", async () => {
+      const { co, branches } = platform();
+      const baseline =
+        "diff --git a/e2e/baselines/x.png b/e2e/baselines/x.png\nnew file mode 100644\n--- /dev/null\n+++ b/e2e/baselines/x.png\n@@ -0,0 +1 @@\n+not from the bot\n";
+      serve({ inputs: { mode: "fix" }, result: { patch: `${change("one", "three")}${baseline}` } });
+      await publish("abc123", co);
+      const error = "the agent changed e2e baselines, which only the bot re-records";
+      expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([
+        { state: "failed", error },
+      ]);
+      expect(texts()).toEqual(["done"]);
+      expect(sent("GET", /\/baselines\//)).toEqual([]);
+      expect(branches("hotfix/*")).toBe("");
+    });
+
     it.each([
       ["the e2e flows failed with the fix", "the e2e flows failed with the fix"],
       [null, "the e2e run didn't finish"],
@@ -1525,7 +1550,7 @@ describe("publish", () => {
       },
     );
 
-    it("pushes a follow-up straight to the PR's branch, with no side branch or Push to the PR", async () => {
+    it("pushes a follow-up straight to the PR's branch, past the bot's own baselines on it, with no side branch or Push to the PR", async () => {
       const { co, tip, branches } = platform({ pr: true, ref: "hotfix/x-abc123" });
       const head = tip("hotfix/x-abc123");
       serve({
@@ -2213,7 +2238,9 @@ describe("watch", () => {
           workflow_runs: [{ head_sha: deployed }],
         }),
       );
-      on("GET", pf(`/compare/${merge}\\.\\.\\.${deployed}$`), () => ({ status: main }));
+      on("GET", pf(`/compare/${merge}\\.\\.\\.${deployed}$`), () =>
+        main === "404" ? new Response("Not Found", { status: 404 }) : { status: main },
+      );
       on("GET", pf(`/compare/${merge}\\.\\.\\.prod$`), () => ({ status: prod }));
       on("GET", key, () => staged ?? new Response("none", { status: 404 }));
       on("PUT", key, (c) => {
@@ -2265,6 +2292,15 @@ describe("watch", () => {
       await watch("abc123");
       expect(t.state).toBe("live");
       expect(sent("POST", pf("/pulls$"))).toEqual([]);
+    });
+
+    // Prod is checked first, so a staging lookup that throws can't hold the ticket back.
+    it("goes live once prod has the merge even when the staging compare is a 404", async () => {
+      main = "404";
+      prod = "identical";
+      await watch("abc123");
+      expect(t).toMatchObject({ state: "live", error: null });
+      expect(said()).toEqual(["Live on https://portal.nwplus.io"]);
     });
 
     it("leaves a pr_open ticket on an area without a preview alone", async () => {
