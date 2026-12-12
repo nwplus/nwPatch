@@ -1,6 +1,7 @@
 import type { Target } from "@nwplus/hotfix-targets";
 import shipped from "../gen/targets.gen.json";
 import type { Deps } from "../src/app.ts";
+import type { EnvironmentState } from "../src/github.ts";
 import type { Slack } from "../src/slack.ts";
 import type { NewTicket, Store } from "../src/store.ts";
 
@@ -63,12 +64,27 @@ export function fakeSlack(opts: { slowMs?: number } = {}) {
 export function makeDeps(store: Store, opts: { slowMs?: number } = {}) {
   const { slack, calls } = fakeSlack(opts);
   const dispatched: { type: string; payload: Record<string, unknown> }[] = [];
+  const github = {
+    envs: {} as Record<string, EnvironmentState>,
+    secrets: {} as Record<string, string>,
+    fail: false,
+  };
   const pending: Promise<unknown>[] = [];
   const deps: Deps = {
     store,
     slack,
     dispatch: async (type, payload) => {
       dispatched.push({ type, payload });
+    },
+    github: {
+      environment: async (n) => {
+        if (github.fail) throw new Error("github down");
+        return github.envs[n] ?? "missing";
+      },
+      secretUpdatedAt: async (s, e) => {
+        if (github.fail) throw new Error("github down");
+        return github.secrets[e ? `${e}/${s}` : s] ?? null;
+      },
     },
     targets: [target],
     secrets: {
@@ -91,7 +107,7 @@ export function makeDeps(store: Store, opts: { slowMs?: number } = {}) {
       await Promise.all(pending);
     }
   };
-  return { deps, calls, dispatched, settle };
+  return { deps, calls, dispatched, github, settle };
 }
 
 const enc = new TextEncoder();

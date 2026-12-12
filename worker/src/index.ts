@@ -1,7 +1,7 @@
 import type { Target } from "@nwplus/hotfix-targets";
 import targets from "../gen/targets.gen.json";
 import { createApp, type Deps, loadPlanOwners, tick } from "./app.ts";
-import { dispatcher } from "./github.ts";
+import { dispatcher, githubReads } from "./github.ts";
 import { slackClient } from "./slack.ts";
 import { D1Store } from "./store.ts";
 
@@ -31,6 +31,7 @@ async function deps(env: Env, ctx: ExecutionContext): Promise<Deps> {
     store,
     slack: slackClient(env.SLACK_BOT_TOKEN),
     dispatch: dispatcher(env, store),
+    github: githubReads(env, store),
     targets: targets as Target[],
     secrets: {
       slackSigning: env.SLACK_SIGNING_SECRET,

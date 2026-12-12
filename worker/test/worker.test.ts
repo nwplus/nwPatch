@@ -2053,6 +2053,54 @@ describe("github dispatch", () => {
   });
 });
 
+describe("read-only GitHub checks", () => {
+  const requests: { method: string; url: string }[] = [];
+  const json = (body: unknown) => Response.json(body);
+  const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname.replace("/repos/nwplus/nwPatch", "");
+    requests.push({ method: init?.method ?? "GET", url: path });
+    if (path === "/environments/claude-plan-B")
+      return json({
+        deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
+      });
+    if (path === "/environments/claude-plan-B/deployment-branch-policies")
+      return json({ branch_policies: [{ name: "main", type: "branch" }] });
+    if (path === "/environments/claude-plan-C") return json({ deployment_branch_policy: null });
+    if (path === "/environments/claude-plan-B/secrets/CLAUDE_CODE_OAUTH_TOKEN")
+      return json({ updated_at: "2026-12-01T00:00:00Z" });
+    if (path === "/actions/secrets/FIGMA_TOKEN")
+      return json({ updated_at: "2026-11-01T00:00:00Z" });
+    if (path === "/environments/claude-plan-D") return new Response("no", { status: 500 });
+    return new Response(null, { status: 404 });
+  }) as typeof fetch;
+  const reads = async () => {
+    const { githubReads } = await import("../src/github.ts");
+    return githubReads(
+      { BOT_REPO: "nwplus/nwPatch", GITHUB_DISPATCH_TOKEN: "t" },
+      store(),
+      fakeFetch,
+    );
+  };
+
+  it("reads whether a plan's environment exists and is limited to main", async () => {
+    const r = await reads();
+    expect(await r.environment("claude-plan-A")).toBe("missing");
+    expect(await r.environment("claude-plan-B")).toBe("main-only");
+    expect(await r.environment("claude-plan-C")).toBe("open");
+    await expect(r.environment("claude-plan-D")).rejects.toThrow();
+  });
+
+  it("reads when a secret last changed, and never asks for more than a GET", async () => {
+    const r = await reads();
+    expect(await r.secretUpdatedAt("CLAUDE_CODE_OAUTH_TOKEN", "claude-plan-B")).toBe(
+      "2026-12-01T00:00:00Z",
+    );
+    expect(await r.secretUpdatedAt("FIGMA_TOKEN")).toBe("2026-11-01T00:00:00Z");
+    expect(await r.secretUpdatedAt("FIGMA_TOKEN", "claude-plan-A")).toBeNull();
+    expect(requests.every((q) => q.method === "GET")).toBe(true);
+  });
+});
+
 describe("fixes on a lead's own Claude plan", () => {
   const press = (user: string, action_id: string, value: string) =>
     interaction({

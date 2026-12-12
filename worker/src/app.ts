@@ -10,7 +10,7 @@ import {
 } from "@nwplus/hotfix-targets/shared";
 import { Hono } from "hono";
 import { daily } from "./digest.ts";
-import type { Dispatch } from "./github.ts";
+import type { Dispatch, GithubReads } from "./github.ts";
 import { grantRoutes, type OidcConfig, type ProxyConfig } from "./grants.ts";
 import { isMember, type Slack, safeEqual, verifyGithub, verifySlack } from "./slack.ts";
 import {
@@ -31,6 +31,7 @@ export type Deps = {
   store: Store;
   slack: Slack;
   dispatch: Dispatch;
+  github: GithubReads;
   targets: Target[];
   secrets: {
     slackSigning: string;
