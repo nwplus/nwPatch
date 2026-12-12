@@ -1,6 +1,6 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
-import { createApp, drainQueue, tick } from "../src/app.ts";
+import { createApp, drainQueue, loadPlanOwners, tick } from "../src/app.ts";
 import { digestText } from "../src/digest.ts";
 import { GRANT_MS } from "../src/grants.ts";
 import worker from "../src/index.ts";
@@ -44,6 +44,7 @@ beforeEach(async () => {
       "runs",
       "results",
       "presses",
+      "plan_owners",
     ].map((t) => env.DB.prepare(`delete from ${t}`)),
   );
 });
@@ -2099,12 +2100,24 @@ describe("fixes on a lead's own Claude plan", () => {
     return { s, t, app, click, claim, replies, noPlanRuns, ...made };
   }
 
-  it("refuses a lead who hasn't connected a plan, with the setup link", async () => {
+  it("keeps plan owners in the database, counting only leads of targets that aren't frozen", async () => {
+    const s = store();
+    expect(await s.addPlanOwner(LEAD, "2026-12-11T00:00:00Z")).toBe(true);
+    expect(await s.addPlanOwner(LEAD, "2026-12-12T00:00:00Z")).toBe(false);
+    await s.addPlanOwner(MEMBER, "2026-12-11T00:00:00Z"); // not a lead anywhere
+    expect(await loadPlanOwners(s, [target])).toEqual([LEAD]);
+    expect(await loadPlanOwners(s, [{ ...target, phase: "frozen" }])).toEqual([]);
+    expect((await s.planOwnerRows()).find((r) => r.user === LEAD)?.connected_at).toBe(
+      "2026-12-12T00:00:00Z",
+    );
+    expect(await s.removePlanOwner(LEAD)).toBe(true);
+    expect(await s.removePlanOwner(LEAD)).toBe(false);
+  });
+
+  it("points someone who hasn't connected a plan to /hotfix connect", async () => {
     const { click, replies, dispatched } = await setup();
     await click(LEAD, "fix_subscription");
-    expect(replies).toEqual([
-      "Connect your Claude plan first: <https://docs.test/setup|how to connect it>.",
-    ]);
+    expect(replies).toEqual([expect.stringContaining("/hotfix connect")]);
     expect(dispatched).toEqual([]);
   });
 

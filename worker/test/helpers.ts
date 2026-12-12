@@ -81,7 +81,6 @@ export function makeDeps(store: Store, opts: { slowMs?: number } = {}) {
     oidc: OIDC,
     proxy: { models: ["claude-opus-5-5", "claude-haiku-5-5"], maxTokens: 32000 },
     planOwners: [],
-    planDocs: "https://docs.test/setup",
     defer: (p) => pending.push(p),
     fetcher: async () => new Response("ok"),
   };

@@ -114,6 +114,9 @@ export interface Store {
   addPress(p: { ticket: string; user: string; kind: PressKind }): Promise<void>;
   claimPress(ticket: string, kind: PressKind, runId: string, since: string): Promise<string | null>;
   setPlanOwner(ticket: string, owner: string): Promise<void>;
+  planOwnerRows(): Promise<{ user: string; connected_at: string }[]>;
+  addPlanOwner(user: string, connectedAt: string): Promise<boolean>;
+  removePlanOwner(user: string): Promise<boolean>;
 }
 
 const now = () => new Date().toISOString();
@@ -557,5 +560,31 @@ export class D1Store implements Store {
       .prepare("update tickets set plan_owner = ?, updated_at = ? where id = ?")
       .bind(owner, now(), ticket)
       .run();
+  }
+
+  async planOwnerRows() {
+    const r = await this.db
+      .prepare("select user, connected_at from plan_owners")
+      .all<{ user: string; connected_at: string }>();
+    return r.results;
+  }
+
+  // True when the row is new; an existing one only gets its connected_at moved.
+  async addPlanOwner(user: string, connectedAt: string) {
+    const r = await this.db
+      .prepare("insert or ignore into plan_owners (user, connected_at) values (?, ?)")
+      .bind(user, connectedAt)
+      .run();
+    if (r.meta.changes > 0) return true;
+    await this.db
+      .prepare("update plan_owners set connected_at = ? where user = ?")
+      .bind(connectedAt, user)
+      .run();
+    return false;
+  }
+
+  async removePlanOwner(user: string) {
+    const r = await this.db.prepare("delete from plan_owners where user = ?").bind(user).run();
+    return r.meta.changes > 0;
   }
 }

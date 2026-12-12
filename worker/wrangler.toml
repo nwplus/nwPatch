@@ -15,9 +15,6 @@ OIDC_AUDIENCE = "hotfix-bot"
 # What the fix agent may call through /anthropic: its own model and the small one Claude Code uses.
 PROXY_MODELS = "claude-opus-5-5,claude-haiku-5-5"
 PROXY_MAX_TOKENS = "32000"
-# The one list of leads who've connected their own Claude plan (Slack ids, comma-separated). Each
-# needs a claude-plan-<id> environment in the bot repo (docs/setup.md step 12). Empty is off.
-PLAN_OWNERS = "U08QV6CJBGB"
 
 [[d1_databases]]
 binding = "DB"

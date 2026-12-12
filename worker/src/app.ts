@@ -1,5 +1,5 @@
 import type { Target } from "@nwplus/hotfix-targets";
-import { fixesOff, isLead, targetForChannel } from "@nwplus/hotfix-targets/helpers";
+import { activeLead, fixesOff, isLead, targetForChannel } from "@nwplus/hotfix-targets/helpers";
 import {
   canMove,
   isState,
@@ -21,6 +21,12 @@ import {
   type TicketPatch,
 } from "./store.ts";
 
+// The connected plans of people who still lead a target that isn't frozen.
+export async function loadPlanOwners(store: Store, targets: Target[]) {
+  const rows = await store.planOwnerRows();
+  return rows.map((r) => r.user).filter((u) => activeLead(targets, u));
+}
+
 export type Deps = {
   store: Store;
   slack: Slack;
@@ -37,8 +43,6 @@ export type Deps = {
   proxy: ProxyConfig;
   // Slack ids of the leads who've connected their own Claude plan. Empty turns the plan buttons off.
   planOwners: string[];
-  // Where a lead learns how to connect theirs.
-  planDocs: string;
   defer: (p: Promise<unknown>) => void;
   fetcher?: typeof fetch;
 };
@@ -533,7 +537,7 @@ async function onPlanButton(
   if (!d.planOwners.length) return reply("Fixing on a Claude plan is turned off.");
   // Only ever the presser's own plan: no pooling, and no fallback to anyone else's.
   if (!d.planOwners.includes(p.user.id)) {
-    return reply(`Connect your Claude plan first: <${d.planDocs}|how to connect it>.`);
+    return reply("Connect your Claude plan first: run `/hotfix connect`.");
   }
   // Plan runs share the target's limit of 3 fix jobs at once with API runs.
   const open = await d.store.listTickets({ target: target.id, open: true });
