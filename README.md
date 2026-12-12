@@ -25,7 +25,6 @@ Node 24, pnpm 11, Biome, tsgo and Vitest, the same as the platform monorepo, sin
 ```sh
 pnpm install
 pnpm lint && pnpm typecheck && pnpm test
-pnpm local fixtures/planted-faq.json screenshot.png --base <branch>   # the whole pipeline on a scratch clone
 ```
 
 - `worker/`: the Cloudflare Worker (Slack, GitHub webhooks, ticket API, digest)

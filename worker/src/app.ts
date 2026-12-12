@@ -10,7 +10,6 @@ import {
   canMove,
   isState,
   OPEN_STATES,
-  parseFigmaLink,
   pingOwners,
   slackText,
   ticketBlocks,
@@ -18,7 +17,6 @@ import {
 } from "@nwplus/hotfix-targets/shared";
 import { Hono } from "hono";
 import { type Blobs, baselineKey } from "./blobs.ts";
-import { designOf } from "./design.ts";
 import { daily } from "./digest.ts";
 import { type Dispatch, type EnvironmentState, GithubError, type GithubReads } from "./github.ts";
 import { grantRoutes, type OidcConfig, type ProxyConfig } from "./grants.ts";
@@ -78,12 +76,8 @@ const MAX_RUNNING = 3;
 const MAX_BRANCHES = 10;
 const FOLLOWUP_GAP_MS = 10 * 60_000;
 const HOLD_MS = 10 * 60_000;
-const FIGMA_LINK = /https:\/\/(?:www\.)?figma\.com\/(?:design|file|proto|board)\//;
 const NOT_MEMBER = "Sorry, nwPatch only takes requests from full members of this workspace.";
 const FIXES_OFF = "Fixes are off for this site right now.";
-// Open the PR and Push to the PR carry <ticket id>:<commit>, the commit the lead read.
-const COMMIT = /^[0-9a-f]{40}$/;
-const OLDER_POST = "This button is from an older post. Reply in the thread for a fresh one.";
 // A press on a button left on the post of a ticket that's done.
 const alreadyDone = (t: Ticket) =>
   `This ticket is already ${t.state === "live" ? "live" : "closed"}.`;
@@ -391,14 +385,6 @@ async function onTicketThread(d: Deps, e: MessageEvent, tickets: Ticket[]) {
     });
     return;
   }
-  const designer = lead || target.areas.some((a) => a.design?.frame_pack.uploaders.includes(user));
-  if (FIGMA_LINK.test(e.text ?? "")) {
-    await note(
-      d,
-      t,
-      "The bot can't open Figma links one at a time (the free plan allows only a few reads a month). Paste the frame here as a 1x PNG instead.",
-    );
-  }
 
   // With fixes off there's no follow-up; an answer to a question still goes back through triage.
   const open = tickets.find(
@@ -416,13 +402,6 @@ async function onTicketThread(d: Deps, e: MessageEvent, tickets: Ticket[]) {
     if (why === "plan") await askForPlan(d, open);
     return;
   }
-  // A designer's frame on a design call reruns the design check against it.
-  const routed = tickets.find(
-    (x) => x.state === "routed" && (x.kind === "design" || x.kind === "opinion"),
-  );
-  const png = e.files?.find((f) => f.mimetype === "image/png");
-  if (routed && designer && png)
-    return d.dispatch("recheck", { ticket_id: routed.id, file: png.id, target: target.id });
   // An answer to the bot's question goes back through triage, tied to the ticket it answers.
   const waiting = tickets.find((x) => x.state === "needs_info");
   if (waiting) await intake(d, e.channel, e, waiting.target, "channel", user, waiting.id);
@@ -438,7 +417,7 @@ async function onMessage(d: Deps, e: MessageEvent, team?: string) {
   if (thread) {
     const qa = await d.store.getQaThread(e.channel, thread);
     if (qa) {
-      if (await isMember(d.slack, e.user))
+      if (targetOf(d, qa) && (await isMember(d.slack, e.user)))
         await intake(d, e.channel, e, qa.target, "qa_thread", e.user);
       return;
     }
@@ -448,13 +427,8 @@ async function onMessage(d: Deps, e: MessageEvent, team?: string) {
       return;
     }
     // In a listed channel, a reply under an ordinary post (one the bot took in) counts like a
-    // QA-thread reply. That leaves out the bot's own posts and the frame pack's thread.
-    const frames =
-      target &&
-      (await Promise.all(target.areas.map((a) => designOf(d, target, a)))).some(
-        (x) => x.thread === thread,
-      );
-    if (!target || frames || !(await d.store.getMessage(`${e.channel}-${thread}`))) return;
+    // QA-thread reply. That leaves out the bot's own posts.
+    if (!target || !(await d.store.getMessage(`${e.channel}-${thread}`))) return;
   }
   if (target && (await isMember(d.slack, e.user)))
     await intake(d, e.channel, e, target.id, "channel", e.user);
@@ -781,7 +755,7 @@ async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promis
     return onPlanDisconnect(d, p.user.id, action.value, reply);
   if (["fix_subscription", "followup_subscription", "redo_subscription"].includes(action.action_id))
     return onPlanButton(d, p, action, reply);
-  const [id = "", commit = ""] = action.value.split(":");
+  const [id = "", ts = ""] = action.value.split(":");
   const t = await d.store.getTicket(id);
   const target = t && targetOf(d, t);
   if (!t || !target) return reply("That ticket is gone.");
@@ -789,7 +763,7 @@ async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promis
   const user = p.user.id;
   if (action.action_id === "pick_ticket") {
     // Same channel as the ticket: the reply was made in its thread.
-    const key = `pick:${t.channel}:${commit}`;
+    const key = `pick:${t.channel}:${ts}`;
     const raw = await d.store.getSetting(key);
     if (!raw) return reply("That reply already went to a ticket.");
     const saved = JSON.parse(raw) as MessageEvent;
@@ -812,26 +786,6 @@ async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promis
     await d.store.setAuth(t.id, "api");
     await move(d, t, { state: "queued", force: action.action_id === "fix_anyway" ? 1 : t.force });
     return;
-  }
-  // A follow-up that went to a side branch (pr_gate none) reaches the PR only through this press.
-  if (action.action_id === "push_followup") {
-    const waiting = await d.store.getSetting(`push:${t.id}`);
-    if (!waiting) return reply("There's no follow-up waiting to be pushed.");
-    if (!COMMIT.test(commit)) return reply(OLDER_POST);
-    // The job checks again, this just answers a replaced post right away.
-    if ((JSON.parse(waiting) as { commit?: string } | null)?.commit !== commit)
-      return reply("A newer follow-up replaced this one. Use the newest post in the thread.");
-    await d.dispatch("push_followup", { ticket_id: t.id, target: target.id, commit });
-    return note(d, t, `<@${user}> is pushing the follow-up to the PR.`);
-  }
-  // pr_gate none: a lead who read the diff opens the PR from the thread instead of GitHub's form.
-  if (action.action_id === "open_pr") {
-    if (t.pr_number) return reply(`The PR is already open: <${t.pr_url}|#${t.pr_number}>.`);
-    if (t.state !== "pr_open" || !(await d.store.getSetting(`pr:${t.id}`)))
-      return reply("There's no PR waiting to be opened.");
-    if (!COMMIT.test(commit)) return reply(OLDER_POST);
-    await d.dispatch("open_pr", { ticket_id: t.id, target: target.id, commit });
-    return note(d, t, `<@${user}> is opening the PR.`);
   }
   if (action.action_id === "not_a_bug" && canMove(t.state, "closed")) {
     await move(d, t, { state: "closed" }, `Closed as not a bug by <@${user}>`);
@@ -861,32 +815,6 @@ async function status(d: Deps, targets: Target[]) {
   return lines.join("\n");
 }
 
-async function frames(d: Deps, targets: Target[]) {
-  const lines: string[] = [];
-  for (const t of targets) {
-    const raw = await d.store.getSetting(`frames:${t.id}`);
-    if (!raw) {
-      lines.push(
-        `*${slackText(t.name)}*: no frame pack yet. Run \`/hotfix frames refresh\` or post 1x PNGs in the frames thread.`,
-      );
-      continue;
-    }
-    const pack = JSON.parse(raw) as {
-      refreshed_at: string;
-      labels: Record<string, { name: string; width: number; height: number }>;
-    };
-    const labels = Object.entries(pack.labels)
-      .map(
-        ([label, f]) => `• \`${slackText(label)}\` ${slackText(f.name)} (${f.width} x ${f.height})`,
-      )
-      .join("\n");
-    lines.push(
-      `*${slackText(t.name)}*: last refreshed ${pack.refreshed_at.slice(0, 16).replace("T", " ")} UTC\n${labels}`,
-    );
-  }
-  return lines.join("\n");
-}
-
 // Tickets parked while paused (or stopped by the budget) go back in the queue, oldest first.
 async function resume(d: Deps, target: Target) {
   const open = await d.store.listTickets({ target: target.id, open: true });
@@ -901,97 +829,6 @@ async function resume(d: Deps, target: Target) {
   for (const t of open) if (t.state === "pr_open") await tryFollowup(d, t);
 }
 
-// At most one refresh run an hour, however it was asked for.
-// The lease is taken here so the answer is right, the dispatch is deferred so Slack gets it in time.
-// force skips an unexpired lease: a changed page can't wait an hour for its render.
-async function requestRefresh(d: Deps, t: Target, force = false): Promise<boolean> {
-  const key = `frames_dispatch:${t.id}`;
-  if (force) await d.store.deleteSetting(key);
-  if (!(await d.store.lease(key, Date.now() + 3_600_000, Date.now()))) return false;
-  d.defer(
-    d.dispatch("frames", { target: t.id, force }).catch(async (e: unknown) => {
-      console.error("frames dispatch:", e instanceof Error ? e.message : "error");
-      await d.store.deleteSetting(key);
-    }),
-  );
-  return true;
-}
-
-async function figma(
-  d: Deps,
-  text: string,
-  user: string,
-  own: Target | undefined,
-): Promise<string> {
-  if (!own) return "Run this in a target's hotfix channel.";
-  if (!isLead(own, user)) return "Only leads can set up Figma.";
-  const areas = own.areas.filter((a) => a.design);
-  if (!areas.length) return `${own.name} has no design area.`;
-  // Original case: the file key is case sensitive.
-  const rest = text.trim().split(/\s+/).slice(1);
-  const named = areas.find((a) => a.id === rest[0]?.toLowerCase());
-  const area = named ?? (areas.length === 1 ? areas[0] : undefined);
-  const arg = rest
-    .slice(named ? 1 : 0)
-    .join(" ")
-    .replace(/^<|[|>].*$/g, "");
-  if (!area)
-    return `Which area? Try \`/hotfix figma <area> <link>\` with one of: ${areas.map((a) => a.id).join(", ")}.`;
-
-  let tokenAt: string | null | undefined;
-  let noRead = false;
-  const readToken = async () => {
-    try {
-      tokenAt = await d.github.secretUpdatedAt("FIGMA_TOKEN");
-    } catch (e) {
-      console.error("github:", e instanceof Error ? e.message : "error");
-      noRead = unreadable(e);
-    }
-  };
-  const setToken = `Make a Figma token on a club Figma account: Settings, Security, Personal access tokens, with \`file_content:read\` and \`file_metadata:read\` and the longest expiry. Then run \`gh secret set FIGMA_TOKEN --repo ${d.oidc.repo}\` and paste it.`;
-
-  if (!arg) {
-    await readToken();
-    const x = await designOf(d, own, area);
-    const token =
-      tokenAt === undefined
-        ? "couldn't check FIGMA_TOKEN"
-        : tokenAt
-          ? `FIGMA_TOKEN changed ${tokenAt.slice(0, 10)}`
-          : "FIGMA_TOKEN isn't set";
-    return `${area.id}: file ${x.file ?? "not set"}, page ${x.page ?? "not set"}, thread ${x.thread ?? "not set"}. ${token}.`;
-  }
-
-  const link = parseFigmaLink(arg);
-  if (!link?.node || !/^[A-Za-z0-9_:-]+$/.test(link.node))
-    return "That isn't a link to a Figma page. Copy the link to the page from Figma.";
-  await readToken();
-  const key = `design:${own.id}:${area.id}`;
-  const before = await designOf(d, own, area);
-  let thread = before.thread;
-  if (!thread) {
-    const post = await d.slack
-      .call("chat.postMessage", {
-        channel: own.slack.channels[0],
-        text: "Frame pack. Pin this message; the bot keeps the frames in this thread.",
-      })
-      .catch(() => null);
-    thread = (post as { ts?: string } | null)?.ts ?? null;
-  }
-  await d.store.setSetting(key, JSON.stringify({ file: link.file, page: link.node, thread }));
-  const saved = `Saved ${area.id}: file ${link.file}, page ${link.node}.`;
-  if (noRead)
-    return `${saved} The bot's GitHub token can't read secrets, so I can't check FIGMA_TOKEN. A repo admin needs to give it Secrets read permission.`;
-  if (tokenAt === undefined)
-    return `${saved} Couldn't check FIGMA_TOKEN, so no refresh yet. Try again in a bit.`;
-  if (!tokenAt) return `${saved} ${setToken}`;
-  // A different file or page isn't re-rendered unless forced: the render check goes by the file's version.
-  const changed = before.file !== link.file || before.page !== link.node;
-  return (await requestRefresh(d, own, changed))
-    ? `${saved} Refreshing the frame pack.`
-    : `${saved} The frame pack was refreshed in the last hour.`;
-}
-
 async function command(
   d: Deps,
   text: string,
@@ -1003,18 +840,6 @@ async function command(
   const targets = own ? [own] : d.targets;
   const words = text.trim().toLowerCase().split(/\s+/);
   if (words[0] === "status") return status(d, targets);
-  if (words[0] === "frames" && words[1] === "refresh") {
-    if (!own) return "Run this in a target's hotfix channel.";
-    if (!isLead(own, user)) return "Only leads can refresh the frame pack.";
-    // Figma's free plan allows only a handful of renders a month.
-    if (!(await d.store.lease(`frames_refresh:${own.id}`, Date.now() + 3_600_000, Date.now()))) {
-      return "The frame pack was refreshed in the last hour. Try again later.";
-    }
-    d.defer(d.dispatch("frames", { target: own.id, force: true }));
-    return "Refreshing the frame pack. The bot posts in the frames thread when it's done.";
-  }
-  if (words[0] === "frames") return frames(d, targets);
-  if (words[0] === "figma") return figma(d, text, user, targetForChannel(d.targets, channel));
   if (words[0] === "connect") return connect(d, user);
   if (words[0] === "disconnect") return disconnect(d, user, await d.store.planOwnerRows());
   if (words[0] === "pause" || words[0] === "resume") {
@@ -1026,7 +851,7 @@ async function command(
     d.defer(resume(d, own));
     return `Resumed ${own.name}. Anything parked while paused goes back in the queue.`;
   }
-  return "Try `/hotfix status`, `/hotfix frames`, `/hotfix frames refresh`, `/hotfix pause`, `/hotfix resume`, `/hotfix connect`, `/hotfix disconnect` or `/hotfix figma`.";
+  return "Try `/hotfix status`, `/hotfix pause`, `/hotfix resume`, `/hotfix connect` or `/hotfix disconnect`.";
 }
 
 type Repo = { full_name?: string };
@@ -1061,33 +886,10 @@ async function githubHook(d: Deps, event: string, p: Record<string, unknown>) {
   if (event === "pull_request") {
     const pr = p.pull_request as {
       number: number;
-      html_url: string;
       head: { ref: string; repo?: Repo };
     };
     if (!pr.head.ref.startsWith("hotfix/") || pr.head.repo?.full_name !== repo) return;
-    for (const t of targets) {
-      let ticket = await d.store.ticketByPr(t.id, pr.number);
-      // With pr_gate none a lead opens the PR, so the webhook is where the ticket learns its number.
-      const byBranch = ticket ? null : await d.store.ticketByBranch(t.id, pr.head.ref);
-      if (byBranch && !byBranch.pr_number) {
-        ticket = await d.store.updateTicket(byBranch.id, {
-          pr_number: pr.number,
-          pr_url: pr.html_url,
-          pr_opened_at: new Date().toISOString(),
-        });
-        await note(d, byBranch, `PR: <${pr.html_url}|#${pr.number}>`);
-      }
-      if (ticket) await watch(t);
-    }
-    return;
-  }
-
-  if (event === "issue_comment") {
-    const issue = p.issue as { number: number; pull_request?: unknown };
-    const author = (p.comment as { user?: { login?: string } } | undefined)?.user?.login;
-    // Preview links only count from the deploy action's own comments.
-    if (!issue.pull_request || author !== "github-actions[bot]") return;
-    for (const t of targets) if (await d.store.ticketByPr(t.id, issue.number)) await watch(t);
+    for (const t of targets) if (await d.store.ticketByPr(t.id, pr.number)) await watch(t);
   }
 }
 
@@ -1142,7 +944,7 @@ export async function tick(d: Deps, now = new Date()) {
     }
     await drainQueue(d, target);
     for (const t of open) if (t.state === "pr_open") await tryFollowup(d, t);
-    // While a fix is out (its branch pushed, its PR open, or merged and waiting on the deploy), the
+    // While a fix is out (its PR open, or merged and waiting on the deploy), the
     // watcher runs from here: without the App there are no webhooks, and GitHub's cron runs late.
     if (open.some((t) => t.state === "pr_open" || t.state === "merged"))
       await d.dispatch("watch", { target: target.id });
@@ -1155,10 +957,8 @@ export async function tick(d: Deps, now = new Date()) {
 }
 
 // What a job holding the API secret may read and write. Never gh_token, the JWKS or pause state.
-const SETTINGS =
-  /^(frames:[a-z0-9-]+|design:[a-z0-9-]+:[a-z0-9-]+|figma:[a-z0-9-]+:[a-z0-9-]+|(push|pr|pr_closed|conflict|staged):[a-z0-9]{6})$/;
+const SETTINGS = /^(pr_closed|conflict|staged):[a-z0-9]{6}$/;
 const isPressKind = (k?: string): k is PressKind => k === "fix" || k === "followup" || k === "redo";
-const LEASES = /^figma-render:[a-z0-9-]+$/;
 
 export function createApp(d: Deps) {
   const app = new Hono();
@@ -1397,27 +1197,6 @@ export function createApp(d: Deps) {
     if (!SETTINGS.test(key)) return c.text("not writable", 403);
     await d.store.deleteSetting(key);
     return c.body(null, 204);
-  });
-  // frames.yml holds this while it renders, so two Figma renders never run at once.
-  api.post("/leases/:key", async (c) => {
-    const key = c.req.param("key");
-    if (!LEASES.test(key)) return c.text("no such lease", 403);
-    const { seconds } = await c.req.json<{ seconds?: number }>();
-    const until = Date.now() + Math.min(Math.max(Number(seconds) || 600, 60), 3600) * 1000;
-    return (await d.store.lease(key, until, Date.now())) ? c.body(null, 204) : c.text("held", 409);
-  });
-  api.delete("/leases/:key", async (c) => {
-    const key = c.req.param("key");
-    if (!LEASES.test(key)) return c.text("no such lease", 403);
-    await d.store.deleteSetting(key);
-    return c.body(null, 204);
-  });
-  // A design check that wants fresher frames asks here; at most one refresh run an hour.
-  api.post("/frames/refresh", async (c) => {
-    const { target } = await c.req.json<{ target?: string }>();
-    const t = d.targets.find((x) => x.id === target);
-    if (!t) return c.notFound();
-    return c.body(null, (await requestRefresh(d, t)) ? 202 : 204);
   });
 
   grantRoutes(app, d, fetcher);

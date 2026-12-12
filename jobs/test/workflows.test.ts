@@ -1,8 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadTargets } from "@nwplus/hotfix-targets/load";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 
@@ -133,7 +132,7 @@ describe("workflow secrets", () => {
   });
 
   it("keeps the triage key and the federation setup in the jobs that call Anthropic directly", () => {
-    const direct = ["ticket.yml:triage", "ticket.yml:recheck"];
+    const direct = ["ticket.yml:triage"];
     const federation =
       /anthropic-triage|ANTHROPIC_(FEDERATION_RULE|ORGANIZATION|SERVICE_ACCOUNT|WORKSPACE)_ID|ANTHROPIC_IDENTITY_TOKEN/;
     const where = (has: (job: Record<string, unknown>) => boolean) =>
@@ -150,37 +149,18 @@ describe("workflow secrets", () => {
       expect(secretsIn(wf.env).names, file).not.toContain("ANTHROPIC_API_KEY");
       expect(JSON.stringify(wf.env ?? {}), file).not.toMatch(federation);
     }
-    // Their OIDC subject names the environment, the only one the federation rule accepts.
+    // Its OIDC subject names the environment, the only one the federation rule accepts.
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
-    for (const name of ["triage", "recheck"]) {
-      expect(ticket.jobs[name]?.environment, name).toBe("anthropic-triage");
-      expect(ticket.jobs[name]?.permissions, name).toMatchObject({ "id-token": "write" });
-    }
+    expect(ticket.jobs.triage?.environment).toBe("anthropic-triage");
+    expect(ticket.jobs.triage?.permissions).toMatchObject({ "id-token": "write" });
   });
 
-  it("pushes a follow-up or opens a PR with GitHub's API alone, checking out nothing but the bot", () => {
+  it("has no Push to the PR or Open the PR job, and answers no dispatch for them", () => {
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
-    for (const job of ["push-followup", "open-pr"]) {
-      const steps = ticket.jobs[job]?.steps as { uses?: string; with?: object }[];
-      const checkouts = steps.filter((s) => s.uses?.startsWith("actions/checkout"));
-      expect(checkouts).toHaveLength(1);
-      expect(checkouts[0]?.with).not.toHaveProperty("repository");
-    }
-  });
-
-  // The press carries the commit the lead read, so a branch that moved since doesn't go out.
-  it("checks the commit from the press and hands it to Push to the PR and Open the PR", () => {
-    const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
-    for (const [job, script] of [
-      ["push-followup", "push"],
-      ["open-pr", "open"],
-    ]) {
-      const def = ticket.jobs[job as string] as { env: object; steps: { run?: string }[] };
-      expect(def.env).toMatchObject({ COMMIT: expr("github.event.client_payload.commit") });
-      const runs = def.steps.map((s) => s.run ?? "");
-      expect(runs[0]).toContain('[[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]');
-      expect(runs).toContain(`node jobs/src/${script}.ts "$TICKET_ID" "$COMMIT"`);
-    }
+    expect(Object.keys(ticket.jobs)).not.toContain("push-followup");
+    expect(Object.keys(ticket.jobs)).not.toContain("open-pr");
+    const text = readFileSync(join(DIR, "ticket.yml"), "utf8");
+    expect(text).not.toMatch(/push_followup|open_pr/);
   });
 
   it("uses no dependency cache anywhere secrets or untrusted code run", () => {
@@ -474,7 +454,7 @@ describe("workflow secrets", () => {
     }
   });
 
-  // The watcher opens preview pages in a browser, so its token can't write the target's code.
+  // Deleting a branch takes write access to the target's code, which the watcher never holds.
   it("deletes the bot's branches from a job of their own, never from the watcher", () => {
     const watch = workflows.find((w) => w.file === "watch.yml")?.wf as Workflow;
     const appToken = (job: string) =>
@@ -490,6 +470,17 @@ describe("workflow secrets", () => {
     expect(cleanup).not.toMatch(/watch\.ts|playwright|BROWSERS|SLACK_BOT_TOKEN/);
   });
 
+  // The watcher reads GitHub and posts to Slack: no previews or deployed screenshots to take.
+  it("installs no browser for the watcher", () => {
+    const watch = workflows.find((w) => w.file === "watch.yml")?.wf as Workflow;
+    expect(JSON.stringify(watch.jobs.watch)).not.toMatch(/playwright|BROWSERS|apparmor/);
+  });
+
+  it("hands the agent no build config from a repo variable", () => {
+    const text = readFileSync(join(DIR, "ticket.yml"), "utf8");
+    expect(text).not.toMatch(/build_env|HOTFIX_BUILD_ENV/);
+  });
+
   // The jobs App is on the platform only, and asking for a repo it isn't on fails the token step.
   it("leaves frozen targets out of the App token steps' repos, like the watcher and cleanup do", () => {
     const steps = workflows.flatMap(({ file, wf }) =>
@@ -499,25 +490,27 @@ describe("workflow secrets", () => {
           .map((s) => ({ at: `${file}:${job}`, run: s.run ?? "" })),
       ),
     );
-    expect(steps.map((s) => s.at)).toEqual([
-      "ticket.yml:push-followup",
-      "ticket.yml:open-pr",
-      "watch.yml:watch",
-      "watch.yml:cleanup",
-    ]);
+    expect(steps.map((s) => s.at)).toEqual(["watch.yml:watch", "watch.yml:cleanup"]);
     expect(new Set(steps.map((s) => s.run)).size).toBe(1);
-    const out = join(mkdtempSync(join(tmpdir(), "repos-")), "output");
+    // The step imports the loader from ./targets/src/load.ts, so run it where that is a short list.
+    const root = mkdtempSync(join(tmpdir(), "repos-"));
+    mkdirSync(join(root, "targets/src"), { recursive: true });
+    const list = [
+      { repo: "nwplus/old-site", phase: "frozen" },
+      { repo: "nwplus/live-site", phase: "promote" },
+    ];
+    writeFileSync(
+      join(root, "targets/src/load.ts"),
+      `export const loadTargets = () => ${JSON.stringify(list)};\n`,
+    );
+    const out = join(root, "output");
     const r = spawnSync("bash", ["-c", steps[0]?.run ?? ""], {
-      cwd: join(DIR, "../.."),
+      cwd: root,
       env: { ...process.env, GITHUB_OUTPUT: out },
       encoding: "utf8",
     });
     expect(r.status, r.stderr).toBe(0);
-    const name = (t: { repo: string }) => t.repo.split("/")[1];
-    const active = loadTargets().filter((t) => t.phase !== "frozen");
-    // Only means something while a frozen target's repo isn't also an active one's.
-    expect(loadTargets().map(name)).not.toEqual(active.map(name));
-    expect(readFileSync(out, "utf8")).toBe(`names=${[...new Set(active.map(name))].join(",")}\n`);
+    expect(readFileSync(out, "utf8")).toBe("names=live-site\n");
   });
 
   it("never triggers on pull_request_target, and the job workflows only on dispatch or schedule", () => {

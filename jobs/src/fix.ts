@@ -16,7 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { Area, Stack, Target } from "@nwplus/hotfix-targets";
-import { baseBranch, gatePaths, siteUrl } from "@nwplus/hotfix-targets/helpers";
+import { baseBranch, gatePaths } from "@nwplus/hotfix-targets/helpers";
 import { getTarget } from "@nwplus/hotfix-targets/load";
 import {
   BASELINE_MAX_BYTES,
@@ -27,8 +27,6 @@ import {
 import { assertRunner } from "./adapters.ts";
 import { runAgent, transcriptPath } from "./agent.ts";
 import { clonePrivate, revokeToken } from "./checkout.ts";
-import { readPng } from "./frame.ts";
-import { cutBand, deviceBucket, fileUrl, loadPack, pickFrame } from "./frames.ts";
 import {
   BASELINES_CHANGED,
   fileSha256,
@@ -65,8 +63,6 @@ import { changedBaselines, PG_CONTAINER, postgresArgs, runE2e, startStack } from
 // A Slack user id, checked before it goes into an environment name.
 export const PLAN_OWNER_ID = /^U[A-Z0-9]{8,12}$/;
 
-import { measure, serve } from "./shot.ts";
-
 // A private target's branch shows up in public logs, so its name leaves out the summary.
 export const branchName = (section: string, summary: string, id: string, isPrivate = false) =>
   isPrivate
@@ -80,31 +76,21 @@ export async function runAgentStep(o: {
   cwd: string;
   reportDir: string;
   images: string[];
-  frame: { path: string; width: number; label: string } | null;
   followup?: Followup;
   redo?: Redo;
   transcript: string;
 }) {
   mkdirSync(join(o.reportDir, "shots"), { recursive: true });
-  // A stack target runs its own dev servers, so there's no folder to serve.
-  const served = o.target.stack ? null : await serve(join(o.cwd, o.area.build.out ?? "."));
-  try {
-    const prompt = assemblePrompt({ ...o, reportDir: o.reportDir, localUrl: served?.url ?? "" });
-    writeFileSync(join(o.reportDir, "prompt.md"), prompt);
-    return await runAgent({
-      prompt,
-      cwd: o.cwd,
-      reportDir: o.reportDir,
-      budgetUsd: o.target.budgets.per_job_usd,
-      transcript: o.transcript,
-      buildEnv: o.area.build.env,
-      iphone: iphoneReport(o.ticket),
-    });
-  } finally {
-    served?.server.close();
-    // chromium keeps its sockets open
-    served?.server.closeAllConnections();
-  }
+  const prompt = assemblePrompt(o);
+  writeFileSync(join(o.reportDir, "prompt.md"), prompt);
+  return runAgent({
+    prompt,
+    cwd: o.cwd,
+    reportDir: o.reportDir,
+    budgetUsd: o.target.budgets.per_job_usd,
+    transcript: o.transcript,
+    iphone: iphoneReport(o.ticket),
+  });
 }
 
 // Hashes of every image the ticket came with, so the gate can refuse a fix that copies one in.
@@ -195,7 +181,6 @@ type Job = {
   base: string;
   branch: string;
   images: string[];
-  frame: { path: string; width: number; label: string } | null;
   thread: { author: string; text: string }[];
   text: string;
 };
@@ -208,16 +193,14 @@ export type Inputs = {
   base: string;
   branch: string;
   repo: string;
-  site_url: string;
   text: string;
   thread: Job["thread"];
   files: { name: string; source: "slack"; url: string }[];
   images: number[];
-  frame: { file: number; label: string; page: boolean; width: number } | null;
   hashes: string[];
   // Private targets only ever run on a plan, and later steps keep their code out of public logs.
   private: boolean;
-  // A redo: the PR head the watcher saw conflicting. Push to the PR only replaces that head.
+  // A redo: the PR head the watcher saw conflicting. Publish only force-pushes over that head.
   head?: string;
 };
 
@@ -229,13 +212,12 @@ type ThreadMessage = {
     id?: string;
     mimetype?: string;
     url_private_download?: string;
-    original_w?: number;
     name?: string;
   }[];
 };
 
 // The prepare job: its own VM, never runs the agent or the target's code, so it can hold the
-// Slack, Figma and API secrets. The fix job gets only what this stores. A blocked ticket is
+// Slack and API secrets. The fix job gets only what this stores. A blocked ticket is
 // marked failed with the reason, and the Worker posts it with a Retry button.
 // auth subscription: a run on the plan owner's Claude plan. It only goes ahead if the Worker has an
 // unused press of the owner's button for this ticket, so a hand-made dispatch can't use the token.
@@ -330,8 +312,8 @@ async function prepareRun(
 
   if (mode === "fix") {
     if (ticket.state !== "queued") return null;
-    // Never a second PR for the same ticket: previews are capped at 50 channels per site. Saying so
-    // (rather than returning quietly) also ends a Retry on one that already has a PR.
+    // Never a second PR for the same ticket. Saying so (rather than returning quietly) also ends a
+    // Retry on one that already has a PR.
     if (ticket.pr_number) {
       await fail(`it already has a PR, ${ticket.pr_url ?? `#${ticket.pr_number}`}`);
       return null;
@@ -375,7 +357,6 @@ async function prepareRun(
   const loaded = await loadMessage(ticket.message_id, tmp, { wait: false, download: false });
   const item = JSON.parse(ticket.item || "{}") as {
     image_files?: { name: string; url: string }[];
-    state?: string | null;
     same_cause?: string | null;
   };
   const files: Inputs["files"] = [];
@@ -386,13 +367,9 @@ async function prepareRun(
   ).flatMap((a) => a.files);
   const images = [...(item.image_files ?? []), ...also].slice(0, 8).map((f) => add(f.name, f.url));
 
-  const { pack } = await loadPack(target, area);
-  const frameWidths = new Set([...pack.values()].map((f) => f.width));
-  const designers = new Set([...target.slack.leads, ...(area.design?.frame_pack.uploaders ?? [])]);
   const thread: Job["thread"] = [];
-  let frame: Inputs["frame"] = null;
-  // The thread's text only goes to a follow-up; a designer's frame in it counts either way.
-  if (ticket.channel && ticket.thread_ts) {
+  // Only a follow-up reads the thread: its text, and every member's PNG in it as an image.
+  if (mode === "followup" && ticket.channel && ticket.thread_ts) {
     const r = await slack<{ messages: ThreadMessage[] }>("conversations.replies", {
       channel: ticket.channel,
       ts: ticket.thread_ts,
@@ -404,38 +381,12 @@ async function prepareRun(
         : target.slack.leads.includes(m.user ?? "")
           ? "lead"
           : "member";
-      if (mode === "followup") thread.push({ author, text: slackDecode(m.text ?? "") });
-      if (mode !== "followup" && !designers.has(m.user ?? "")) continue;
+      thread.push({ author, text: slackDecode(m.text ?? "") });
       for (const f of m.files ?? []) {
         if (m.bot_id || f.mimetype !== "image/png" || !f.url_private_download) continue;
-        // A frame only when a lead or designer posted it at a frame's width; otherwise it's a screenshot.
-        // With no pack to compare against, a designer's PNG is taken as the frame.
-        const isFrame =
-          designers.has(m.user ?? "") && (!frameWidths.size || frameWidths.has(f.original_w ?? 0));
-        if (!isFrame && mode !== "followup") continue;
-        const n = add(slackDecode(f.name ?? "image.png"), f.url_private_download);
-        if (isFrame)
-          frame = {
-            file: n,
-            label: "frame from the thread",
-            page: false,
-            width: f.original_w ?? 0,
-          };
-        else images.push(n);
+        images.push(add(slackDecode(f.name ?? "image.png"), f.url_private_download));
       }
     }
-  }
-  if (!frame && ticket.section) {
-    const section = ticket.section.split(", ")[0] as string;
-    const picked = pickFrame(pack, section, deviceBucket(ticket.device), item.state);
-    const url = picked && (await fileUrl(picked.file));
-    if (picked && url)
-      frame = {
-        file: add(picked.file.name, url),
-        label: picked.label,
-        page: picked.page,
-        width: picked.file.width,
-      };
   }
 
   const hashes: string[] = [];
@@ -458,12 +409,10 @@ async function prepareRun(
     base: baseBranch(target),
     branch,
     repo: target.repo,
-    site_url: siteUrl(target, area),
     text: loaded?.text ?? ticket.summary,
     thread,
     files,
     images,
-    frame,
     hashes,
     private: !!target.private,
     head: conflict?.head,
@@ -527,8 +476,8 @@ const jobCopy = () => join(need("RUNNER_TEMP"), "hotfix-job.json");
 const grantAuth = () => ({ authorization: `Bearer ${readFileSync(grantFile(), "utf8").trim()}` });
 
 // The fix job, which holds no secrets: trade the run's OIDC token for this ticket's grant, then
-// pull the inputs and files through the Worker and cut the frame's band locally. A private target
-// is cloned here too, with a read token taken once from the Worker and revoked straight after.
+// pull the inputs and files through the Worker. A private target is cloned here too, with a read
+// token taken once from the Worker and revoked straight after.
 export async function fetchInputs(ticketId: string, dir: string, checkout?: string) {
   const worker = need("WORKER_URL");
   const oidc = await fetch(`${need("ACTIONS_ID_TOKEN_REQUEST_URL")}&audience=hotfix-bot`, {
@@ -574,24 +523,12 @@ export async function fetchInputs(ticketId: string, dir: string, checkout?: stri
     if (res.ok) writeFileSync(path, Buffer.from(await res.arrayBuffer()));
     paths.push(res.ok ? path : "");
   }
-  let frame: Job["frame"] = null;
-  const fp = inputs.frame ? paths[inputs.frame.file] : "";
-  if (inputs.frame && fp) {
-    const width = inputs.frame.width || readPng(fp).width;
-    const section = (inputs.ticket.section ?? "").split(", ")[0];
-    const bounds = inputs.frame.page
-      ? await measure({ url: inputs.site_url, viewport: { width, height: 900 }, section })
-      : null;
-    cutBand(fp, inputs.frame.page, bounds?.found ? bounds : null, join(dir, "frame.png"));
-    frame = { path: join(dir, "frame.png"), width, label: inputs.frame.label };
-  }
   const job: Job = {
     mode: inputs.mode,
     ticket: inputs.ticket,
     base: inputs.base,
     branch: inputs.branch,
     images: inputs.images.map((n) => paths[n] ?? "").filter(Boolean),
-    frame,
     thread: inputs.thread,
     text: inputs.text,
   };
@@ -617,9 +554,7 @@ export async function sendShots(dir: string, job: Job) {
   const url = need("WORKER_URL");
   const { shots } = collect(dir);
   const [main] = shotPairs(shots, reportViewport(job.ticket.viewport));
-  // The frame from where fetch cut it, not the path in job.json, which the agent user can change.
   const set = [
-    ...(job.frame ? [{ path: join(dir, "frame.png"), title: `Design (${job.frame.label})` }] : []),
     ...(main?.before ? [{ path: main.before, title: `Before ${main.size}` }] : []),
     ...(main?.after ? [{ path: main.after, title: `After ${main.size}` }] : []),
   ];
@@ -645,7 +580,7 @@ export async function sendShots(dir: string, job: Job) {
     headers: { ...grantAuth(), "content-type": "application/json" },
     body: JSON.stringify({
       files,
-      comment: `${job.frame ? "Design / " : ""}Before / After at ${main?.size ?? "the report's size"}`,
+      comment: `Before / After at ${main?.size ?? "the report's size"}`,
     }),
   });
 }
@@ -754,12 +689,10 @@ if (import.meta.main) {
     const inputs = await prepare(a, b, auth, process.env.HOTFIX_REDO === "true");
     output("go", inputs ? "true" : "false");
     if (inputs) {
-      const area = getTarget(inputs.ticket.target).areas.find((x) => x.id === inputs.ticket.area);
       output("repo", inputs.repo);
       output("repo_name", inputs.repo.split("/")[1] as string);
       output("ref", inputs.mode === "followup" ? inputs.branch : inputs.base);
       output("base", inputs.base);
-      output("build_env", area?.build.env ?? "");
       const t = getTarget(inputs.ticket.target);
       output("private", String(!!t.private));
       output("stack", String(!!t.stack));
@@ -773,9 +706,8 @@ if (import.meta.main) {
     console.log("read token handed over");
   } else if (cmd === "fetch" && a && b) {
     const job = await fetchInputs(a, b, c);
-    const frame = job.frame ? ` and the ${job.frame.label} frame` : "";
     const cloned = getTarget(job.ticket.target).private ? ", and cloned the target" : "";
-    console.log(`fetched ${job.images.length} images${frame}${cloned}`);
+    console.log(`fetched ${job.images.length} images${cloned}`);
   } else if (
     ["agent", "gate", "send", "install", "db", "stack", "e2e", "baselines"].includes(cmd ?? "") &&
     a &&
@@ -852,7 +784,6 @@ if (import.meta.main) {
         cwd,
         reportDir: dir,
         images: job.images,
-        frame: job.frame,
         followup,
         redo,
         transcript: transcriptPath(dir),

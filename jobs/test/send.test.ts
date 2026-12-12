@@ -74,7 +74,7 @@ it("keeps the text of a job.json the agent rewrote out of the public log", () =>
   }
 });
 
-it("uploads the frame fetch cut and the plain shots, never a file a link or job.json points at", async () => {
+it("uploads the plain shots and no Design shot, never a file a link or job.json points at", async () => {
   const { dir, runner } = report();
   mkdirSync(join(dir, "shots"));
   symlinkSync(runner, join(dir, "shots/before-393x852.png"));
@@ -85,14 +85,18 @@ it("uploads the frame fetch cut and the plain shots, never a file a link or job.
   vi.stubEnv("WORKER_URL", "https://worker.test");
   vi.stubEnv("RUNNER_TEMP", temp);
   const sent: string[] = [];
+  let comment = "";
   vi.stubGlobal("fetch", async (url: string, init: { body?: unknown }) => {
+    if (url.endsWith("/grant/upload/complete")) comment = JSON.parse(String(init.body)).comment;
     if (!url.endsWith("/grant/upload/file")) return new Response(null, { status: 204 });
     sent.push(String(init.body));
     return Response.json({ file_id: `F${sent.length}` });
   });
+  // A job.json from before frames went still names one.
   const job = { ticket: { viewport: "393x852" }, frame: { path: runner, width: 393, label: "x" } };
   await sendShots(dir, job as never);
-  expect(sent).toEqual(["frame", "after"]);
+  expect(sent).toEqual(["after"]);
+  expect(comment).toBe("Before / After at 393x852");
   // A shots folder that's a link lists nothing.
   const linked = report().dir;
   symlinkSync(join(dir, "shots"), join(linked, "shots"));
@@ -239,14 +243,14 @@ it("sends a stack target's baselines with the result, going by the runner's copi
   const url = `http://127.0.0.1:${(worker.address() as { port: number }).port}`;
   const settle = "the e2e baselines didn't settle: the second run failed";
   const platform = { target: "platform", area: "api" };
-  const nwhacks = { target: "nwhacks-2027", area: "site" };
+  const forged = { target: "no-such-target", area: "site" };
   // The agent user owns the report folder, so its job.json and e2e.json say whatever the agent
-  // likes: here the other target, and a passing run.
-  const send = async (ticket: object, forged: object, e2e?: unknown) => {
+  // likes: here a target that isn't there, and a passing run.
+  const send = async (ticket: object, e2e?: unknown) => {
     const { dir } = report();
     const temp = mkdtempSync(join(tmpdir(), "temp-"));
-    writeFileSync(join(temp, "hotfix-job.json"), JSON.stringify({ ticket, frame: null }));
-    writeFileSync(join(dir, "job.json"), JSON.stringify({ ticket: forged, frame: null }));
+    writeFileSync(join(temp, "hotfix-job.json"), JSON.stringify({ ticket }));
+    writeFileSync(join(dir, "job.json"), JSON.stringify({ ticket: forged }));
     writeFileSync(join(dir, "e2e.json"), JSON.stringify({ ok: true, reason: null }));
     writeFileSync(join(dir, "baselines.json"), JSON.stringify({ paths: [] }));
     writeFileSync(join(temp, "hotfix-grant"), "grant");
@@ -258,15 +262,13 @@ it("sends a stack target's baselines with the result, going by the runner's copi
     await promisify(execFile)(process.execPath, [FIX, "send", dir], { env, timeout: 20_000 });
   };
   try {
-    await send(platform, nwhacks);
-    await send(platform, nwhacks, { ok: false, reason: settle });
-    await send(nwhacks, platform);
+    await send(platform);
+    await send(platform, { ok: false, reason: settle });
   } finally {
     worker.close();
   }
   expect(results.map((r) => [r.baselines, r.baselines_ok, r.baselines_reason])).toEqual([
     [[], false, "the e2e run didn't finish"],
     [[], false, settle],
-    [[], true, null],
   ]);
 });

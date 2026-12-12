@@ -9,18 +9,16 @@ export type Ask = {
   prompt: string;
   images?: string[];
   schema: Record<string, unknown>;
-  model?: "small" | "vision";
+  model?: "small";
 };
 export type Answer<T> = { data: T; cost: number };
 
 const MODELS = {
   small: process.env.HOTFIX_SMALL_MODEL ?? "claude-haiku-5-5",
-  vision: process.env.HOTFIX_VISION_MODEL ?? "claude-sonnet-5-5",
 };
 // $ per million tokens, input then output.
 const PRICES: Record<string, [number, number]> = {
   "claude-haiku-5-5": [0.1, 0.5],
-  "claude-sonnet-5-5": [2, 10],
   "claude-opus-5-5": [4, 20],
 };
 const MEDIA: Record<string, "image/png" | "image/jpeg" | "image/gif" | "image/webp"> = {

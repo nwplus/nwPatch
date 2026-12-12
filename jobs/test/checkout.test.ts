@@ -6,6 +6,7 @@ import { inspect } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clonePrivate, gitAuthEnv } from "../src/checkout.ts";
 import { fetchInputs } from "../src/fix.ts";
+import { apiTarget, CHILD_ENV } from "./fixtures.ts";
 
 const TOKEN = `ghs_${"a".repeat(36)}`;
 const FIX = new URL("../src/fix.ts", import.meta.url).pathname;
@@ -101,6 +102,7 @@ it("keeps a private target's install output in the report folder, out of the pub
     writeFileSync(join(co, "package.json"), "{ not json");
     const r = spawnSync(process.execPath, [FIX, "install", dir, co], {
       encoding: "utf8",
+      env: CHILD_ENV,
       timeout: 60_000,
     });
     return { out: r.stdout, log: readFileSync(join(dir, "install.log"), "utf8") };
@@ -108,7 +110,7 @@ it("keeps a private target's install output in the report folder, out of the pub
   const hidden = install("platform", "api");
   expect(hidden.out).toBe("install failed\n");
   expect(hidden.log).not.toBe("");
-  const shown = install("nwhacks-2027", "site");
+  const shown = install(apiTarget.id, "site");
   expect(shown.out).toBe(`install failed: ${shown.log.slice(-400)}\n`);
 });
 
@@ -129,6 +131,7 @@ it("stops a follow-up or a redo with one fixed line when its base is out of reac
     writeFileSync(join(dir, "job.json"), JSON.stringify(job));
     const run = spawnSync(process.execPath, ["--no-warnings", FIX, "agent", dir, r.dir], {
       encoding: "utf8",
+      env: CHILD_ENV,
       timeout: 60_000,
     });
     return [run.status, run.stdout, run.stderr];
@@ -137,7 +140,7 @@ it("stops a follow-up or a redo with one fixed line when its base is out of reac
   expect(agent("followup", "hotfix/x", "platform", "api")).toEqual(stopped);
   expect(agent("redo", "main", "platform", "api")).toEqual(stopped);
   // A public target's redo fetches first, and that fails here too.
-  expect(agent("redo", "main", "nwhacks-2027", "site")).toEqual(stopped);
+  expect(agent("redo", "main", apiTarget.id, "site")).toEqual(stopped);
 });
 
 // A PNG's signature and IHDR's length, whose zeros make git call it binary, then a tag.
@@ -173,14 +176,14 @@ function agentOn(co: string, mode: string, target = "platform", area = "api") {
   const report = mkdtempSync(join(tmpdir(), "report-"));
   const ticket = { id: "abc123", target, area, kind: "site-bug", summary: "x", force: 0 };
   const job = { mode, ticket, base: "main", branch: "hotfix/x", text: "x", thread: [] };
-  writeFileSync(join(report, "job.json"), JSON.stringify({ ...job, images: [], frame: null }));
+  writeFileSync(join(report, "job.json"), JSON.stringify({ ...job, images: [] }));
   const bin = mkdtempSync(join(tmpdir(), "claude-"));
   const done = '{"type":"result","subtype":"success","is_error":false,"num_turns":1}';
   const claude = `#!/bin/sh\ncat > /dev/null\necho '${done}'\n`;
   writeFileSync(join(bin, "claude"), claude, { mode: 0o755 });
   const run = spawnSync(process.execPath, ["--no-warnings", FIX, "agent", report, co], {
     encoding: "utf8",
-    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, RUNNER_TEMP: report },
+    env: { ...CHILD_ENV, PATH: `${bin}:${process.env.PATH}`, RUNNER_TEMP: report },
     timeout: 60_000,
   });
   const prompt = join(report, "prompt.md");
@@ -225,7 +228,7 @@ it("redoes a private stack target on its clone with the baselines folder back at
 
 // A follow-up's prompt shows the branch's diff against its base, which holds the bot's baselines
 // from its first run: binary noise that could push the code out of the 20,000 characters it gets.
-it("leaves the bot's baselines out of a stack target's follow-up diff, and only there", () => {
+it("leaves the bot's baselines out of a stack target's follow-up diff", () => {
   const { seed, put } = seedRepo();
   put({ "apps/api/src/a.ts": "one\n", "e2e/baselines/home.png": png("home") }, "base");
   git(seed, "checkout", "-qb", "hotfix/x");
@@ -238,9 +241,6 @@ it("leaves the bot's baselines out of a stack target's follow-up diff, and only 
   expect(diff(run.prompt)).toContain("diff --git a/apps/api/src/a.ts b/apps/api/src/a.ts");
   expect(diff(run.prompt)).toContain("\n-one\n+two\n");
   expect(diff(run.prompt)).not.toMatch(/e2e\/baselines|GIT binary patch/);
-  // A target without a stack still gets the whole branch.
-  const site = agentOn(co, "followup", "nwhacks-2027", "site");
-  expect(diff(site.prompt)).toContain("diff --git a/e2e/baselines/home.png");
 });
 
 describe("fetch for a private target", () => {
@@ -250,12 +250,10 @@ describe("fetch for a private target", () => {
     base: "main",
     branch: "hotfix/x-abc123",
     repo: "nwplus/platform",
-    site_url: "https://portal.test",
     text: "",
     thread: [],
     files: [],
     images: [],
-    frame: null,
     hashes: [],
     private: true,
   };

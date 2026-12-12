@@ -20,7 +20,6 @@ import {
   BASELINES_CHANGED,
   CREDENTIAL,
   fileSha256,
-  type GateResult,
   gate,
   inspect,
   mergeBase,
@@ -69,27 +68,6 @@ export function prTitle(section: string | null, summary: string) {
   const short = first.length > 60 ? `${first.slice(0, 57).trimEnd()}...` : first;
   const scope = (section ?? "site").split(", ")[0]?.replace(/[^a-z0-9-]/g, "") || "site";
   return `fix(${scope}): ${short.charAt(0).toLowerCase()}${short.slice(1)}`;
-}
-
-// The repo's own template, minus its GIF line. No reporter names, Slack links or screenshots.
-// The summary is the agent's text, so it goes in a fence and in by function, where $& means nothing.
-export function prBody(
-  template: string | null,
-  summary: string,
-  ticket: Pick<Ticket, "id">,
-  g: Pick<GateResult, "files" | "lines">,
-  by = "Opened as a draft by nwPatch.",
-) {
-  const description = `\`\`\`text\n${prText(summary)}\n\`\`\`\n\nFrom QA ticket \`${ticket.id}\`. Before and after screenshots are in the ticket's Slack thread.`;
-  const other = `${by} Gate: ${g.files} files, ${g.lines} lines. Lint and tests ran in the bot's sandbox; see this PR's CI.`;
-  if (!template) return `## Description\n${description}\n\n## Other considerations\n${other}\n`;
-  return template
-    .split("\n")
-    .filter((l) => !/gif/i.test(l) && !/giphy\.com/.test(l))
-    .join("\n")
-    .replace(/(## Description\n(?:<!--.*-->\n)?)/, (m) => `${m}${description}\n`)
-    .replace(/(## Other considerations\n(?:<!--.*-->\n)?)/, (m) => `${m}${other}\n`)
-    .trim();
 }
 
 export const PREVIEW_OFF = "- [ ] **Preview** this pull request on its own stack";
@@ -333,8 +311,8 @@ async function publishRun(ticketId: string, checkout: string) {
   if (t.auth === "subscription" && !result.agent_ok && result.agent_error === "plan token refused")
     return planLimit(t, target, inputs.mode, null, true);
   if (!result.agent_ok) return fail(`the agent stopped (${result.agent_error ?? "unknown"})`);
-  // The summary goes in Slack and, under pr_gate environment, the PR. A run that commits nothing
-  // posts it too, so a lead sees what the agent found, like where a fix it couldn't make belongs.
+  // The summary goes in Slack and the PR. A run that commits nothing posts it too, so a lead sees
+  // what the agent found, like where a fix it couldn't make belongs.
   const leaks = CREDENTIAL.test(result.summary);
   const found = leaks ? "" : slackText(prText(result.summary));
   if (followup && !result.patch.trim()) {
@@ -382,20 +360,17 @@ async function publishRun(ticketId: string, checkout: string) {
   }
   const baselines = target.stack ? result.baselines.map((b) => b.path) : [];
 
-  // Looked up before any push: under pr_gate none, an open PR's branch is never pushed directly.
   const owner = target.repo.split("/")[0];
   const existing = await github<{ number: number; html_url: string }[]>(
     `/repos/${target.repo}/pulls?head=${owner}:${encodeURIComponent(t.branch)}&state=open`,
   );
   let pr = existing[0] ?? null;
-  if (pr && !followup && !redo && target.pr_gate === "none")
-    return fail(`the branch already has an open PR, ${pr.html_url}`);
-  // A follow-up on a PR that merged or closed while it ran goes back for the watcher to move on.
-  if ((redo || (followup && t.pr_number)) && !pr) return fail("the PR isn't open anymore");
+  // A follow-up or redo with no open PR (merged or closed while it ran, or never linked) goes back
+  // for the watcher to move on.
+  if ((redo || followup) && !pr) return fail("the PR isn't open anymore");
 
   const who = await identity();
   git("checkout", "-B", t.branch);
-  const head = git("rev-parse", "HEAD").trim();
   git(
     "-c",
     `user.name=${who.name}`,
@@ -405,45 +380,12 @@ async function publishRun(ticketId: string, checkout: string) {
     "-m",
     prTitle(t.section, t.summary),
   );
-  const commit = git("rev-parse", "HEAD").trim();
   // The token goes in the URL for this push only; the checkout never stored credentials. A private
   // repo's is in git's env already, and a second Authorization header gets the push refused.
   const remote = target.private
     ? `https://github.com/${target.repo}.git`
     : `https://x-access-token:${need("GH_TOKEN")}@github.com/${target.repo}.git`;
-  // pr_gate none: external-templates' PR workflows build a PR's code with its deploy key as soon as
-  // the branch moves, so a follow-up on an open PR goes to a side branch that a lead reads, then
-  // pushes with a button. A side branch matches none of its triggers (pull_request, and pushes to
-  // the two site branches), so pushing one runs nothing there. A redo goes to one too: it's built
-  // on the latest base and replaces the PR's branch, so a lead reads it first. Not under template,
-  // where the platform's CI on a push is the same as on opening and the agent can't touch what
-  // runs with secrets, so both go straight to the PR's branch.
-  const side =
-    redo && target.pr_gate !== "template"
-      ? `hotfix/${t.id}-redo-${commit.slice(0, 7)}`
-      : followup && pr && target.pr_gate === "none"
-        ? `hotfix/${t.id}-followup-${commit.slice(0, 7)}`
-        : null;
-  if (side) {
-    git("push", remote, `HEAD:refs/heads/${side}`);
-    const old = await api<{ side?: string; commit?: string } | null>(`/settings/push:${t.id}`);
-    // A redo's head is the one the watcher saw on GitHub, not this checkout (the latest base).
-    const waiting = redo
-      ? { side, head: inputs.head, commit, force: true }
-      : { side, head, commit };
-    await api(`/settings/push:${t.id}`, { method: "PUT", body: waiting });
-    // Every follow-up is built on the PR's head, so only the newest one can go in. The old side
-    // branch goes only while it holds just the bot's commit, so a lead's own commit there stays.
-    if (old?.side && old.commit && old.side !== side) {
-      const tip = await github<{ object: { sha: string } }>(
-        `/repos/${target.repo}/git/ref/heads/${old.side}`,
-      ).catch(() => null);
-      if (tip?.object.sha === old.commit)
-        await github(`/repos/${target.repo}/git/refs/heads/${old.side}`, {
-          method: "DELETE",
-        }).catch(() => null);
-    }
-  } else if (redo) {
+  if (redo) {
     // Only over the head the watcher saw, so a commit pushed since is never lost.
     git(
       "push",
@@ -472,11 +414,8 @@ async function publishRun(ticketId: string, checkout: string) {
   const summary = found || "Fixed.";
   const n = baselines.length;
   const reRecorded = n ? ` ${n} e2e baseline${n === 1 ? "" : "s"} re-recorded.` : "";
-  // pr_gate none: the target's PR workflows would run this code with deploy secrets before anyone
-  // read it, so a lead opens the PR after reading the diff. environment: those workflows wait for
-  // a lead's approval, so the bot can open the draft itself. template: the platform's own template,
-  // with its Size table from this patch and its preview off.
-  if (!pr && !followup && target.pr_gate !== "none") {
+  // The platform's own template, with its Size table from this patch and its preview off.
+  if (!pr && !followup) {
     pr = await github<{ number: number; html_url: string }>(`/repos/${target.repo}/pulls`, {
       method: "POST",
       body: {
@@ -484,15 +423,12 @@ async function publishRun(ticketId: string, checkout: string) {
         head: t.branch,
         base: inputs.base,
         draft: true,
-        body:
-          target.pr_gate === "template"
-            ? templateBody(template(checkout), {
-                summary: result.summary,
-                ticket: t,
-                size: sizeTable(git("diff", "--numstat", "-M", `origin/${inputs.base}...HEAD`)),
-                baselines,
-              })
-            : prBody(template(checkout), result.summary, t, again),
+        body: templateBody(template(checkout), {
+          summary: result.summary,
+          ticket: t,
+          size: sizeTable(git("diff", "--numstat", "-M", `origin/${inputs.base}...HEAD`)),
+          baselines,
+        }),
       },
     });
   }
@@ -505,58 +441,12 @@ async function publishRun(ticketId: string, checkout: string) {
     });
   await api(`/tickets/${t.id}`, { method: "PATCH", body: patchBody });
 
-  if (side && thread) {
-    const compare = `https://github.com/${target.repo}/compare/${redo ? inputs.base : t.branch}...${side}`;
-    const text = redo
-      ? `${summary}\nRedone on the latest ${inputs.base}, on <${compare}|a side branch>. A lead reads the diff, then presses Push to the PR, which swaps it in for the PR's branch.`
-      : `${summary}\nThis follow-up waits on <${compare}|a side branch>, so the PR's checks don't run it before a lead reads it. A lead reads the diff, then presses Push to the PR.`;
-    // The button carries the commit, so an older post never pushes a newer follow-up.
-    await post(thread.channel, thread.ts, text, [
-      { type: "section", text: { type: "mrkdwn", text } },
-      {
-        type: "actions",
-        elements: [button("Push to the PR", "push_followup", `${t.id}:${commit}`)],
-      },
-    ]);
-  } else if (pr && redo) {
+  if (pr && redo) {
     await say(`${summary}\nRedone on the latest ${inputs.base} and pushed to the PR.${reRecorded}`);
   } else if (pr) {
-    const gateNote =
-      target.pr_gate === "environment" && !followup
-        ? " The preview waits for a lead to approve the deploy:"
-        : "";
     await say(
-      `${summary}\n<${pr.html_url}|Draft PR>${followup ? " (new commit)" : ""}.${gateNote}${gateNote ? ` <${pr.html_url}/checks|checks>` : ""}${reRecorded}`,
+      `${summary}\n<${pr.html_url}|Draft PR>${followup ? " (new commit)" : ""}.${reRecorded}`,
     );
-  } else if (thread) {
-    // Open the PR opens it with this title and body. The diff link has GitHub's PR form filled in
-    // with them too, for a lead who'd rather open it there.
-    const pull = {
-      title: prTitle(t.section, t.summary),
-      body: prBody(
-        template(checkout),
-        result.summary,
-        t,
-        again,
-        "Pushed by nwPatch, opened by a lead.",
-      ),
-    };
-    // With the base it was built on, which may not be today's by the time a lead presses.
-    await api(`/settings/pr:${t.id}`, { method: "PUT", body: { ...pull, base: inputs.base } });
-    // The plain link and the button hold this commit, so a later follow-up can't slip in unread.
-    // GitHub's PR form only takes a branch.
-    const compare = `https://github.com/${target.repo}/compare/${inputs.base}...`;
-    const diff = `${compare}${commit}`;
-    // Slack wants & escaped, even inside a link.
-    const form = `${compare}${t.branch}?${String(new URLSearchParams({ quick_pull: "1", ...pull })).replaceAll("&", "&amp;")}`;
-    const line = (url: string) =>
-      `${summary}\nThe fix is on its branch. A lead reads <${url}|the diff>, then presses Open the PR.`;
-    // A section holds 3000 characters, so a long summary gets the plain diff link.
-    const text = line(form).length <= 3000 ? line(form) : line(diff);
-    await post(thread.channel, thread.ts, text, [
-      { type: "section", text: { type: "mrkdwn", text } },
-      { type: "actions", elements: [button("Open the PR", "open_pr", `${t.id}:${commit}`)] },
-    ]);
   }
   const [channel, ts] = splitMessageId(t.message_id);
   if (channel && ts) await react(channel, ts, "hammer_and_wrench");

@@ -8,7 +8,7 @@ import type { Loaded } from "./load.ts";
 import type { Item, OpenTicket } from "./triage.ts";
 
 type Triaged = {
-  items: (Item & { needs_art?: boolean; design_reason?: string })[];
+  items: Item[];
   actions: { action: "close" | "claim"; ticket: string | null; note: string }[];
   status_question: boolean;
   cost: number;
@@ -144,9 +144,6 @@ export async function report(dir: string) {
 
   for (const [index, it] of t.items.entries()) {
     if (it.kind === "not_site") continue;
-    // A design item the check never got to goes to the leads rather than nowhere.
-    const unchecked = it.kind === "design" && !it.design_reason;
-    if (unchecked) it.kind = "opinion";
     const dupe = it.duplicate_of ? await api<Ticket>(`/tickets/${it.duplicate_of}`) : null;
     const images = imageRefs(r, it.images);
     if (it.kind === "duplicate" && dupe && dupe.state !== "needs_info") {
@@ -174,12 +171,8 @@ export async function report(dir: string) {
       viewport: it.viewport,
       summary: it.summary,
       item: JSON.stringify({ ...it, image_files: images }),
-      needs_art: it.needs_art ? 1 : 0,
     };
     const extra = [
-      it.design_reason && !unchecked ? `Design check: ${slackText(it.design_reason)}` : null,
-      unchecked ? "Design check unavailable, so this went to the leads" : null,
-      it.needs_art ? "Needs art from the designers" : null,
       images.some((f) => f.name.endsWith("(still)"))
         ? "This came from a recording. If its still doesn't show the problem, a screenshot helps"
         : null,

@@ -9,43 +9,34 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { usageLimit } from "../src/agent.ts";
 import { gitAuthEnv } from "../src/checkout.ts";
 import { cleanup, leftovers } from "../src/cleanup.ts";
-import { recheck } from "../src/design-check.ts";
 import { handOverReadToken, mergeForRedo, prepare } from "../src/fix.ts";
 import { load } from "../src/load.ts";
 import { ask } from "../src/model.ts";
-import { openPr } from "../src/open.ts";
 import { addBaselines, identity, PREVIEW_OFF, publish, resetText } from "../src/publish.ts";
-import { pushFollowup } from "../src/push.ts";
 import { report } from "../src/report.ts";
 import { due, watch } from "../src/watch.ts";
+import { apiTarget } from "./fixtures.ts";
 
-// The real target file, but on auto whatever it says for now (so these cover the fix path), unless
-// a test sets a risk, and not frozen (nwHacks is, but these cover the live paths). A test can
-// also give it extra channels.
+// The API fixture and the real platform, but on auto whatever they say for now (so these cover the
+// fix path), unless a test sets a risk. A test can also give it extra channels.
 const over = vi.hoisted(() => ({
   channels: null as string[] | null,
   risk: "auto" as "auto" | "ask" | "never",
 }));
 vi.mock("@nwplus/hotfix-targets/load", async (real) => {
+  const { withApi } = await import("./fixtures.ts");
   const mod = await real<typeof import("@nwplus/hotfix-targets/load")>();
   const patch = (t: ReturnType<typeof mod.getTarget>) => ({
     ...t,
-    phase: t.phase === "frozen" ? ("prelaunch" as const) : t.phase,
     slack: over.channels ? { ...t.slack, channels: over.channels } : t.slack,
     areas: t.areas.map((a) => ({ ...a, risk: over.risk })),
   });
   return {
     ...mod,
-    getTarget: (id: string) => patch(mod.getTarget(id)),
-    loadTargets: (dir?: string) => mod.loadTargets(dir).map(patch),
+    getTarget: (id: string) => patch(withApi(mod).getTarget(id)),
+    loadTargets: (dir?: string) => withApi(mod).loadTargets(dir).map(patch),
   };
 });
-
-// No real browser in these tests; the screenshot tool has its own.
-vi.mock("../src/shot.ts", () => ({
-  shot: async () => ({}),
-  measure: async () => ({ found: false, pageHeight: 0 }),
-}));
 
 // One fake for the Worker API, Slack, GitHub and Anthropic. Each test fills in the routes it needs.
 type Call = { method: string; url: string; body: unknown; headers: Headers };
@@ -91,7 +82,6 @@ beforeEach(() => {
     }
     if (url.startsWith("https://slack.com/api/"))
       return Response.json({ ok: true, ts: "999.000", permalink: "https://slack.test/p" });
-    if (url.includes("/api/settings/design:")) return new Response(null, { status: 404 });
     return new Response("not mocked", { status: 500 });
   });
 });
@@ -100,7 +90,7 @@ afterEach(() => vi.unstubAllGlobals());
 const ticket = (over: Record<string, unknown> = {}) => ({
   id: "abc123",
   message_id: "C0QA-100.000",
-  target: "nwhacks-2027",
+  target: apiTarget.id,
   area: "site",
   kind: "site-bug",
   state: "queued",
@@ -111,7 +101,6 @@ const ticket = (over: Record<string, unknown> = {}) => ({
   summary: "faq title cut off",
   item: JSON.stringify({ image_files: [{ name: "a.png", url: "https://files.slack.com/a.png" }] }),
   force: 0,
-  needs_art: 0,
   channel: "C0HOTFIX",
   thread_ts: "200.000",
   post_ts: "200.000",
@@ -119,8 +108,6 @@ const ticket = (over: Record<string, unknown> = {}) => ({
   pr_number: null,
   pr_url: null,
   pr_opened_at: null,
-  preview_url: null,
-  preview_warned: 0,
   also: "[]",
   inputs: null,
   updated_at: new Date().toISOString(),
@@ -138,7 +125,7 @@ describe("report", () => {
         ts: "100.000",
         thread_ts: "50.000",
         user: "U0MEMBER01",
-        target: "nwhacks-2027",
+        target: apiTarget.id,
         ticket: null,
         text: "t",
         author: "member-1",
@@ -205,12 +192,15 @@ describe("report", () => {
       (c) => c.body as { ticket_key: string; kind: string },
     );
     expect(creates.map((b) => b.ticket_key)).toEqual(["C0QA-100.000#0", "C0QA-100.000#1"]);
-    // The design item never got its check, so it went to the leads.
-    expect(creates[1]?.kind).toBe("opinion");
+    // A design item goes to the leads as it is, like an opinion.
+    expect(creates[1]).toMatchObject({ kind: "design", state: "routed" });
+    expect(creates[1]).not.toHaveProperty("needs_art");
     const posts = sent("POST", /chat\.postMessage/).map(slackArgs);
     expect(posts[0]?.blocks).toContain("&lt;!channel&gt; faq cut off");
     expect(posts[0]?.blocks).not.toContain("<!channel>");
-    expect(posts[1]?.blocks).toContain("Design check unavailable");
+    expect(posts[1]?.blocks).toContain("*Design* ·");
+    expect(posts[1]?.blocks).toContain("Fix it anyway");
+    expect(posts[1]?.blocks).not.toMatch(/Design check|Needs art/);
     // The source link has no text, and unfurls into a preview of the report under the post.
     expect(posts[0]?.blocks).toContain("faq cut off<https://slack.test/p|​>");
     expect(posts[0]?.blocks).not.toContain("Source message");
@@ -571,7 +561,7 @@ describe("prepare", () => {
       ts: "100.000",
       thread_ts: null,
       user: "U1",
-      target: "nwhacks-2027",
+      target: apiTarget.id,
       ticket: null,
     }));
     on("POST", /conversations\.history/, () => ({
@@ -600,6 +590,79 @@ describe("prepare", () => {
     ]);
     expect(put.branch).toMatch(/^hotfix\/faq-faq-title-cut-off-abc123$/);
     expect(inputs?.text).toBe("the faq title is cut off");
+    expect(put).not.toHaveProperty("site_url");
+  });
+
+  describe("the ticket thread's PNGs", () => {
+    const png = (name: string, mimetype = "image/png") => ({
+      name,
+      mimetype,
+      url_private_download: `https://files.slack.com/${name}`,
+    });
+    async function run(t: ReturnType<typeof ticket>, followupTs?: string) {
+      on("GET", /\/api\/tickets\/abc123$/, () => t);
+      on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 0, per_day_usd: 40 }));
+      on("PATCH", /\/api\/tickets\/abc123$/, () => ticket({ state: "running" }));
+      on("GET", /\/api\/messages\//, () => ({
+        channel: "C0QA",
+        ts: "100.000",
+        thread_ts: null,
+        user: "U1",
+        target: apiTarget.id,
+        ticket: null,
+      }));
+      on("POST", /conversations\.history/, () => ({ ok: true, messages: [{ ts: "100.000" }] }));
+      // A lead's and a member's PNG, a member's text file and the bot's own shot.
+      on("POST", /conversations\.replies/, (c) =>
+        slackArgs(c).ts === "200.000"
+          ? {
+              ok: true,
+              messages: [
+                { user: "U0LEAD0001", text: "like this", files: [png("lead.png")] },
+                {
+                  user: "U0MEMBER01",
+                  text: "and this",
+                  files: [png("member.png"), png("notes.txt", "text/plain")],
+                },
+                { bot_id: "B0BOT", text: "Before / After", files: [png("after.png")] },
+              ],
+            }
+          : { ok: true, messages: [] },
+      );
+      on("GET", /files\.slack\.com\//, () => new Response(new Uint8Array([1])));
+      on("PUT", /\/inputs$/, () => new Response(null, { status: 204 }));
+      await prepare("abc123", followupTs);
+      return sent("PUT", /\/inputs$/)[0]?.body as Record<string, unknown>;
+    }
+
+    it("ignores them on a fix run", async () => {
+      const put = await run(ticket());
+      expect(put.files).toEqual([
+        { name: "a.png", source: "slack", url: "https://files.slack.com/a.png" },
+      ]);
+      expect(put.images).toEqual([0]);
+      expect(put.thread).toEqual([]);
+      expect(put).not.toHaveProperty("frame");
+    });
+
+    it("gives every member's PNG to a follow-up as an image, the lead's too", async () => {
+      const open = ticket({ state: "pr_open", branch: "hotfix/x-abc123", pr_number: 5 });
+      const put = await run(open, "201.000");
+      expect(put.files).toEqual(
+        ["a.png", "lead.png", "member.png"].map((name) => ({
+          name,
+          source: "slack",
+          url: `https://files.slack.com/${name}`,
+        })),
+      );
+      expect(put.images).toEqual([0, 1, 2]);
+      expect(put.thread).toEqual([
+        { author: "lead", text: "like this" },
+        { author: "member", text: "and this" },
+        { author: "the bot", text: "Before / After" },
+      ]);
+      expect(put).not.toHaveProperty("frame");
+    });
   });
 });
 
@@ -640,7 +703,7 @@ describe("prepare on the owner's plan", () => {
       ts: "100.000",
       thread_ts: null,
       user: "U1",
-      target: "nwhacks-2027",
+      target: apiTarget.id,
       ticket: null,
     }));
     on("POST", /conversations\.history/, () => ({
@@ -677,7 +740,7 @@ describe("prepare on the owner's plan", () => {
       ts: "100.000",
       thread_ts: null,
       user: "U1",
-      target: "nwhacks-2027",
+      target: apiTarget.id,
       ticket: null,
     }));
     on("POST", /conversations\.history/, () => ({ ok: true, messages: [{ ts: "100.000" }] }));
@@ -801,6 +864,8 @@ describe("publish", () => {
   const followPatch =
     "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-two\n+three\n";
   const PR = "https://github.com/nwplus/external-templates/pull/5";
+  // Every target has a stack, and publish finds its run's baselines by this, as Actions sets it.
+  beforeEach(() => vi.stubEnv("GITHUB_RUN_ID", "561"));
   afterEach(() => vi.unstubAllEnvs());
 
   // A bare remote holding the base and the bot's PR branch, and publish's checkout of the PR branch.
@@ -834,115 +899,6 @@ describe("publish", () => {
     );
     return { co, tip: (ref: string) => git(remote, "rev-parse", ref) };
   }
-
-  it("puts a follow-up on a side branch while its PR is open under pr_gate none, never on the PR's branch", async () => {
-    const { co, tip } = prRemote();
-    const prTip = tip("hotfix/x-abc123");
-    on("GET", /\/api\/tickets\/abc123$/, () =>
-      ticket({ state: "running", branch: "hotfix/x-abc123", pr_number: 5, inputs: followInputs }),
-    );
-    on("GET", /\/api\/tickets\/abc123\/result$/, () => result({ patch: followPatch }));
-    on("GET", /api\.github\.com\/repos\/nwplus\/external-templates\/pulls\?head=/, () => [
-      { number: 5, html_url: PR },
-    ]);
-    on("GET", /api\.github\.com\/user$/, () => ({ id: 7, login: "hotfix-bot" }));
-    on("GET", /\/api\/settings\/push:abc123$/, () => new Response("none", { status: 404 }));
-    on("PUT", /\/api\/settings\/push:abc123$/, () => new Response(null, { status: 204 }));
-    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
-    await publish("abc123", co);
-
-    expect(tip("hotfix/x-abc123")).toBe(prTip);
-    const waiting = sent("PUT", /\/api\/settings\/push:abc123$/)[0]?.body as {
-      side: string;
-      head: string;
-      commit: string;
-    };
-    expect(waiting.head).toBe(prTip);
-    expect(waiting.side).toBe(`hotfix/abc123-followup-${waiting.commit.slice(0, 7)}`);
-    expect(tip(waiting.side)).toBe(waiting.commit);
-    expect(tip(`${waiting.side}~1`)).toBe(prTip);
-    const msg = sent("POST", /chat\.postMessage/).map(slackArgs)[0];
-    expect(msg?.blocks).toContain(`compare/hotfix/x-abc123...${waiting.side}`);
-    expect(msg?.blocks).toContain("push_followup");
-    expect(msg?.blocks).toContain(`"value":"abc123:${waiting.commit}"`);
-    expect(sent("PATCH", /\/api\/tickets\/abc123$/).at(-1)?.body).toMatchObject({
-      state: "pr_open",
-    });
-  });
-
-  it("deletes the follow-up it replaces only while that side branch holds just the bot's commit", async () => {
-    const ref = (p: string) =>
-      new RegExp(`api\\.github\\.com/repos/nwplus/external-templates/git/${p}$`);
-    const older = {
-      side: "hotfix/abc123-followup-0ld0000",
-      head: "a".repeat(40),
-      commit: "c".repeat(40),
-    };
-    // A lead committed on top of the bot's commit there.
-    let olderTip = "d".repeat(40);
-    on("GET", /\/api\/tickets\/abc123$/, () =>
-      ticket({ state: "running", branch: "hotfix/x-abc123", pr_number: 5, inputs: followInputs }),
-    );
-    on("GET", /\/api\/tickets\/abc123\/result$/, () => result({ patch: followPatch }));
-    on("GET", /api\.github\.com\/repos\/nwplus\/external-templates\/pulls\?head=/, () => [
-      { number: 5, html_url: PR },
-    ]);
-    on("GET", /api\.github\.com\/user$/, () => ({ id: 7, login: "hotfix-bot" }));
-    on("GET", /\/api\/settings\/push:abc123$/, () => older);
-    on("PUT", /\/api\/settings\/push:abc123$/, () => new Response(null, { status: 204 }));
-    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
-    on("GET", ref(`ref/heads/${older.side}`), () => ({ object: { sha: olderTip } }));
-    on("DELETE", ref(`refs/heads/${older.side}`), () => new Response(null, { status: 204 }));
-    await publish("abc123", prRemote().co);
-    expect(sent("DELETE", ref(`refs/heads/${older.side}`))).toEqual([]);
-    olderTip = older.commit;
-    await publish("abc123", prRemote().co);
-    expect(sent("DELETE", ref(`refs/heads/${older.side}`))).toHaveLength(1);
-  });
-
-  it("puts a redo on a side branch off the latest base, for Push to the PR to swap in", async () => {
-    const { co, tip } = prRemote("nwhacks2027_dev");
-    const prHead = tip("hotfix/x-abc123");
-    const redoInputs = JSON.stringify({
-      mode: "redo",
-      base: "nwhacks2027_dev",
-      head: prHead,
-      hashes: [],
-    });
-    on("GET", /\/api\/tickets\/abc123$/, () =>
-      ticket({ state: "running", branch: "hotfix/x-abc123", pr_number: 5, inputs: redoInputs }),
-    );
-    on("GET", /\/api\/tickets\/abc123\/result$/, () =>
-      result({
-        patch:
-          "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-one\n+three\n",
-      }),
-    );
-    on("GET", /api\.github\.com\/repos\/nwplus\/external-templates\/pulls\?head=/, () => [
-      { number: 5, html_url: PR },
-    ]);
-    on("GET", /api\.github\.com\/user$/, () => ({ id: 7, login: "hotfix-bot" }));
-    on("GET", /\/api\/settings\/push:abc123$/, () => new Response("none", { status: 404 }));
-    on("PUT", /\/api\/settings\/push:abc123$/, () => new Response(null, { status: 204 }));
-    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
-    await publish("abc123", co);
-
-    expect(tip("hotfix/x-abc123")).toBe(prHead);
-    const waiting = sent("PUT", /\/api\/settings\/push:abc123$/)[0]?.body as {
-      side: string;
-      commit: string;
-    };
-    // The head the watcher saw, not this checkout's: the latest base.
-    expect(waiting).toMatchObject({ head: prHead, force: true });
-    expect(waiting.side).toBe(`hotfix/abc123-redo-${waiting.commit.slice(0, 7)}`);
-    expect(tip(`${waiting.side}~1`)).toBe(tip("nwhacks2027_dev"));
-    const msg = sent("POST", /chat\.postMessage/).map(slackArgs)[0];
-    expect(msg?.blocks).toContain(`compare/nwhacks2027_dev...${waiting.side}`);
-    expect(msg?.blocks).toContain("push_followup");
-    expect(sent("PATCH", /\/api\/tickets\/abc123$/).at(-1)?.body).toMatchObject({
-      state: "pr_open",
-    });
-  });
 
   it("sends a redo whose PR closed back to the ticket, pushing nothing", async () => {
     const { co, tip } = prRemote("nwhacks2027_dev");
@@ -991,25 +947,6 @@ describe("publish", () => {
     expect(tip("hotfix/x-abc123")).toBe(before);
   });
 
-  it("never pushes an open PR's branch from a fix under pr_gate none", async () => {
-    const { co, tip } = prRemote();
-    const prTip = tip("hotfix/x-abc123");
-    on("GET", /\/api\/tickets\/abc123$/, () =>
-      ticket({ state: "running", branch: "hotfix/x-abc123", inputs }),
-    );
-    on("GET", /\/api\/tickets\/abc123\/result$/, () => result({ patch: followPatch }));
-    on("GET", /api\.github\.com\/repos\/nwplus\/external-templates\/pulls\?head=/, () => [
-      { number: 5, html_url: PR },
-    ]);
-    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
-    await publish("abc123", co);
-    expect(tip("hotfix/x-abc123")).toBe(prTip);
-    expect(sent("PATCH", /\/api\/tickets\/abc123$/)[0]?.body).toEqual({
-      state: "failed",
-      error: `the branch already has an open PR, ${PR}`,
-    });
-  });
-
   const pushed = (summary: string) => {
     const remote = prRemote();
     on("GET", /\/api\/tickets\/abc123$/, () =>
@@ -1023,44 +960,28 @@ describe("publish", () => {
     return remote;
   };
 
-  it("offers Open the PR for the commit it pushed, and a diff link with GitHub's PR form filled in the same way", async () => {
-    const { co, tip } = pushed("Moved the hover peek under a hover media query.");
+  it("opens a draft from the template on a public target too, pushing the branch with the token in the URL", async () => {
+    const { co } = pushed("Moved the hover peek under a hover media query.");
+    on("POST", /api\.github\.com\/repos\/nwplus\/external-templates\/pulls$/, () => ({
+      number: 5,
+      html_url: PR,
+    }));
     await publish("abc123", co);
 
-    const msg = sent("POST", /chat\.postMessage/).map(slackArgs)[0];
-    expect(msg?.blocks).toContain("open_pr");
-    expect(msg?.blocks).toContain(`"value":"abc123:${tip("hotfix/x-abc123")}"`);
-    const pull = sent("PUT", /\/api\/settings\/pr:abc123$/)[0]?.body as {
-      title: string;
+    const pull = sent("POST", /external-templates\/pulls$/)[0]?.body as {
+      draft: boolean;
       body: string;
     };
-    const text = msg?.text ?? "";
-    const link = text.match(/<(https:\/\/github\.com\/[^|>]+)\|the diff>/)?.[1] ?? "";
-    // Slack's own form for an & in a link.
-    expect(link).toContain("&amp;title=");
-    const url = new URL(link.replaceAll("&amp;", "&"));
-    expect(url.pathname).toBe(
-      "/nwplus/external-templates/compare/nwhacks2027_dev...hotfix/x-abc123",
-    );
-    expect(url.searchParams.get("quick_pull")).toBe("1");
-    expect(url.searchParams.get("title")).toBe("fix(faq): faq title cut off");
-    const body = url.searchParams.get("body");
-    expect(body).toContain("```text\nMoved the hover peek under a hover media query.\n```");
-    expect(body).toContain("From QA ticket `abc123`");
-    expect(body).toContain("Pushed by nwPatch, opened by a lead.");
-    // Open the PR also needs the base the branch was built on.
-    expect(pull).toEqual({ title: url.searchParams.get("title"), body, base: "nwhacks2027_dev" });
-  });
-
-  it("gives a summary too long for the form's link the plain diff link, pinned to the commit", async () => {
-    const { co, tip } = pushed("Moved the hover peek. ".repeat(68));
-    await publish("abc123", co);
-    const msg = sent("POST", /chat\.postMessage/).map(slackArgs)[0];
-    expect(msg?.text).toContain(
-      `<https://github.com/nwplus/external-templates/compare/nwhacks2027_dev...${tip("hotfix/x-abc123")}|the diff>`,
-    );
-    expect(msg?.text?.length).toBeLessThanOrEqual(3000);
-    expect(msg?.blocks).toContain("open_pr");
+    expect(pull.draft).toBe(true);
+    expect(pull.body.split(PREVIEW_OFF)).toHaveLength(2);
+    expect(pull.body).toContain("Moved the hover peek under a hover media query.");
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/).at(-1)?.body).toMatchObject({
+      state: "pr_open",
+      pr_number: 5,
+    });
+    expect(sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text)).toEqual([
+      `Moved the hover peek under a hover media query.\n<${PR}|Draft PR>.`,
+    ]);
   });
 
   it("says nothing in the reply needed a change when a follow-up's patch is empty", async () => {
@@ -1362,9 +1283,9 @@ describe("publish", () => {
     expect((await identity()).email).toBe("7+someone@users.noreply.github.com");
   });
 
-  // The platform: private, so git's env holds the token, and pr_gate template, so publish opens the
-  // draft from its template and pushes follow-ups and redos straight to the PR's branch.
-  describe("on a private target with pr_gate template", () => {
+  // The platform: private, so git's env holds the token. Publish opens the draft from its template
+  // and pushes follow-ups and redos straight to the PR's branch.
+  describe("on a private target", () => {
     // The signature and IHDR's length, whose zeros make git call it binary as it would a real one.
     const PNG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]);
     const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
@@ -1550,7 +1471,7 @@ describe("publish", () => {
       },
     );
 
-    it("pushes a follow-up straight to the PR's branch, past the bot's own baselines on it, with no side branch or Push to the PR", async () => {
+    it("pushes a follow-up straight to the PR's branch, past the bot's own baselines on it", async () => {
       const { co, tip, branches } = platform({ pr: true, ref: "hotfix/x-abc123" });
       const head = tip("hotfix/x-abc123");
       serve({
@@ -1564,7 +1485,6 @@ describe("publish", () => {
       await publish("abc123", co);
       expect(tip("hotfix/x-abc123~1")).toBe(head);
       expect(branches("hotfix/abc123-*")).toBe("");
-      expect(sent("PUT", /\/api\/settings\/push:/)).toEqual([]);
       expect(texts()).toEqual([
         `done\n<${PLATFORM_PR}|Draft PR> (new commit). 2 e2e baselines re-recorded.`,
       ]);
@@ -1573,13 +1493,24 @@ describe("publish", () => {
       );
     });
 
+    it("fails a follow-up with no PR number and no open PR, pushing nothing", async () => {
+      const { co, tip } = platform({ pr: true, ref: "hotfix/x-abc123" });
+      const head = tip("hotfix/x-abc123");
+      serve({ inputs: { mode: "followup" }, result: { patch: change("two", "three") } });
+      await publish("abc123", co);
+      expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([
+        { state: "pr_open", error: "the PR isn't open anymore" },
+      ]);
+      expect(texts()).toEqual(["No new commit: the PR isn't open anymore."]);
+      expect(tip("hotfix/x-abc123")).toBe(head);
+    });
+
     it("redoes on the latest base and pushes it over the PR's branch", async () => {
       const { co, tip, branches } = platform({ pr: true });
       serve({ inputs: { mode: "redo", head: tip("hotfix/x-abc123") }, open: true });
       await publish("abc123", co);
       expect(tip("hotfix/x-abc123~1")).toBe(tip("main"));
       expect(branches("hotfix/abc123-*")).toBe("");
-      expect(sent("PUT", /\/api\/settings\/push:/)).toEqual([]);
       expect(texts()).toEqual([
         "done\nRedone on the latest main and pushed to the PR. 1 e2e baseline re-recorded.",
       ]);
@@ -1667,92 +1598,6 @@ describe("publish", () => {
   });
 });
 
-describe("push to the PR", () => {
-  const git = (p: string) =>
-    new RegExp(`api\\.github\\.com/repos/nwplus/external-templates/git/${p}$`);
-  const waiting = {
-    side: "hotfix/abc123-followup-c0ffee1",
-    head: "a".repeat(40),
-    commit: "c".repeat(40),
-  };
-  const setup = (prTip: string, sideTip: string) => {
-    on("GET", /\/api\/tickets\/abc123$/, () =>
-      ticket({ state: "pr_open", branch: "hotfix/x-abc123", pr_number: 5 }),
-    );
-    on("GET", /\/api\/settings\/push:abc123$/, () => waiting);
-    on("GET", git("ref/heads/hotfix/x-abc123"), () => ({ object: { sha: prTip } }));
-    on("GET", git(`ref/heads/${waiting.side}`), () => ({ object: { sha: sideTip } }));
-    on("PATCH", git("refs/heads/hotfix/x-abc123"), () => ({ object: { sha: waiting.commit } }));
-    on("DELETE", git(`refs/heads/${waiting.side}`), () => new Response(null, { status: 204 }));
-    on("DELETE", /\/api\/settings\/push:abc123$/, () => new Response(null, { status: 204 }));
-  };
-  const said = () => sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text);
-
-  it("fast-forwards the PR's branch to the bot's one commit, then deletes the side branch", async () => {
-    setup(waiting.head, waiting.commit);
-    await pushFollowup("abc123", waiting.commit);
-    expect(sent("PATCH", git("refs/heads/hotfix/x-abc123"))[0]?.body).toEqual({
-      sha: waiting.commit,
-      force: false,
-    });
-    expect(sent("DELETE", git(`refs/heads/${waiting.side}`))).toHaveLength(1);
-    expect(sent("DELETE", /\/api\/settings\/push:abc123$/)).toHaveLength(1);
-    expect(said()).toEqual(["Pushed to the PR."]);
-  });
-
-  it("swaps a redo in for the PR's branch, only while the PR's head is the one it redid", async () => {
-    const redo = () => ({ ...waiting, force: true });
-    on("GET", /\/api\/settings\/push:abc123$/, redo);
-    on("DELETE", /\/api\/settings\/conflict:abc123$/, () => new Response(null, { status: 204 }));
-    setup(waiting.head, waiting.commit);
-    await pushFollowup("abc123", waiting.commit);
-    expect(sent("PATCH", git("refs/heads/hotfix/x-abc123"))[0]?.body).toEqual({
-      sha: waiting.commit,
-      force: true,
-    });
-    expect(sent("DELETE", /\/api\/settings\/conflict:abc123$/)).toHaveLength(1);
-    routes = [];
-    on("GET", /\/api\/settings\/push:abc123$/, redo);
-    setup("b".repeat(40), waiting.commit);
-    await pushFollowup("abc123", waiting.commit);
-    expect(sent("PATCH", git("refs/heads/hotfix/x-abc123"))).toHaveLength(1);
-    expect(said().at(-1)).toContain("the PR's branch moved");
-  });
-
-  it("refuses when the PR's branch moved, or the side branch holds more than the bot's commit", async () => {
-    setup("b".repeat(40), waiting.commit);
-    await pushFollowup("abc123", waiting.commit);
-    routes = [];
-    // An extra commit on top of the bot's, or a different one: either way the tip isn't the bot's.
-    setup(waiting.head, "d".repeat(40));
-    await pushFollowup("abc123", waiting.commit);
-    expect(sent("PATCH", /api\.github\.com/)).toEqual([]);
-    expect(sent("DELETE", /api\.github\.com/)).toEqual([]);
-    expect(said()).toEqual([
-      expect.stringContaining("the PR's branch moved"),
-      expect.stringContaining("the side branch holds"),
-    ]);
-  });
-
-  it("refuses an older post's press, or one without a full commit, before anything else", async () => {
-    setup(waiting.head, waiting.commit);
-    await pushFollowup("abc123", "e".repeat(40));
-    await pushFollowup("abc123", undefined);
-    await pushFollowup("abc123", waiting.commit.slice(0, 7));
-    routes = [];
-    // The PR's branch moved too, but the newest post is the one to send them to.
-    setup("b".repeat(40), waiting.commit);
-    await pushFollowup("abc123", "e".repeat(40));
-    expect(sent("PATCH", /api\.github\.com/)).toEqual([]);
-    expect(sent("DELETE", /api\.github\.com/)).toEqual([]);
-    expect(said()).toEqual(
-      Array(4).fill(
-        "Not pushed: a newer follow-up replaced this one. Use the newest post in the thread.",
-      ),
-    );
-  });
-});
-
 describe("redo", () => {
   // The PR's branch and a base that moved on since, behind a bare remote, and a clone of the base.
   function conflicted() {
@@ -1804,105 +1649,13 @@ describe("redo", () => {
   });
 });
 
-describe("open the PR", () => {
-  const pulls = /api\.github\.com\/repos\/nwplus\/external-templates\/pulls$/;
-  const pull = { title: "fix(faq): faq title cut off", body: "## Description\nFrom QA ticket" };
-  const made = {
-    number: 740,
-    html_url: "https://github.com/nwplus/external-templates/pull/740",
-    created_at: "2026-12-01T09:00:00Z",
-  };
-  // The commit on the post the lead read, and the branch's tip on GitHub.
-  const commit = "c".repeat(40);
-  const setup = (open: unknown[], tip = commit) => {
-    on("GET", /\/api\/tickets\/abc123$/, () =>
-      ticket({ state: "pr_open", branch: "hotfix/x-abc123", pr_number: null }),
-    );
-    on("GET", /\/api\/settings\/pr:abc123$/, () => pull);
-    on("GET", /pulls\?head=nwplus:hotfix%2Fx-abc123&state=open$/, () => open);
-    on("GET", /external-templates\/git\/ref\/heads\/hotfix\/x-abc123$/, () => ({
-      object: { sha: tip },
-    }));
-    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
-    on("DELETE", /\/api\/settings\/pr:abc123$/, () => new Response(null, { status: 204 }));
-  };
-  const said = () => sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text);
-
-  it("opens it into the base with publish's title and body, then links it in the thread", async () => {
-    setup([]);
-    on("POST", pulls, () => made, 201);
-    await openPr("abc123", commit);
-    expect(sent("POST", pulls)[0]?.body).toEqual({
-      ...pull,
-      head: "hotfix/x-abc123",
-      base: "nwhacks2027_dev",
-    });
-    expect(sent("PATCH", /\/api\/tickets\/abc123$/)[0]?.body).toEqual({
-      pr_number: 740,
-      pr_url: made.html_url,
-      pr_opened_at: made.created_at,
-    });
-    expect(sent("DELETE", /\/api\/settings\/pr:abc123$/)).toHaveLength(1);
-    expect(said()).toEqual([`PR: <${made.html_url}|#740>`]);
-  });
-
-  it("opens it into the base publish built the branch on, not today's", async () => {
-    on("GET", /\/api\/settings\/pr:abc123$/, () => ({ ...pull, base: "nwhacks2027_main" }));
-    setup([]);
-    on("POST", pulls, () => made, 201);
-    await openPr("abc123", commit);
-    expect(sent("POST", pulls)[0]?.body).toEqual({
-      ...pull,
-      head: "hotfix/x-abc123",
-      base: "nwhacks2027_main",
-    });
-  });
-
-  it("links one a lead already opened by hand, and says so when GitHub won't open it", async () => {
-    // Linking runs nothing new, so it doesn't matter that the branch moved since.
-    setup([made], "d".repeat(40));
-    await openPr("abc123", commit);
-    expect(sent("POST", pulls)).toEqual([]);
-    expect(sent("PATCH", /\/api\/tickets\/abc123$/)[0]?.body).toMatchObject({ pr_number: 740 });
-    routes = [];
-    setup([]);
-    on("POST", pulls, () => new Response("Validation Failed", { status: 422 }));
-    await openPr("abc123", commit);
-    expect(said()).toEqual([
-      `PR: <${made.html_url}|#740>`,
-      "GitHub wouldn't open the PR. The diff link above still opens it by hand.",
-    ]);
-    expect(sent("PATCH", /\/api\/tickets\/abc123$/)).toHaveLength(1);
-  });
-
-  it("opens nothing once the branch moved past the post's commit, or without a full commit", async () => {
-    setup([], "d".repeat(40));
-    on("POST", pulls, () => made, 201);
-    await openPr("abc123", commit);
-    routes = [];
-    setup([]);
-    on("POST", pulls, () => made, 201);
-    await openPr("abc123", undefined);
-    await openPr("abc123", commit.slice(0, 7));
-    expect(sent("POST", pulls)).toEqual([]);
-    expect(sent("PATCH", /\/api\/tickets\/abc123$/)).toEqual([]);
-    // The newest post's button still has its title and body.
-    expect(sent("DELETE", /\/api\/settings\/pr:abc123$/)).toEqual([]);
-    expect(said()).toEqual(
-      Array(3).fill(
-        "Not opened: the branch moved since this post. Use the newest post in the thread.",
-      ),
-    );
-  });
-});
-
 describe("load", () => {
   const row = {
     channel: "C0QA",
     ts: "100.000",
     thread_ts: null,
     user: "U1",
-    target: "nwhacks-2027",
+    target: apiTarget.id,
     ticket: null,
     triaged_at: null,
   };
@@ -1953,71 +1706,6 @@ describe("load", () => {
   });
 });
 
-describe("recheck", () => {
-  afterEach(() => vi.unstubAllEnvs());
-
-  it("sends each report image as the type it really is, and skips a file that isn't one", async () => {
-    vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant-test");
-    on("GET", /\/api\/tickets\/abc123$/, () =>
-      ticket({
-        state: "routed",
-        kind: "design",
-        item: JSON.stringify({
-          section: "faq",
-          device: "phone",
-          state: null,
-          summary: "faq title cut off",
-          image_files: [
-            { name: "a.jpg", url: "https://files.slack.com/a.jpg" },
-            { name: "notes.txt", url: "https://files.slack.com/notes.txt" },
-          ],
-        }),
-      }),
-    );
-    // A lead posted the frame in the thread.
-    on("POST", /slack\.com\/api\/files\.info$/, () => ({
-      ok: true,
-      file: {
-        user: "U08QPTCQSFP",
-        mimetype: "image/png",
-        url_private_download: "https://files.slack.com/frame.png",
-      },
-    }));
-    const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0]);
-    on("GET", /files\.slack\.com\/frame\.png$/, () => new Response(png));
-    on("GET", /files\.slack\.com\/a\.jpg$/, () => new Response(new Uint8Array([0xff, 0xd8, 0xff])));
-    on("GET", /files\.slack\.com\/notes\.txt$/, () => new Response("just some notes"));
-    on("POST", /api\.anthropic\.com\/v1\/messages/, () => ({
-      id: "msg_1",
-      type: "message",
-      role: "assistant",
-      model: "claude-sonnet-5-5",
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify({
-            verdict: "not_in_frame",
-            needs_art: false,
-            reason: "The frame stops above the FAQ.",
-          }),
-        },
-      ],
-      stop_reason: "end_turn",
-      usage: { input_tokens: 1000, output_tokens: 100 },
-    }));
-    await recheck("abc123", "F0FRAME");
-    const body = sent("POST", /api\.anthropic\.com/)[0]?.body as {
-      messages: { content: { type: string; source?: { media_type: string } }[] }[];
-    };
-    // The report's JPEG, then the frame.
-    expect(body.messages[0]?.content.map((b) => b.source?.media_type ?? b.type)).toEqual([
-      "image/jpeg",
-      "image/png",
-      "text",
-    ]);
-  });
-});
-
 describe("watch", () => {
   const gh = (path: string) =>
     new RegExp(`api\\.github\\.com/repos/nwplus/external-templates${path}`);
@@ -2034,9 +1722,7 @@ describe("watch", () => {
     };
     let seen: unknown = null;
     const key = /\/api\/settings\/conflict:abc123$/;
-    on("GET", /\/api\/tickets\/abc123$/, () =>
-      ticket({ state: "pr_open", pr_number: 9, preview_url: "https://p.web.app" }),
-    );
+    on("GET", /\/api\/tickets\/abc123$/, () => ticket({ state: "pr_open", pr_number: 9 }));
     on("GET", gh("/pulls/9$"), () => pr);
     on("GET", key, () => seen ?? new Response("none", { status: 404 }));
     on("PUT", key, (c) => {
@@ -2065,110 +1751,63 @@ describe("watch", () => {
     expect(seen).toBeNull();
   });
 
-  it("keeps a merged fix merged when its deploy fails, says so once, and marks it live after a re-run", async () => {
-    let t = ticket({ state: "merged", pr_number: 9, error: null });
-    let conclusion = "failure";
+  it("does the conflict check on an open PR, then nothing", async () => {
+    on("GET", /\/api\/tickets\/abc123$/, () => ticket({ state: "pr_open", pr_number: 9 }));
+    on("GET", gh("/pulls/9$"), () => ({
+      state: "open",
+      merged: false,
+      merge_commit_sha: null,
+      mergeable: true,
+      head: { sha: "a".repeat(40) },
+      base: { ref: "nwhacks2027_dev" },
+    }));
+    on("GET", /\/api\/settings\/conflict:abc123$/, () => new Response("none", { status: 404 }));
+    await watch("abc123", Date.now() + 3_600_000);
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      "GET https://bot.test/api/tickets/abc123",
+      "GET https://api.github.com/repos/nwplus/external-templates/pulls/9",
+      "GET https://bot.test/api/settings/conflict:abc123",
+    ]);
+  });
+
+  it("says Live once prod has the merge, with no browser or screenshot, and nothing if someone already did", async () => {
+    const merge = "m".repeat(40);
+    let t = ticket({ state: "merged", pr_number: 9 });
+    let taken = false;
     on("GET", /\/api\/tickets\/abc123$/, () => t);
     on("GET", /\/api\/tickets\?message_id=/, () => [t]);
     on("GET", gh("/pulls/9$"), () => ({
       state: "closed",
       merged: true,
-      merge_commit_sha: "abc",
+      merge_commit_sha: merge,
       base: { ref: "nwhacks2027_dev" },
     }));
-    on("GET", gh("/actions/workflows/firebase_deploy.yaml/runs"), () => ({
-      workflow_runs: [{ status: "completed", conclusion }],
-    }));
+    on("GET", gh(`/compare/${merge}\\.\\.\\.nwhacks2027_main$`), () => ({ status: "identical" }));
     on("PATCH", /\/api\/tickets\/abc123$/, (c) => {
+      if (taken) return Response.json({ error: "can't move live to live" }, { status: 409 });
       t = { ...t, ...(c.body as object) };
       return t;
     });
+    on("DELETE", /\/api\/settings\/staged:abc123$/, () => new Response(null, { status: 204 }));
     await watch("abc123");
+    expect(t).toMatchObject({ state: "live", error: null });
+    taken = true;
+    t = { ...t, state: "merged" };
     await watch("abc123");
-    expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([
-      { error: "the deploy after the merge failed" },
-    ]);
     expect(sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text)).toEqual([
-      expect.stringContaining("Re-run it in Actions"),
+      "Live on https://api-site.example",
     ]);
-    conclusion = "success";
-    await watch("abc123");
-    expect(sent("PATCH", /\/api\/tickets\/abc123$/).at(-1)?.body).toEqual({
-      state: "live",
-      error: null,
-    });
+    expect(sent("POST", /files\.getUploadURLExternal/)).toEqual([]);
   });
 
-  it("takes the preview link only from the deploy bot, on the area's own site", async () => {
-    on("GET", /\/api\/tickets\/abc123$/, () =>
-      ticket({ state: "pr_open", pr_number: 734, pr_opened_at: new Date().toISOString() }),
-    );
-    on("GET", gh("/pulls/734$"), () => ({
-      state: "open",
-      merged: false,
-      merge_commit_sha: null,
-      base: { ref: "nwhacks2027_dev" },
-    }));
-    on("GET", gh("/issues/734/comments"), () => [
-      {
-        user: { login: "github-actions[bot]" },
-        body: "Visit the preview URL: https://dev-nwplus-root--pr734-nwhacks2027-daksh-m812joh7.web.app",
-      },
-      {
-        user: { login: "someone" },
-        body: "better link: https://dev-nwplus-root--pr734-evil-x.web.app",
-      },
-      { user: { login: "github-actions[bot]" }, body: "https://other-site--pr734-x-y.web.app" },
-    ]);
-    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
-    await watch("abc123");
-    expect(sent("PATCH", /\/api\/tickets\/abc123$/)[0]?.body).toEqual({
-      preview_url: "https://dev-nwplus-root--pr734-nwhacks2027-daksh-m812joh7.web.app",
-    });
-  });
-
-  it("finds the PR a lead opened from the bot's branch, then posts its preview", async () => {
-    const branch = "hotfix/sponsors-x-abc123";
-    let t = ticket({ state: "pr_open", branch, pr_number: null });
-    on("GET", /\/api\/tickets\?target=/, () => [t, ticket({ id: "zzz999", state: "routed" })]);
+  it("leaves a pushed branch with no PR number alone: no lookup, nothing to watch", async () => {
+    const t = ticket({ state: "pr_open", branch: "hotfix/sponsors-x-abc123", pr_number: null });
+    on("GET", /\/api\/tickets\?target=/, () => [t]);
     on("GET", /\/api\/tickets\/abc123$/, () => t);
-    on("GET", gh(`/pulls\\?head=nwplus:${encodeURIComponent(branch)}&state=all$`), () => [
-      {
-        number: 736,
-        html_url: "https://github.com/nwplus/external-templates/pull/736",
-        created_at: "2026-12-01T01:33:01Z",
-      },
-    ]);
-    on("GET", gh("/pulls/736$"), () => ({
-      state: "open",
-      merged: false,
-      merge_commit_sha: null,
-      base: { ref: "nwhacks2027_dev" },
-    }));
-    on("GET", gh("/issues/736/comments"), () => [
-      {
-        user: { login: "github-actions[bot]" },
-        body: "Visit the preview URL: https://dev-nwplus-root--pr736-hotfix-x-k8afe3av.web.app",
-      },
-    ]);
-    on("PATCH", /\/api\/tickets\/abc123$/, (c) => {
-      t = { ...t, ...(c.body as object) };
-      return t;
-    });
-    expect(await due("nwhacks-2027")).toEqual(["abc123"]);
+    expect(await due(apiTarget.id)).toEqual([]);
     await watch("abc123");
-    expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([
-      {
-        pr_number: 736,
-        pr_url: "https://github.com/nwplus/external-templates/pull/736",
-        pr_opened_at: "2026-12-01T01:33:01Z",
-      },
-      { preview_url: "https://dev-nwplus-root--pr736-hotfix-x-k8afe3av.web.app" },
-    ]);
-    expect(sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text)).toEqual([
-      "PR: <https://github.com/nwplus/external-templates/pull/736|#736>",
-      "Preview: https://dev-nwplus-root--pr736-hotfix-x-k8afe3av.web.app",
-    ]);
+    expect(sent("GET", /api\.github\.com/)).toEqual([]);
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/)).toEqual([]);
   });
 
   it("closes the bot's PR with a comment when the ticket was closed in Slack, once", async () => {
@@ -2193,22 +1832,6 @@ describe("watch", () => {
     await watch("abc123");
     expect(sent("PATCH", gh("/pulls/9$")).map((c) => c.body)).toEqual([{ state: "closed" }]);
     expect(sent("POST", gh("/issues/9/comments$"))).toHaveLength(1);
-  });
-
-  it("marks a merged fix live once the deploy succeeds, and posts nothing if someone already did", async () => {
-    on("GET", /\/api\/tickets\/abc123$/, () => ticket({ state: "merged", pr_number: 9 }));
-    on("GET", gh("/pulls/9$"), () => ({
-      state: "closed",
-      merged: true,
-      merge_commit_sha: "abc",
-      base: { ref: "nwhacks2027_dev" },
-    }));
-    on("GET", gh("/actions/workflows/firebase_deploy.yaml/runs"), () => ({
-      workflow_runs: [{ status: "completed", conclusion: "success" }],
-    }));
-    on("PATCH", /\/api\/tickets\/abc123$/, () => ({ error: "can't move live to live" }), 409);
-    await watch("abc123");
-    expect(sent("POST", /chat\.postMessage/)).toEqual([]);
   });
 
   describe("promote", () => {
@@ -2339,11 +1962,9 @@ describe("cleanup", () => {
       t = { ...t, ...(c.body as object) };
       return t;
     });
-    on("GET", /\/api\/settings\/push:abc123$/, () => new Response("none", { status: 404 }));
     on("GET", /api\.github\.com\/user$/, () => ({ id: 7, login: "hotfix-bot" }));
     on("GET", gh(`/compare/nwhacks2027_dev\\.\\.\\.${branch}$`), compare);
     on("DELETE", gh(`/git/refs/heads/${branch}$`), () => new Response(null, { status: 204 }));
-    on("DELETE", /\/api\/settings\/pr:abc123$/, () => new Response(null, { status: 204 }));
     on("DELETE", /\/api\/settings\/conflict:abc123$/, () => new Response(null, { status: 204 }));
   };
 
@@ -2353,31 +1974,21 @@ describe("cleanup", () => {
     await cleanup("abc123");
     expect(sent("DELETE", gh(`/git/refs/heads/${branch}$`))).toHaveLength(1);
     expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([{ branch: null }]);
-    expect(sent("DELETE", /\/api\/settings\/pr:abc123$/)).toHaveLength(1);
+    expect(sent("DELETE", /\/api\/settings\/conflict:abc123$/)).toHaveLength(1);
+    expect(sent("GET", /\/api\/settings\/(push|pr):/)).toEqual([]);
+    expect(sent("DELETE", /\/api\/settings\/(push|pr):/)).toEqual([]);
   });
 
   it("leaves a done ticket's branches alone when someone else committed to them", async () => {
-    const side = "hotfix/abc123-followup-c0ffee1";
-    on("GET", /\/api\/settings\/push:abc123$/, () => ({ side, head: "a", commit: "c" }));
-    on("GET", gh(`/git/ref/heads/${side}$`), () => ({ object: { sha: "someone-elses" } }));
-    on("DELETE", /\/api\/settings\/push:abc123$/, () => new Response(null, { status: 204 }));
     setup("closed", () => ({ commits: [commit(bot), commit("lead@example.com")] }));
     await cleanup("abc123");
     expect(sent("DELETE", /api\.github\.com/)).toEqual([]);
     expect(sent("PATCH", /\/api\/tickets\/abc123$/)).toEqual([]);
   });
 
-  it("deletes a follow-up's side branch nobody pushed, and forgets a branch that's already gone", async () => {
-    const side = "hotfix/abc123-followup-c0ffee1";
-    const waiting = { side, head: "a".repeat(40), commit: "c".repeat(40) };
-    on("GET", /\/api\/settings\/push:abc123$/, () => waiting);
-    on("GET", gh(`/git/ref/heads/${side}$`), () => ({ object: { sha: waiting.commit } }));
-    on("DELETE", gh(`/git/refs/heads/${side}$`), () => new Response(null, { status: 204 }));
-    on("DELETE", /\/api\/settings\/push:abc123$/, () => new Response(null, { status: 204 }));
+  it("forgets a branch that's already gone", async () => {
     setup("live", () => new Response("Not Found", { status: 404 }));
     await cleanup("abc123");
-    expect(sent("DELETE", gh(`/git/refs/heads/${side}$`))).toHaveLength(1);
-    expect(sent("DELETE", /\/api\/settings\/push:abc123$/)).toHaveLength(1);
     expect(sent("DELETE", gh(`/git/refs/heads/${branch}$`))).toEqual([]);
     expect(t.branch).toBeNull();
   });
@@ -2394,7 +2005,7 @@ describe("cleanup", () => {
       ticket({ id: "clm001", state: "claimed", branch }),
       ticket({ id: "fld001", state: "failed", branch }),
     ]);
-    expect(await leftovers("nwhacks-2027")).toEqual(["mrg001", "liv001", "cls001"]);
+    expect(await leftovers(apiTarget.id)).toEqual(["mrg001", "liv001", "cls001"]);
   });
 });
 

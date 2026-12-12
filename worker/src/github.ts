@@ -8,16 +8,7 @@ export type GithubEnv = {
 };
 
 export type Dispatch = (
-  type:
-    | "triage"
-    | "fix"
-    | "followup"
-    | "watch"
-    | "frames"
-    | "recheck"
-    | "push_followup"
-    | "open_pr"
-    | "redo",
+  type: "triage" | "fix" | "followup" | "watch" | "redo",
   payload: Record<string, unknown>,
 ) => Promise<void>;
 

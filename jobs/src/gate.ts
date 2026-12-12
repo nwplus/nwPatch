@@ -22,7 +22,7 @@ export type GateResult = {
   lines: number;
   changes: Change[];
 };
-export type GateArea = Pick<Area, "paths" | "max_diff" | "binary_paths" | "binary_max_kb">;
+export type GateArea = Pick<Area, "paths" | "max_diff">;
 
 const MAX_PATCH = 64 * 1024;
 const MAX_LINE = 500;
@@ -51,14 +51,9 @@ export function gate(
     else if (c.status === "A" ? c.newMode !== FILE : c.status === "M" && c.oldMode !== c.newMode) {
       reasons.push(`${c.path} changes file mode`);
     }
-    if (c.binary) {
-      if (!area.binary_paths.some((p) => matchesGlob(c.path, p)))
-        reasons.push(`${c.path} is a binary file`);
-      else if (c.size > area.binary_max_kb * 1024)
-        reasons.push(`${c.path} is over ${area.binary_max_kb} KB`);
-    }
+    if (c.binary) reasons.push(`${c.path} is a binary file`);
     if (c.sha256 && o.forbidden?.has(c.sha256))
-      reasons.push(`${c.path} copies one of the ticket's screenshots or frames`);
+      reasons.push(`${c.path} copies one of the ticket's screenshots`);
   }
   const lines = changes.reduce((n, c) => n + c.added + c.deleted, 0);
   if (changes.length > area.max_diff.files)

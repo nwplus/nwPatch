@@ -2,7 +2,6 @@ import type { Target } from "@nwplus/hotfix-targets";
 import { leadChannel } from "@nwplus/hotfix-targets/helpers";
 import { slackText } from "@nwplus/hotfix-targets/shared";
 import type { Deps } from "./app.ts";
-import { designOf } from "./design.ts";
 import type { Ticket } from "./store.ts";
 
 const line = (t: Ticket) => `• ${slackText(t.summary)} (\`${t.id}\`)`;
@@ -21,12 +20,13 @@ function bySection(tickets: Ticket[]) {
 // api: whether the Worker holds the agent's key, which Fix it anyway runs on.
 export function digestText(target: Target, tickets: Ticket[], api: boolean) {
   const fresh = tickets.filter((t) => !t.digested_at);
-  const opinions = fresh.filter((t) => t.kind === "opinion" && t.state === "routed");
-  const art = fresh.filter((t) => t.needs_art && t.state === "routed");
+  const opinions = fresh.filter(
+    (t) => (t.kind === "opinion" || t.kind === "design") && t.state === "routed",
+  );
   const open = tickets.filter((t) =>
     ["queued", "running", "pr_open", "merged", "failed", "needs_info"].includes(t.state),
   );
-  if (!opinions.length && !art.length && !open.length) return null;
+  if (!opinions.length && !open.length) return null;
 
   const parts = [`*${slackText(target.name)} digest*`];
   if (opinions.length) {
@@ -34,13 +34,12 @@ export function digestText(target: Target, tickets: Ticket[], api: boolean) {
       api && target.areas.some((a) => a.risk !== "never") ? " (each post has Fix it anyway)" : "";
     parts.push(`Design calls for leads${anyway}:\n${bySection(opinions)}`);
   }
-  if (art.length) parts.push(`Needs art from the designers:\n${bySection(art)}`);
   if (open.length) {
     parts.push(
       `Open tickets:\n${open.map((t) => `• \`${t.id}\` ${t.state} · ${slackText(t.section ?? "?")} · ${slackText(t.summary)}${t.pr_url ? ` <${t.pr_url}|PR>` : ""}`).join("\n")}`,
     );
   }
-  return { text: parts.join("\n\n"), digested: [...opinions, ...art].map((t) => t.id) };
+  return { text: parts.join("\n\n"), digested: opinions.map((t) => t.id) };
 }
 
 const DAY = 86_400_000;
@@ -68,13 +67,6 @@ const post = (d: Deps, channel: string, text: string) =>
     },
   );
 
-async function figmaDue(d: Deps, t: Target, now: Date) {
-  const designs = await Promise.all(t.areas.filter((a) => a.design).map((a) => designOf(d, t, a)));
-  if (!designs.some((x) => x.file)) return false;
-  const age = await secretAge(d, now, "FIGMA_TOKEN");
-  return age === 76 || age === 83 || age === 89;
-}
-
 async function planReminders(d: Deps, now: Date) {
   for (const user of d.planOwners) {
     const channel = leadChannel(d.targets, user);
@@ -95,15 +87,6 @@ export async function daily(d: Deps, now = new Date()) {
     if (t.phase === "frozen") continue;
     // The hotfix channel only; any later channels are just for intake.
     const channels = t.slack.channels.slice(0, 1).filter((c) => !c.endsWith("TBD"));
-
-    if (await figmaDue(d, t, now)) {
-      for (const channel of channels)
-        await post(
-          d,
-          channel,
-          `${t.slack.leads.map((l) => `<@${l}>`).join(" ")} the Figma token for ${t.name} is nearly 90 days old. Run \`gh secret set FIGMA_TOKEN --repo ${d.oidc.repo}\` with a new one.`,
-        );
-    }
 
     const open = await d.store.listTickets({ target: t.id, open: true });
     const digest = digestText(t, open, !!d.secrets.anthropic);

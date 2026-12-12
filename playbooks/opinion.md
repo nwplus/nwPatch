@@ -10,4 +10,4 @@ A change to the design itself: a sticky navbar, an ambient animation, a hover hi
 
 Opinions go to the daily digest for leads, grouped by section, and each ticket post carries a Fix it anyway button.
 
-If a lead presses it, the agent gets the site-bug playbook with this note: a lead asked for this change on purpose, so make the smallest version of it that matches the existing code, and say what you chose in the summary.
+If a lead presses it, the agent gets the bug playbook with this note: a lead asked for this change on purpose, so make the smallest version of it that matches the existing code, and say what you chose in the summary.

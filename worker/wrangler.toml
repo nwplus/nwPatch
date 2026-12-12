@@ -29,7 +29,7 @@ id = "BASELINES_KV_ID_TBD"
 
 # One trigger: every 5 minutes it fails stuck jobs, resends lost dispatches, drains the queue and
 # starts the watcher while a fix is out, and once a day at 17:00 UTC (9am in Vancouver) it posts the
-# digest and the Figma and plan token reminders.
+# digest and the plan token reminders.
 [triggers]
 crons = ["*/5 * * * *"]
 

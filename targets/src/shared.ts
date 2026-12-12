@@ -54,7 +54,6 @@ export type Ticket = {
   summary: string;
   item: string;
   duplicate_of: string | null;
-  needs_art: number;
   force: number;
   channel: string | null;
   thread_ts: string | null;
@@ -64,8 +63,6 @@ export type Ticket = {
   pr_number: number | null;
   pr_url: string | null;
   pr_opened_at: string | null;
-  preview_url: string | null;
-  preview_warned: number;
   cost_usd: number;
   error: string | null;
   digested_at: string | null;
@@ -180,29 +177,6 @@ export function ticketBlocks(
   if (actions.length) blocks.push({ type: "actions", elements: actions });
   return blocks;
 }
-
-export type FigmaLink = { file: string; node: string | null };
-
-// design, file, proto and board URLs; branch URLs read from the branch; node-id 12-34 means 12:34.
-export function parseFigmaLink(url: string): FigmaLink | null {
-  let u: URL;
-  try {
-    u = new URL(url);
-  } catch {
-    return null;
-  }
-  if (!/(^|\.)figma\.com$/.test(u.hostname)) return null;
-  const m = u.pathname.match(
-    /^\/(?:design|file|proto|board)\/([A-Za-z0-9]+)(?:\/branch\/([A-Za-z0-9]+))?/,
-  );
-  if (!m) return null;
-  const node = u.searchParams.get("node-id");
-  return { file: m[2] ?? (m[1] as string), node: node ? node.replace(/-/g, ":") : null };
-}
-
-// Saved-over-file merges use this: the first value that's set, where empty or TBD means not yet.
-export const firstSet = (...vs: (string | null | undefined)[]) =>
-  vs.find((v) => v && !v.endsWith("TBD")) ?? null;
 
 // What a fix run may upload as e2e baselines. The fix job, the Worker and publish all check these.
 export const BASELINE_MAX_BYTES = 10 * 1024 * 1024;

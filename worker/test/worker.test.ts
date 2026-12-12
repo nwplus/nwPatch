@@ -3,7 +3,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import shipped from "../gen/targets.gen.json";
 import { createApp, drainQueue, loadPlanOwners, tick } from "../src/app.ts";
 import { BASELINE_TTL_S, baselineKey } from "../src/blobs.ts";
-import { designOf } from "../src/design.ts";
 import { daily, digestText } from "../src/digest.ts";
 import { GRANT_MS, sha256 } from "../src/grants.ts";
 import worker from "../src/index.ts";
@@ -34,7 +33,7 @@ import {
 } from "./helpers.ts";
 
 const store = () => new D1Store(env.DB);
-const T = "nwhacks-2027";
+const T = target.id;
 const base = { target: T, kind: "site-bug", summary: "x" } as const;
 
 beforeEach(async () => {
@@ -317,26 +316,10 @@ describe("intake", () => {
   });
 
   describe("replies in a listed channel", () => {
-    // The target lists HOTFIX; its frame pack lives in the thread under 300.000.
+    // The target lists HOTFIX.
     async function setup() {
       const s = store();
       const made = makeDeps(s);
-      made.deps.targets = [
-        {
-          ...target,
-          areas: target.areas.map((a) =>
-            a.design
-              ? {
-                  ...a,
-                  design: {
-                    ...a.design,
-                    frame_pack: { ...a.design.frame_pack, slack_thread: "300.000" },
-                  },
-                }
-              : a,
-          ),
-        },
-      ];
       const app = createApp(made.deps);
       const post = async (channel: string, ts: string, user: string, thread_ts?: string) => {
         const e = { type: "message", channel, ts, thread_ts, user, text: "x" };
@@ -347,16 +330,14 @@ describe("intake", () => {
       return { s, post, sent, ...made };
     }
 
-    it("triages a reply under an ordinary post, and nothing in an unlisted channel, under the bot's own posts or in the frames thread", async () => {
+    it("triages a reply under an ordinary post, and nothing in an unlisted channel or under the bot's own posts", async () => {
       const { s, post, sent } = await setup();
       await post(HOTFIX, "100.000", MEMBER);
       await post(HOTFIX, "101.000", DESIGNER, "100.000");
       await post(QA, "102.000", MEMBER, "50.000");
       // 90.000 is a post the bot never took in (its own, say).
       await post(HOTFIX, "103.000", MEMBER, "90.000");
-      await post(HOTFIX, "300.000", LEAD);
-      await post(HOTFIX, "301.000", DESIGNER, "300.000");
-      expect(sent()).toEqual([`${HOTFIX}-100.000`, `${HOTFIX}-101.000`, `${HOTFIX}-300.000`]);
+      expect(sent()).toEqual([`${HOTFIX}-100.000`, `${HOTFIX}-101.000`]);
       // Stored with its thread, so triage reads the post and the replies before it as context.
       expect((await s.getMessage(`${HOTFIX}-101.000`))?.thread_ts).toBe("100.000");
     });
@@ -387,6 +368,29 @@ describe("intake", () => {
       await tick(deps, new Date(Date.now() + 6 * 60_000));
       expect(sent()).toEqual([`${HOTFIX}-100.000`, `${HOTFIX}-101.000`]);
     });
+  });
+
+  it("ignores a member's reply in a thread tracked for a target that is gone", async () => {
+    const s = store();
+    await s.addQaThread({
+      channel: QA,
+      ts: "100.000",
+      target: "nwhacks-2027",
+      registered_by: LEAD,
+    });
+    const { deps, dispatched, settle } = makeDeps(s);
+    const app = createApp(deps);
+    const e = {
+      type: "message",
+      channel: QA,
+      ts: "101.000",
+      thread_ts: "100.000",
+      user: MEMBER,
+      text: "x",
+    };
+    await app.fetch(await slackRequest("/slack/events", event(e)));
+    await settle();
+    expect(dispatched).toEqual([]);
   });
 
   it("stops holding after 10 minutes when the first message never gets triaged", async () => {
@@ -544,52 +548,6 @@ describe("follow-ups", () => {
     expect(res.status).toBe(200);
     await settle();
     expect(dispatched.map((x) => x.type)).toEqual(["followup"]);
-  });
-});
-
-describe("design threads", () => {
-  it("reruns the design check when a designer drops a PNG, and asks for a PNG instead of a Figma link", async () => {
-    const s = store();
-    const t = await newTicket(s, {
-      ...base,
-      kind: "opinion",
-      message_id: "m",
-      state: "routed",
-      channel: HOTFIX,
-      thread_ts: "400.000",
-    });
-    const { deps, dispatched, calls, settle } = makeDeps(s);
-    const app = createApp(deps);
-    const post = async (user: string, extra: Record<string, unknown>) => {
-      await app.fetch(
-        await slackRequest(
-          "/slack/events",
-          event({
-            type: "message",
-            channel: HOTFIX,
-            ts: `40${calls.length}.5`,
-            thread_ts: "400.000",
-            user,
-            ...extra,
-          }),
-        ),
-      );
-      await settle();
-    };
-    await post(MEMBER, {
-      subtype: "file_share",
-      files: [{ id: "F0FRAME01", mimetype: "image/png" }],
-    });
-    expect(dispatched).toEqual([]);
-    await post(DESIGNER, {
-      subtype: "file_share",
-      files: [{ id: "F0FRAME01", mimetype: "image/png" }],
-    });
-    expect(dispatched).toEqual([
-      { type: "recheck", payload: { ticket_id: t.id, file: "F0FRAME01", target: T } },
-    ]);
-    await post(DESIGNER, { text: "here https://www.figma.com/design/AbC/x?node-id=1-2" });
-    expect(calls.some((c) => String(c.args.text).includes("1x PNG"))).toBe(true);
   });
 });
 
@@ -760,148 +718,40 @@ describe("controls", () => {
     expect(dispatched).toEqual([{ type: "fix", payload: { ticket_id: t.id, target: T } }]);
   });
 
-  it("pushes a side-branch follow-up only on a lead's press, and only when one is waiting", async () => {
+  it("never dispatches from a Push to the PR or Open the PR button left on an old post", async () => {
     const s = store();
     const t = await newTicket(s, {
       ...base,
       message_id: "m",
       state: "pr_open",
+      branch: "hotfix/faq-x-abc123",
       channel: HOTFIX,
       thread_ts: "800.000",
     });
-    const { deps, dispatched, settle } = makeDeps(s);
-    const replies: string[] = [];
-    deps.fetcher = async (_u, init) => {
-      replies.push(JSON.parse(String(init?.body)).text);
-      return new Response("ok");
-    };
-    const app = createApp(deps);
+    // Rows an older post would have found, so only the missing handlers stop the press.
     const commit = "c".repeat(40);
-    const press = async (user: string) => {
-      const p = {
-        type: "block_actions",
-        user: { id: user },
-        channel: { id: HOTFIX },
-        message: { ts: "1" },
-        response_url: "https://hooks.slack.test/r",
-        actions: [{ action_id: "push_followup", value: `${t.id}:${commit}` }],
-      };
-      await app.fetch(await slackRequest("/slack/interactions", interaction(p)));
-      await settle();
-    };
-    await press(LEAD);
-    expect(replies).toEqual(["There's no follow-up waiting to be pushed."]);
-    await s.setSetting(
-      `push:${t.id}`,
-      JSON.stringify({ side: "hotfix/x", head: "a".repeat(40), commit }),
-    );
-    await press(MEMBER);
-    expect(replies.at(-1)).toBe("Only leads can do that.");
-    expect(dispatched).toEqual([]);
-    await press(LEAD);
-    expect(dispatched).toEqual([
-      { type: "push_followup", payload: { ticket_id: t.id, target: T, commit } },
-    ]);
-  });
-
-  it("refuses Open the PR and Push to the PR from an older post, or one a newer follow-up replaced", async () => {
-    const s = store();
-    const t = await newTicket(s, {
-      ...base,
-      message_id: "m",
-      state: "pr_open",
-      branch: "hotfix/faq-x-abc123",
-      channel: HOTFIX,
-      thread_ts: "800.000",
-    });
+    await s.setSetting(`push:${t.id}`, JSON.stringify({ side: "hotfix/x", head: commit, commit }));
     await s.setSetting(`pr:${t.id}`, JSON.stringify({ title: "fix: x", body: "y" }));
-    await s.setSetting(
-      `push:${t.id}`,
-      JSON.stringify({ side: "hotfix/x", head: "a".repeat(40), commit: "c".repeat(40) }),
-    );
     const { deps, dispatched, settle } = makeDeps(s);
-    const replies: string[] = [];
-    deps.fetcher = async (_u, init) => {
-      replies.push(JSON.parse(String(init?.body)).text);
-      return new Response("ok");
-    };
     const app = createApp(deps);
-    const press = async (action_id: string, value: string) => {
-      const p = {
-        type: "block_actions",
-        user: { id: LEAD },
-        channel: { id: HOTFIX },
-        message: { ts: "1" },
-        response_url: "https://hooks.slack.test/r",
-        actions: [{ action_id, value }],
-      };
-      await app.fetch(await slackRequest("/slack/interactions", interaction(p)));
-      await settle();
-    };
-    // Posts from before the buttons carried their commit hold only the ticket id.
-    await press("open_pr", t.id);
-    await press("push_followup", t.id);
-    await press("push_followup", `${t.id}:nope`);
-    await press("push_followup", `${t.id}:${"b".repeat(40)}`);
-    const older = "This button is from an older post. Reply in the thread for a fresh one.";
-    expect(replies).toEqual([
-      older,
-      older,
-      older,
-      "A newer follow-up replaced this one. Use the newest post in the thread.",
-    ]);
+    for (const action_id of ["push_followup", "open_pr"])
+      for (const user of [LEAD, MEMBER]) {
+        const p = {
+          type: "block_actions",
+          user: { id: user },
+          channel: { id: HOTFIX },
+          message: { ts: "1" },
+          response_url: "https://hooks.slack.test/r",
+          actions: [{ action_id, value: `${t.id}:${commit}` }],
+        };
+        const res = await app.fetch(await slackRequest("/slack/interactions", interaction(p)));
+        expect(res.status).toBe(200);
+        await settle();
+      }
     expect(dispatched).toEqual([]);
   });
 
-  it("opens the PR on a lead's press of Open the PR, once publish left its title and body", async () => {
-    const s = store();
-    const t = await newTicket(s, {
-      ...base,
-      message_id: "m",
-      state: "pr_open",
-      branch: "hotfix/faq-x-abc123",
-      channel: HOTFIX,
-      thread_ts: "800.000",
-    });
-    const { deps, dispatched, settle, calls } = makeDeps(s);
-    const replies: string[] = [];
-    deps.fetcher = async (_u, init) => {
-      replies.push(JSON.parse(String(init?.body)).text);
-      return new Response("ok");
-    };
-    const app = createApp(deps);
-    const commit = "d".repeat(40);
-    const press = async (user: string) => {
-      const p = {
-        type: "block_actions",
-        user: { id: user },
-        channel: { id: HOTFIX },
-        message: { ts: "1" },
-        response_url: "https://hooks.slack.test/r",
-        actions: [{ action_id: "open_pr", value: `${t.id}:${commit}` }],
-      };
-      await app.fetch(await slackRequest("/slack/interactions", interaction(p)));
-      await settle();
-    };
-    await press(LEAD);
-    expect(replies).toEqual(["There's no PR waiting to be opened."]);
-    await s.setSetting(`pr:${t.id}`, JSON.stringify({ title: "fix: x", body: "y" }));
-    await press(MEMBER);
-    expect(replies.at(-1)).toBe("Only leads can do that.");
-    await press(LEAD);
-    expect(dispatched).toEqual([
-      { type: "open_pr", payload: { ticket_id: t.id, target: T, commit } },
-    ]);
-    expect(calls.find((c) => c.method === "chat.postMessage")?.args.text).toBe(
-      `<@${LEAD}> is opening the PR.`,
-    );
-    await s.updateTicket(t.id, { pr_number: 77, pr_url: "https://github.com/x/pull/77" });
-    await press(LEAD);
-    expect(replies.at(-1)).toBe("The PR is already open: <https://github.com/x/pull/77|#77>.");
-    expect(dispatched).toHaveLength(1);
-  });
-
-  it("answers /hotfix status, pause and frames refresh, with the lead check and the cooldown", async () => {
+  it("answers /hotfix status and pause with the lead check, and anything else with help", async () => {
     const s = store();
     await newTicket(s, {
       ...base,
@@ -934,11 +784,15 @@ describe("controls", () => {
     expect(await cmd("pause", MEMBER)).toContain("Only leads");
     expect(await cmd("pause")).toContain("Paused");
     expect(await s.getSetting(`paused:${T}`)).toBe("1");
-    expect(await cmd("frames refresh", MEMBER)).toContain("Only leads");
-    expect(await cmd("frames refresh")).toContain("Refreshing");
-    expect(await cmd("frames refresh")).toContain("last hour");
+    // Figma and the frame pack are gone, so their old commands get the help line too.
+    const help = await cmd("help");
+    const link = "https://www.figma.com/design/AbC123/Site?node-id=12-34";
+    for (const old of ["figma", `figma ${link}`, "frames", "frames refresh"])
+      expect(await cmd(old), old).toBe(help);
+    expect(help).toMatch(/^Try `\/hotfix status`/);
+    expect(help).not.toMatch(/frames|figma/);
     await settle();
-    expect(dispatched).toEqual([{ type: "frames", payload: { target: T, force: true } }]);
+    expect(dispatched).toEqual([]);
   });
 
   it("puts parked tickets back in the queue on resume, oldest first", async () => {
@@ -1338,12 +1192,13 @@ describe("queue and cron", () => {
     await newTicket(s, { ...base, message_id: "m1", state: "routed" });
     await tick(deps);
     expect(watches()).toEqual([]);
-    // Pushed under pr_gate none, no PR yet: the watcher is what finds the one a lead opens.
+    // An open PR gets the watcher.
     const t = await newTicket(s, {
       ...base,
       message_id: "m2",
       state: "pr_open",
       branch: "hotfix/x-abc123",
+      pr_number: 4,
     });
     await tick(deps);
     expect(watches()).toEqual([{ type: "watch", payload: { target: T } }]);
@@ -1475,6 +1330,18 @@ describe("queue and cron", () => {
     );
     expect(digestText(target, [], true)).toBeNull();
   });
+
+  it("lists routed design tickets with the opinions, and marks both digested", async () => {
+    const s = store();
+    const routed = (kind: string, summary: string) =>
+      newTicket(s, { ...base, kind, message_id: summary, state: "routed", summary });
+    const op = await routed("opinion", "sticky navbar");
+    const design = await routed("design", "lights behind the shelf");
+    const digest = digestText(target, [op, design], true);
+    expect(digest?.text).toContain("Design calls for leads");
+    expect(digest?.text).toContain("lights behind the shelf");
+    expect(digest?.digested).toEqual([op.id, design.id]);
+  });
 });
 
 describe("token reminders", () => {
@@ -1522,7 +1389,6 @@ describe("token reminders", () => {
     expect(posted(calls)[0]?.text).toContain("digest");
     github.fail = true;
     github.secrets[planKey] = ago(351);
-    github.secrets.FIGMA_TOKEN = ago(76);
     calls.length = 0;
     await newTicket(s, {
       ...base,
@@ -1558,28 +1424,6 @@ describe("token reminders", () => {
     expect((await s.getTicket(first.id))?.digested_at).toBeNull();
     expect(err).toHaveBeenCalled();
     err.mockRestore();
-  });
-
-  it("reminds the leads before FIGMA_TOKEN is 90 days old, for targets with Figma set", async () => {
-    const s = store();
-    const { deps, calls, github } = makeDeps(s);
-    const area = target.areas.find((a) => a.design);
-    if (!area) throw new Error("fixture needs a design area");
-    const days = async (n: number) => {
-      calls.length = 0;
-      github.secrets.FIGMA_TOKEN = ago(n);
-      await daily(deps, at);
-      return posted(calls);
-    };
-    expect(await days(76)).toEqual([]);
-    await s.setSetting(`design:${target.id}:${area.id}`, JSON.stringify({ file: "K" }));
-    expect(await days(75)).toEqual([]);
-    const one = await days(76);
-    expect(one).toEqual([{ channel: HOTFIX, text: expect.stringContaining(`<@${LEAD}>`) }]);
-    expect(one[0]?.text).toContain(`gh secret set FIGMA_TOKEN --repo ${OIDC.repo}`);
-    expect(await days(83)).toHaveLength(1);
-    expect(await days(89)).toHaveLength(1);
-    expect(await days(90)).toEqual([]);
   });
 });
 
@@ -1618,6 +1462,21 @@ describe("ticket API", () => {
     expect((await patch({ state: "routed" })).status).toBe(409);
   });
 
+  // The preview columns stay in D1, but nothing writes them anymore, so a patch can't either.
+  it("drops preview_url and preview_warned from a patch", async () => {
+    const s = store();
+    const t = await newTicket(s, { ...base, message_id: "m", state: "pr_open" });
+    const app = createApp(makeDeps(s).deps);
+    const body = JSON.stringify({ preview_url: "https://p.test", preview_warned: 1, error: "x" });
+    expect((await app.fetch(api(`/tickets/${t.id}`, { method: "PATCH", body }))).status).toBe(200);
+    const row = await env.DB.prepare(
+      "select preview_url, preview_warned, error from tickets where id = ?",
+    )
+      .bind(t.id)
+      .first();
+    expect(row).toEqual({ preview_url: null, preview_warned: 0, error: "x" });
+  });
+
   it("only reads and writes the settings jobs need", async () => {
     const s = store();
     await s.setSetting("gh_token", JSON.stringify({ token: "ghs_secret" }));
@@ -1630,7 +1489,18 @@ describe("ticket API", () => {
     expect(
       (await app.fetch(api(`/settings/paused:${T}`, { method: "PUT", body: "1" }))).status,
     ).toBe(403);
-    expect((await app.fetch(api(`/settings/frames:${T}`))).status).toBe(200);
+    // Figma and the frame pack are gone, and so are their keys, even with an old row left behind.
+    for (const key of [`figma:${T}:site`, `design:${T}:site`, `frames:${T}`]) {
+      const read = await app.fetch(api(`/settings/${key}`));
+      const write = await app.fetch(api(`/settings/${key}`, { method: "PUT", body: "{}" }));
+      expect([read.status, write.status], key).toEqual([403, 403]);
+    }
+    // Open the PR and Push to the PR are gone, and so are their keys, even with an old row left.
+    for (const key of ["push:abc234", "pr:abc234"]) {
+      const read = await app.fetch(api(`/settings/${key}`));
+      const write = await app.fetch(api(`/settings/${key}`, { method: "PUT", body: "{}" }));
+      expect([read.status, write.status], key).toEqual([403, 403]);
+    }
     // The watcher's note on a ticket whose PR closed.
     const closed = "/settings/pr_closed:abc234";
     const put = await app.fetch(api(closed, { method: "PUT", body: JSON.stringify({ n: 5 }) }));
@@ -1647,37 +1517,20 @@ describe("ticket API", () => {
     expect((await app.fetch(api(staged, { method: "DELETE" }))).status).toBe(204);
     expect((await app.fetch(api(staged))).status).toBe(404);
     expect((await app.fetch(api("/settings/staging:abc234"))).status).toBe(403);
-    // The Figma settings a lead saves from Slack.
-    const design = `/settings/design:${T}:site`;
-    expect((await app.fetch(api(design, { method: "PUT", body: "{}" }))).status).toBe(204);
-    expect(
-      (await app.fetch(api("/settings/designer:x", { method: "PUT", body: "{}" }))).status,
-    ).toBe(403);
   });
 
-  it("hands out the Figma render lease to one holder at a time", async () => {
+  it("has no Figma lease or frame refresh routes", async () => {
     const app = createApp(makeDeps(store()).deps);
-    const take = () =>
-      app.fetch(
-        api(`/leases/figma-render:${T}`, {
-          method: "POST",
-          body: JSON.stringify({ seconds: 600 }),
-        }),
-      );
-    expect((await take()).status).toBe(204);
-    expect((await take()).status).toBe(409);
-    await app.fetch(api(`/leases/figma-render:${T}`, { method: "DELETE" }));
-    expect((await take()).status).toBe(204);
-    expect((await app.fetch(api("/leases/gh_token", { method: "POST", body: "{}" }))).status).toBe(
-      403,
-    );
+    const body = JSON.stringify({ target: T, seconds: 600 });
+    for (const path of [`/leases/figma-render:${T}`, "/frames/refresh"])
+      expect((await app.fetch(api(path, { method: "POST", body }))).status, path).toBe(404);
   });
 });
 
 describe("github webhooks", () => {
   const repository = { full_name: "nwplus/external-templates" };
 
-  it("dispatches watch for the target's own hotfix PRs and bot comments only", async () => {
+  it("dispatches watch for the target's own hotfix PRs only, and ignores comments", async () => {
     const s = store();
     await newTicket(s, { ...base, message_id: "m", state: "pr_open", pr_number: 42 });
     const { deps, dispatched, settle } = makeDeps(s);
@@ -1701,18 +1554,13 @@ describe("github webhooks", () => {
       repository,
       pull_request: { number: 42, head: { ref: "feature/x", repo: repository } },
     });
-    await send("issue_comment", {
-      action: "created",
-      repository,
-      issue: { number: 42, pull_request: {} },
-      comment: { user: { login: "someone" } },
-    });
-    await send("issue_comment", {
+    const comment = await send("issue_comment", {
       action: "created",
       repository,
       issue: { number: 42, pull_request: {} },
       comment: { user: { login: "github-actions[bot]" } },
     });
+    expect(comment.status).toBeLessThan(300);
     await send("workflow_run", {
       action: "completed",
       repository,
@@ -1727,13 +1575,10 @@ describe("github webhooks", () => {
     );
     await settle();
     expect(unsigned.status).toBe(401);
-    expect(dispatched).toEqual([
-      { type: "watch", payload: { target: T } },
-      { type: "watch", payload: { target: T } },
-    ]);
+    expect(dispatched).toEqual([{ type: "watch", payload: { target: T } }]);
   });
 
-  it("learns a PR number when a lead opens the PR for a pushed branch", async () => {
+  it("doesn't link a PR to a ticket by its branch", async () => {
     const s = store();
     const t = await newTicket(s, {
       ...base,
@@ -1743,7 +1588,7 @@ describe("github webhooks", () => {
       channel: HOTFIX,
       thread_ts: "600.000",
     });
-    const { deps, settle, calls } = makeDeps(s);
+    const { deps, dispatched, settle, calls } = makeDeps(s);
     await createApp(deps).fetch(
       await githubRequest("pull_request", {
         action: "opened",
@@ -1756,14 +1601,9 @@ describe("github webhooks", () => {
       }),
     );
     await settle();
-    expect((await s.getTicket(t.id))?.pr_number).toBe(77);
-    expect(calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args)).toEqual([
-      expect.objectContaining({
-        channel: HOTFIX,
-        thread_ts: "600.000",
-        text: "PR: <https://github.com/nwplus/external-templates/pull/77|#77>",
-      }),
-    ]);
+    expect((await s.getTicket(t.id))?.pr_number).toBeNull();
+    expect(dispatched).toEqual([]);
+    expect(calls.filter((c) => c.method === "chat.postMessage")).toEqual([]);
   });
 });
 
@@ -2951,261 +2791,6 @@ describe("connecting a Claude plan", () => {
   });
 });
 
-describe("Figma settings from Slack", () => {
-  const LINK = "https://www.figma.com/design/AbC123/Site?node-id=12-34";
-  const site = target.areas[0] as (typeof target.areas)[number];
-  const withThread = (slack_thread: string) => ({
-    ...target,
-    areas: [
-      {
-        ...site,
-        ...(site.design && {
-          design: { ...site.design, frame_pack: { ...site.design.frame_pack, slack_thread } },
-        }),
-      },
-    ],
-  });
-  const key = `design:${T}:site`;
-
-  function setup(t = withThread("TBD"), channel = HOTFIX) {
-    const s = store();
-    const made = makeDeps(s);
-    made.deps.targets = [t];
-    const app = createApp(made.deps);
-    const cmd = async (text: string, user = LEAD, ch = channel) => {
-      const res = await app.fetch(
-        await slackRequest(
-          "/slack/commands",
-          new URLSearchParams({ text, user_id: user, channel_id: ch }).toString(),
-        ),
-      );
-      await made.settle();
-      return ((await res.json()) as { text: string }).text;
-    };
-    const saved = async (k = key) => JSON.parse((await s.getSetting(k)) ?? "{}");
-    return { s, app, cmd, saved, ...made };
-  }
-
-  it("counts the shipped target file's TBD file and page as unset, and keeps its thread", async () => {
-    const { deps } = setup(withThread("1796176525.099519"));
-    expect(await designOf(deps, target, site)).toEqual({
-      file: null,
-      page: null,
-      thread: "1796176525.099519",
-    });
-  });
-
-  it("doesn't throw on a stored null", async () => {
-    const t = withThread("TBD");
-    const { s, deps } = setup(t);
-    await s.setSetting(key, "null");
-    expect(await designOf(deps, t, t.areas[0] as typeof site)).toEqual({
-      file: null,
-      page: null,
-      thread: null,
-    });
-  });
-
-  it("saves the Figma file and page from a link, keeping the key's case", async () => {
-    const { s, cmd } = setup();
-    await cmd(`figma ${LINK}`);
-    expect(JSON.parse((await s.getSetting(key)) ?? "{}")).toMatchObject({
-      file: "AbC123",
-      page: "12:34",
-    });
-  });
-
-  it("refuses a link that isn't to a Figma page, and saves nothing", async () => {
-    const { s, cmd } = setup();
-    for (const bad of ["https://www.figma.com/design/AbC123/Site", "https://example.com/x"]) {
-      expect(await cmd(`figma ${bad}`)).toContain("isn't a link to a Figma page");
-    }
-    expect(await s.getSetting(key)).toBeNull();
-  });
-
-  it("makes the frames thread once, and not at all when the target file has one", async () => {
-    const { cmd, saved, calls } = setup();
-    const posts = () => calls.filter((c) => c.method === "chat.postMessage");
-    await cmd(`figma ${LINK}`);
-    await cmd(`figma ${LINK}`);
-    expect(posts().length).toBe(1);
-    expect(posts()[0]?.args.channel).toBe(HOTFIX);
-    expect(String(posts()[0]?.args.text)).toContain("Frame pack");
-    expect((await saved()).thread).toBe("1790000000.000100");
-
-    const shipped = setup(withThread("1796176525.099519"));
-    await shipped.cmd(`figma ${LINK}`);
-    expect(shipped.calls.filter((c) => c.method === "chat.postMessage")).toEqual([]);
-  });
-
-  it("asks for FIGMA_TOKEN when it isn't set, and starts one refresh when it is", async () => {
-    const { cmd, github, dispatched } = setup();
-    const text = await cmd(`figma ${LINK}`);
-    expect(text).toContain(`gh secret set FIGMA_TOKEN --repo ${OIDC.repo}`);
-    expect(dispatched.filter((x) => x.type === "frames")).toEqual([]);
-    github.secrets.FIGMA_TOKEN = "2026-11-01T00:00:00Z";
-    await cmd(`figma ${LINK}`);
-    await cmd(`figma ${LINK}`);
-    expect(dispatched.filter((x) => x.type === "frames")).toEqual([
-      { type: "frames", payload: { target: T, force: false } },
-    ]);
-  });
-
-  it("tells them how to make a Figma token when FIGMA_TOKEN isn't set", async () => {
-    const { cmd } = setup();
-    const text = await cmd(`figma ${LINK}`);
-    for (const part of ["Personal access tokens", "file_content:read", "file_metadata:read"])
-      expect(text).toContain(part);
-  });
-
-  it("names the Secrets read permission when GitHub refuses the FIGMA_TOKEN check", async () => {
-    const { cmd, github, saved } = setup();
-    const err = vi.spyOn(console, "error").mockImplementation(() => {});
-    github.status = 403;
-    const text = await cmd(`figma ${LINK}`);
-    expect(text).toContain("Secrets read");
-    expect(await saved()).toMatchObject({ file: "AbC123" });
-    expect(err).toHaveBeenCalled();
-    err.mockRestore();
-  });
-
-  it("refuses a node-id the target file wouldn't accept, and saves nothing", async () => {
-    const { s, cmd } = setup();
-    expect(await cmd("figma https://www.figma.com/design/AbC123/Site?node-id=12-34!")).toContain(
-      "isn't a link to a Figma page",
-    );
-    expect(await s.getSetting(key)).toBeNull();
-  });
-
-  it("reads nothing from GitHub for a bad link", async () => {
-    const { cmd, deps } = setup();
-    let reads = 0;
-    deps.github.secretUpdatedAt = async () => {
-      reads++;
-      return null;
-    };
-    await cmd("figma https://example.com/x");
-    expect(reads).toBe(0);
-  });
-
-  it("answers before the dispatch finishes, and still dispatches", async () => {
-    const { app, deps, github, dispatched, settle } = setup();
-    github.secrets.FIGMA_TOKEN = "2026-11-01T00:00:00Z";
-    let release = () => {};
-    deps.dispatch = async (type, payload) => {
-      await new Promise<void>((r) => {
-        release = r;
-      });
-      dispatched.push({ type, payload });
-    };
-    const res = await app.fetch(
-      await slackRequest(
-        "/slack/commands",
-        new URLSearchParams({
-          text: `figma ${LINK}`,
-          user_id: LEAD,
-          channel_id: HOTFIX,
-        }).toString(),
-      ),
-    );
-    expect(((await res.json()) as { text: string }).text).toContain("Refreshing");
-    expect(dispatched).toEqual([]);
-    release();
-    await settle();
-    expect(dispatched.filter((x) => x.type === "frames")).toHaveLength(1);
-  });
-
-  it("frees the hourly lease when the dispatch fails, so the next save dispatches", async () => {
-    const { cmd, deps, github, dispatched } = setup();
-    github.secrets.FIGMA_TOKEN = "2026-11-01T00:00:00Z";
-    const err = vi.spyOn(console, "error").mockImplementation(() => {});
-    const ok = deps.dispatch;
-    deps.dispatch = async () => {
-      throw new Error("dispatch frames: 500");
-    };
-    await cmd(`figma ${LINK}`);
-    deps.dispatch = ok;
-    expect(await cmd(`figma ${LINK}`)).toContain("Refreshing");
-    expect(dispatched.filter((x) => x.type === "frames")).toHaveLength(1);
-    err.mockRestore();
-  });
-
-  it("forces a render when the saved page changes, even inside the hour", async () => {
-    const { cmd, github, dispatched } = setup();
-    github.secrets.FIGMA_TOKEN = "2026-11-01T00:00:00Z";
-    const frames = () => dispatched.filter((x) => x.type === "frames").map((x) => x.payload.force);
-    await cmd(`figma ${LINK}`);
-    await cmd("figma https://www.figma.com/design/AbC123/Site?node-id=56-78");
-    expect(frames()).toHaveLength(2);
-    expect(frames()[1]).toBe(true);
-  });
-
-  it("still saves the link when GitHub can't be read, and says the token check failed", async () => {
-    const { cmd, github, saved, dispatched } = setup();
-    github.fail = true;
-    expect(await cmd(`figma ${LINK}`)).toContain("Couldn't check FIGMA_TOKEN");
-    expect(await saved()).toMatchObject({ file: "AbC123", page: "12:34" });
-    expect(dispatched.filter((x) => x.type === "frames")).toEqual([]);
-  });
-
-  it("shows what's saved, and when FIGMA_TOKEN last changed, for /hotfix figma with no link", async () => {
-    const { s, cmd, github } = setup();
-    await s.setSetting(key, JSON.stringify({ file: "AbC123", page: "12:34", thread: "111.222" }));
-    github.secrets.FIGMA_TOKEN = "2026-11-01T00:00:00Z";
-    const text = await cmd("figma");
-    for (const part of ["AbC123", "12:34", "2026-11-01"]) expect(text).toContain(part);
-  });
-
-  it("needs the area when a target has more than one design area", async () => {
-    const two = { ...withThread("1.1"), areas: [site, { ...site, id: "app" }] };
-    const { cmd, saved } = setup(two);
-    const text = await cmd(`figma ${LINK}`);
-    expect(text).toContain("site");
-    expect(text).toContain("app");
-    expect(await saved()).toEqual({});
-    await cmd(`figma app ${LINK}`);
-    expect(await saved(`design:${T}:app`)).toMatchObject({ file: "AbC123" });
-    expect(await saved()).toEqual({});
-  });
-
-  it("only lets leads set up Figma, in a target's channel", async () => {
-    const { s, cmd } = setup();
-    expect(await cmd(`figma ${LINK}`, MEMBER)).toContain("Only leads");
-    expect(await cmd(`figma ${LINK}`, LEAD, OUTSIDE)).toContain(
-      "Run this in a target's hotfix channel.",
-    );
-    expect(await s.getSetting(key)).toBeNull();
-  });
-
-  it("doesn't take a reply in the saved frames thread in as a report", async () => {
-    const { s, app, settle } = setup(withThread("TBD"));
-    await s.setSetting(key, JSON.stringify({ thread: "111.222" }));
-    await s.insertMessage({
-      id: `${HOTFIX}-111.222`,
-      channel: HOTFIX,
-      ts: "111.222",
-      thread_ts: null,
-      user: LEAD,
-      text: "t",
-      files: "[]",
-      target: T,
-      source: "channel",
-      ticket: null,
-    });
-    const e = {
-      type: "message",
-      channel: HOTFIX,
-      ts: "111.333",
-      thread_ts: "111.222",
-      user: MEMBER,
-      text: "x",
-    };
-    await app.fetch(await slackRequest("/slack/events", event(e)));
-    await settle();
-    expect(await s.getMessage(`${HOTFIX}-111.333`)).toBeNull();
-  });
-});
-
 describe("the read token and baselines", () => {
   const PNG = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]);
   const TOKEN = `ghs_${"a".repeat(36)}`;
@@ -3356,15 +2941,16 @@ describe("the read token and baselines", () => {
     expect(await s.getSetting(count)).toBe("1");
   });
 
+  it("404s a baseline for a ticket whose target is gone", async () => {
+    const { putBaseline } = await setup(true, "nwhacks-2027");
+    expect((await putBaseline(PATH)).status).toBe(404);
+  });
+
   it("needs a grant for a baseline", async () => {
     const { send } = await setup();
     expect((await send(`/grant/baselines/${PATH}`, { method: "PUT", body: PNG }, "")).status).toBe(
       401,
     );
-  });
-
-  it("needs a target with a stack for a baseline", async () => {
-    expect((await (await setup(true, T)).putBaseline(PATH)).status).toBe(404);
   });
 
   it("caps a grant at 120 baselines", async () => {

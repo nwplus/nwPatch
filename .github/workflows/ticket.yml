@@ -5,7 +5,7 @@ name: ticket
 # secret-holding jobs would restore. jobs/test/workflows.test.ts checks both rules below.
 on:
   repository_dispatch:
-    types: [triage, fix, followup, recheck, push_followup, open_pr, redo]
+    types: [triage, fix, followup, redo]
   workflow_dispatch:
     inputs:
       message_id:
@@ -28,8 +28,7 @@ env:
   CLAUDE_CODE_VERSION: 2.1.321
 
 jobs:
-  # Its own VM, no agent, no target code. Posting tickets doesn't depend on the frame or design
-  # steps: if those fail, design items go to the leads as "design check unavailable".
+  # Its own VM, no agent, no target code.
   # The anthropic-triage environment puts its name in the OIDC subject, which is what Anthropic's
   # federation rule matches. With all four ids set (docs/setup.md step 13) the model calls use
   # federation; until then, the key.
@@ -67,68 +66,14 @@ jobs:
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: node jobs/src/triage.ts "$REPORT"
-      - name: Browsers for the frame crop
-        continue-on-error: true
-        run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          pnpm --filter @nwplus/hotfix-jobs exec playwright install --with-deps chromium webkit
-      - name: Frames
-        continue-on-error: true
-        env:
-          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
-          HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
-        run: node jobs/src/frames.ts ensure "$REPORT"
-      - name: Design check
-        continue-on-error: true
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        run: node jobs/src/design-check.ts "$REPORT"
       - name: Tickets, posts and reactions
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
         run: node jobs/src/report.ts "$REPORT"
 
-  # A designer posted a frame on a design call: check the report against it. No agent, no target code.
-  # Same Anthropic access as triage.
-  recheck:
-    if: github.event.action == 'recheck'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    environment: anthropic-triage
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      TICKET_ID: ${{ github.event.client_payload.ticket_id }}
-      FILE_ID: ${{ github.event.client_payload.file }}
-      ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
-      ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
-      ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
-      ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
-    steps:
-      - name: Check the ids
-        run: '[[ "$TICKET_ID" =~ ^[a-z0-9]{6}$ ]] && [[ "$FILE_ID" =~ ^F[A-Z0-9]+$ ]]'
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .node-version
-      - run: pnpm install --frozen-lockfile --ignore-scripts --filter @nwplus/hotfix-jobs...
-      - run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          pnpm --filter @nwplus/hotfix-jobs exec playwright install --with-deps chromium webkit
-      - name: Recheck
-        env:
-          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
-          HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        run: node jobs/src/design-check.ts recheck "$TICKET_ID" "$FILE_ID"
-
-  # Its own VM, which never runs the agent or the target's code, so it may hold the Slack, Figma
-  # and API secrets. Checks the ticket, marks it running and leaves its inputs in the Worker.
+  # Its own VM, which never runs the agent or the target's code, so it may hold the Slack and API
+  # secrets. Checks the ticket, marks it running and leaves its inputs in the Worker.
   prepare:
     if: github.event.action == 'fix' || github.event.action == 'followup' || github.event.action == 'redo' || inputs.ticket_id != ''
     runs-on: ubuntu-latest
@@ -141,7 +86,6 @@ jobs:
       repo_name: ${{ steps.prepare.outputs.repo_name }}
       ref: ${{ steps.prepare.outputs.ref }}
       base: ${{ steps.prepare.outputs.base }}
-      build_env: ${{ steps.prepare.outputs.build_env }}
       private: ${{ steps.prepare.outputs.private }}
       stack: ${{ steps.prepare.outputs.stack }}
       auth: ${{ steps.prepare.outputs.auth }}
@@ -242,8 +186,6 @@ jobs:
       - name: Agent
         env:
           ANTHROPIC_BASE_URL: ${{ env.WORKER_URL }}/anthropic
-          # The area's build env, from the repo variable its target file names (public web config).
-          HOTFIX_BUILD_ENV: ${{ vars[needs.prepare.outputs.build_env] }}
         run: |
           npm install -g "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION" > /dev/null
           node jobs/src/fix.ts agent "$REPORT" "$GITHUB_WORKSPACE/target"
@@ -354,11 +296,10 @@ jobs:
         env:
           HOTFIX_AUTH: subscription
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          HOTFIX_BUILD_ENV: ${{ vars[needs.prepare.outputs.build_env] }}
         # The token goes in on stdin, which fix.ts hands to Claude Code unread as fd 3, so it's in
         # no env the agent user can read.
         run: |
-          printf '%s' "$CLAUDE_CODE_OAUTH_TOKEN" | sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI,PLAYWRIGHT_BROWSERS_PATH,HOTFIX_AUTH,HOTFIX_BUILD_ENV \
+          printf '%s' "$CLAUDE_CODE_OAUTH_TOKEN" | sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI,PLAYWRIGHT_BROWSERS_PATH,HOTFIX_AUTH \
             RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts agent "$REPORT" "$GITHUB_WORKSPACE/target"
       # The gate runs the target's lint and tests, and git on a tree the agent wrote, so it runs as that user too.
       - name: Gate, as the agent user
@@ -452,94 +393,6 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           HOTFIX_APP_SLUG: ${{ vars.HOTFIX_APP_SLUG }}
         run: node jobs/src/publish.ts "$TICKET_ID" "$GITHUB_WORKSPACE/target"
-
-  # A lead pressed Push to the PR on a follow-up that went to a side branch (pr_gate none). GitHub's
-  # API only, with no checkout of the target, so nothing from either branch runs here.
-  push-followup:
-    if: github.event.action == 'push_followup'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    env:
-      TICKET_ID: ${{ github.event.client_payload.ticket_id }}
-      # The commit on the post the lead read, from the button.
-      COMMIT: ${{ github.event.client_payload.commit }}
-    steps:
-      - name: Check the ids
-        run: '[[ "$TICKET_ID" =~ ^[a-z0-9]{6}$ ]] && [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]'
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .node-version
-      - run: pnpm install --frozen-lockfile --ignore-scripts --filter @nwplus/hotfix-jobs...
-      - name: Target repos
-        id: repos
-        run: |
-          node --input-type=module -e 'import { loadTargets } from "./targets/src/load.ts"; console.log("names=" + [...new Set(loadTargets().filter((t) => t.phase !== "frozen").map((t) => t.repo.split("/")[1]))].join(","))' >> "$GITHUB_OUTPUT"
-      - name: App token
-        id: app
-        if: vars.HOTFIX_APP_CLIENT_ID != ''
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        with:
-          client-id: ${{ vars.HOTFIX_APP_CLIENT_ID }}
-          private-key: ${{ secrets.HOTFIX_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ steps.repos.outputs.names }}
-          permission-contents: write
-      - name: Fast-forward the PR's branch
-        env:
-          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
-          HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
-          GH_TOKEN: ${{ steps.app.outputs.token }}
-        run: node jobs/src/push.ts "$TICKET_ID" "$COMMIT"
-
-  # A lead read the diff and pressed Open the PR (pr_gate none). GitHub's API only, with no checkout
-  # of the target, so nothing from the branch runs here.
-  open-pr:
-    if: github.event.action == 'open_pr'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    env:
-      TICKET_ID: ${{ github.event.client_payload.ticket_id }}
-      # The commit on the post the lead read, from the button.
-      COMMIT: ${{ github.event.client_payload.commit }}
-    steps:
-      - name: Check the ids
-        run: '[[ "$TICKET_ID" =~ ^[a-z0-9]{6}$ ]] && [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]'
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .node-version
-      - run: pnpm install --frozen-lockfile --ignore-scripts --filter @nwplus/hotfix-jobs...
-      - name: Target repos
-        id: repos
-        run: |
-          node --input-type=module -e 'import { loadTargets } from "./targets/src/load.ts"; console.log("names=" + [...new Set(loadTargets().filter((t) => t.phase !== "frozen").map((t) => t.repo.split("/")[1]))].join(","))' >> "$GITHUB_OUTPUT"
-      - name: App token
-        id: app
-        if: vars.HOTFIX_APP_CLIENT_ID != ''
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        with:
-          client-id: ${{ vars.HOTFIX_APP_CLIENT_ID }}
-          private-key: ${{ secrets.HOTFIX_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ steps.repos.outputs.names }}
-          permission-pull-requests: write
-      - name: Open the PR
-        env:
-          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
-          HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
-          GH_TOKEN: ${{ steps.app.outputs.token }}
-        run: node jobs/src/open.ts "$TICKET_ID" "$COMMIT"
 
   # Anything above that crashed: mark the ticket failed so the Worker posts a Retry button.
   # Holds only the API secret and runs no code from the jobs that failed.

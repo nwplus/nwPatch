@@ -115,33 +115,6 @@ export async function slackDownload(url: string) {
   return Buffer.from(await res.arrayBuffer());
 }
 
-export async function slackUpload(
-  channel: string,
-  thread: string,
-  files: { path: string; title: string; name?: string }[],
-  comment?: string,
-) {
-  const ids: { id: string; title: string }[] = [];
-  for (const f of files) {
-    const data = readFileSync(f.path);
-    const { upload_url, file_id } = await slack<{ upload_url: string; file_id: string }>(
-      "files.getUploadURLExternal",
-      { filename: f.name ?? f.path.split("/").pop(), length: String(data.length) },
-    );
-    const res = await fetch(upload_url, { method: "POST", body: data });
-    if (!res.ok) throw new Error(`slack upload: ${res.status}`);
-    ids.push({ id: file_id, title: f.title });
-  }
-  if (!ids.length) return ids;
-  await slack("files.completeUploadExternal", {
-    files: ids,
-    channel_id: channel,
-    thread_ts: thread,
-    initial_comment: comment,
-  });
-  return ids;
-}
-
 export async function github<T = unknown>(
   path: string,
   init: { method?: string; body?: unknown } = {},

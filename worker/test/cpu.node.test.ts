@@ -16,6 +16,7 @@ import {
   oidcKit,
   QA,
   slackRequest,
+  target,
 } from "./helpers.ts";
 
 // Just enough of D1 on node:sqlite to run D1Store; sqlite here is in-process, so this
@@ -82,7 +83,7 @@ describe("CPU per request", () => {
     await store.addQaThread({
       channel: QA,
       ts: "100.000",
-      target: "nwhacks-2027",
+      target: target.id,
       registered_by: LEAD,
     });
     // Rows as triage and prepare leave them: an item with its screenshots, and a follow-up's inputs.
@@ -109,7 +110,7 @@ describe("CPU per request", () => {
     for (let i = 0; i < 40; i++) {
       const t = await newTicket(store, {
         message_id: `m${i}`,
-        target: "nwhacks-2027",
+        target: target.id,
         kind: "site-bug",
         state: "pr_open",
         summary: `FAQ answer text overflows its card at 393 px, ticket ${i}`,
@@ -124,7 +125,6 @@ describe("CPU per request", () => {
           base: "nwhacks2027_dev",
           branch: `hotfix/faq-faq-answer-overflows-${t.id}`,
           repo: "nwplus/external-templates",
-          site_url: "https://dev-nwplus-nwhacks2027.web.app",
           text: "the faq answer is cut off on my phone, screenshot attached ".repeat(4),
           thread: Array.from({ length: 12 }, (_, n) => ({
             author: n % 3 ? "member" : "lead",
@@ -134,7 +134,6 @@ describe("CPU per request", () => {
           })),
           files: JSON.parse(item).image_files.map((f: object) => ({ ...f, source: "slack" })),
           images: [0, 1],
-          frame: { file: 1, label: "faq-phone", page: false, width: 393 },
           hashes: ["a", "b"].map((c) => c.repeat(64)),
         }),
       );
@@ -147,7 +146,7 @@ describe("CPU per request", () => {
     for (let i = 0; i < total; i++) {
       const t = await newTicket(store, {
         message_id: `j${i}`,
-        target: "nwhacks-2027",
+        target: target.id,
         kind: "site-bug",
         state: "queued",
         summary: "job",
@@ -236,7 +235,7 @@ describe("CPU per request", () => {
             new URLSearchParams({ text: "status", user_id: LEAD, channel_id: HOTFIX }).toString(),
           ),
         ),
-      api: async () => app.fetch(api("/tickets?target=nwhacks-2027&open=1")),
+      api: async () => app.fetch(api(`/tickets?target=${target.id}&open=1`)),
       "oidc exchange": async (i) => {
         const res = await exchange(i);
         if (res.status !== 200) throw new Error(`exchange ${res.status}`);

@@ -1,5 +1,4 @@
 import type { Target } from "@nwplus/hotfix-targets";
-import shipped from "../gen/targets.gen.json";
 import type { Deps } from "../src/app.ts";
 import { memoryBlobs } from "../src/blobs.ts";
 import { type EnvironmentState, GithubError } from "../src/github.ts";
@@ -16,33 +15,17 @@ export const DESIGNER = "U0DESIGN01";
 export const OWNER = "U0OWNER001";
 export const OWNER2 = "U0OWNER002";
 
-// The shipped target, on auto whatever the file says for now, so the tests cover the fix path.
-// Not frozen either (nwHacks is), because these tests cover the active paths.
-// noFixes is the same target with every area on risk never (tickets only).
-export const target: Target = {
-  ...(shipped[0] as Target),
-  phase: "prelaunch",
-  slack: { channels: [HOTFIX], leads: [LEAD] },
-  areas: (shipped[0] as Target).areas.map((a) => ({
-    ...a,
-    risk: "auto" as const,
-    ...(a.design && {
-      design: { ...a.design, frame_pack: { ...a.design.frame_pack, uploaders: [DESIGNER] } },
-    }),
-  })),
-};
-export const noFixes: Target = {
-  ...target,
-  areas: target.areas.map((a) => ({ ...a, risk: "never" as const })),
-};
-
-export const newTicket = async (s: Store, t: NewTicket) => (await s.createTicket(t)).ticket;
-
-// A private target with a stack, copied from platform.yaml, for the read token and baselines.
-export const privateTarget: Target = {
-  ...target,
-  id: "platform",
-  private: true,
+// Public with a stack, for the API path (Retry, Fix it anyway), which private targets never take.
+// Ids are made up, and risk is auto so the tests cover the fix path. noFixes is the same target
+// with every area on risk never (tickets only).
+export const apiTarget: Target = {
+  id: "api-site",
+  name: "nwHacks 2027",
+  repo: "nwplus/external-templates",
+  runner: "actions-public",
+  branches: { staging: "nwhacks2027_dev", prod: "nwhacks2027_main" },
+  phase: "promote",
+  private: false,
   stack: {
     postgres: {
       image:
@@ -66,7 +49,42 @@ export const privateTarget: Target = {
       max_baselines: 10,
     },
   },
+  slack: { channels: [HOTFIX], leads: [LEAD] },
+  budgets: { per_job_usd: 3, per_day_usd: 40 },
+  areas: [
+    {
+      id: "site",
+      paths: ["src/**", "public/**"],
+      notes:
+        "Styling is Tailwind; use the existing scale and components rather than one-off values.\n",
+      risk: "auto",
+      kinds: ["site-bug", "design", "content", "opinion"],
+      urls: { staging: "https://dev.api-site.example", prod: "https://api-site.example" },
+      deploy_workflow: "deploy.yml",
+      build: {
+        install: "pnpm install --frozen-lockfile",
+        checks: ["pnpm run lint", "pnpm run test"],
+      },
+      max_diff: { files: 8, lines: 200 },
+      egress: ["api.example.com", "fonts.googleapis.com", "fonts.gstatic.com"],
+      content: {
+        cms: "the platform admin: FAQs, sponsors and the application deadline",
+        code_fallbacks: ["src/constants/faq.ts"],
+        owner: OWNER,
+      },
+    },
+  ],
 };
+export const target: Target = apiTarget;
+export const noFixes: Target = {
+  ...target,
+  areas: target.areas.map((a) => ({ ...a, risk: "never" as const })),
+};
+
+export const newTicket = async (s: Store, t: NewTicket) => (await s.createTicket(t)).ticket;
+
+// A private target with a stack, copied from platform.yaml, for the read token and baselines.
+export const privateTarget: Target = { ...apiTarget, id: "platform", private: true };
 
 export type Call = { method: string; args: Record<string, unknown> };
 

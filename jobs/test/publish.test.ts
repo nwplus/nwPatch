@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
 import { sizeTable } from "../src/pr-size.ts";
 import { PREVIEW_OFF, previewOff, templateBody } from "../src/publish.ts";
+import { apiTarget, CHILD_ENV } from "./fixtures.ts";
 
 const PUBLISH = new URL("../src/publish.ts", import.meta.url).pathname;
 
@@ -132,7 +133,7 @@ describe("publish's command line", () => {
       return await new Promise<[number | null, string]>((done) => {
         const run = spawn(process.execPath, ["--no-warnings", PUBLISH, "abc123", "/nowhere"], {
           env: {
-            ...process.env,
+            ...CHILD_ENV,
             WORKER_URL: `http://127.0.0.1:${port}`,
             HOTFIX_API_SECRET: "api",
             GH_TOKEN: "ghs_test",
@@ -154,7 +155,7 @@ describe("publish's command line", () => {
       1,
       "publishing failed, and a private target's error stays out of this log\n",
     ]);
-    const [code, err] = await crash("nwhacks-2027", "site");
+    const [code, err] = await crash(apiTarget.id, "site");
     expect(code).toBe(1);
     expect(err).toContain("ticket has no branch");
   });

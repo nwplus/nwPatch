@@ -5,7 +5,6 @@ runner: actions-public
 private: true            # runs only on a lead's own plan press, never the API path
 branches: { staging: main, prod: prod }
 phase: promote
-pr_gate: template
 slack:
   channels: [C0CRWNBB2M8]
   leads: [U08QV6CJBGB]   # Mackenzie
@@ -40,8 +39,6 @@ areas:
     risk: ask
     kinds: [site-bug, design, content, opinion, small-change]
     urls: { staging: https://api.seminus.io, prod: https://api.nwplus.io }
-    deployed_screenshots: never
-    verify: screenshots
     deploy_workflow: deploy.yml
     build: &build
       install: pnpm install --frozen-lockfile
@@ -60,8 +57,6 @@ areas:
     risk: ask
     kinds: [site-bug, design, content, opinion, small-change]
     urls: { staging: https://auth.seminus.io, prod: https://auth.nwplus.io }
-    deployed_screenshots: never
-    verify: screenshots
     deploy_workflow: deploy.yml
     build: *build
     max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count
@@ -71,8 +66,6 @@ areas:
     risk: ask
     kinds: [site-bug, design, content, opinion, small-change]
     urls: { staging: https://portal.seminus.io, prod: https://portal.nwplus.io }
-    deployed_screenshots: never
-    verify: screenshots
     deploy_workflow: deploy.yml
     build: *build
     max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count
@@ -82,8 +75,6 @@ areas:
     risk: ask
     kinds: [site-bug, design, content, opinion, small-change]
     urls: { staging: https://admin.seminus.io, prod: https://admin.nwplus.io }
-    deployed_screenshots: never
-    verify: screenshots
     deploy_workflow: deploy.yml
     build: *build
     max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count
@@ -93,8 +84,6 @@ areas:
     risk: ask
     kinds: [site-bug, design, content, opinion, small-change]
     urls: { staging: https://judging.seminus.io, prod: https://judging.nwplus.io }
-    deployed_screenshots: never
-    verify: screenshots
     deploy_workflow: deploy.yml
     build: *build
     max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count
@@ -104,8 +93,6 @@ areas:
     risk: ask
     kinds: [site-bug, design, content, opinion, small-change]
     urls: { staging: https://bio.seminus.io, prod: https://bio.nwplus.io }
-    deployed_screenshots: never
-    verify: screenshots
     deploy_workflow: deploy.yml
     build: *build
     max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count
@@ -115,8 +102,6 @@ areas:
     risk: ask
     kinds: [site-bug, design, content, opinion, small-change]
     urls: { staging: https://api.seminus.io, prod: https://api.nwplus.io }
-    deployed_screenshots: never
-    verify: screenshots
     deploy_workflow: deploy.yml
     build: *build
     max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count
@@ -126,8 +111,6 @@ areas:
     risk: ask
     kinds: [site-bug, design, content, opinion, small-change]
     urls: { staging: https://www.seminus.io, prod: https://nwplus.io }
-    deployed_screenshots: never
-    verify: screenshots
     deploy_workflow: deploy.yml
     build: *build
     max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count
@@ -137,8 +120,6 @@ areas:
     risk: ask
     kinds: [site-bug, design, content, opinion, small-change]
     urls: { staging: https://nwhacks-2027.seminus.io, prod: https://nwhacks.io }
-    deployed_screenshots: never
-    verify: screenshots
     deploy_workflow: deploy.yml
     build: *build
     max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count
@@ -148,8 +129,6 @@ areas:
     risk: ask
     kinds: [site-bug, design, content, opinion, small-change]
     urls: { staging: https://portal.seminus.io, prod: https://portal.nwplus.io }
-    deployed_screenshots: never
-    verify: screenshots
     deploy_workflow: deploy.yml
     build: *build
     max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count

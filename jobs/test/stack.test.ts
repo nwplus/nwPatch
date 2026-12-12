@@ -128,10 +128,10 @@ it("starts Postgres for the job the runner fetched, and waits until it answers o
   const temp = folder("temp");
   const job = (target: string, area: string) => JSON.stringify({ ticket: { target, area } });
   writeFileSync(join(temp, "hotfix-job.json"), job("platform", "api"));
-  // The agent user owns the report folder, so a job.json there naming a target without a stack
-  // changes nothing.
+  // The agent user owns the report folder, so a job.json there naming another target changes
+  // nothing.
   const report = folder("report");
-  writeFileSync(join(report, "job.json"), job("nwhacks-2027", "site"));
+  writeFileSync(join(report, "job.json"), job("no-such-target", "site"));
   const r = spawnSync(process.execPath, ["--no-warnings", FIX, "db", report], {
     encoding: "utf8",
     env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, RUNNER_TEMP: temp },

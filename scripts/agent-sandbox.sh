@@ -46,9 +46,8 @@ for t in iptables ip6tables; do
   sudo "$t" -A HOTFIX_AGENT -o lo -j ACCEPT
   sudo "$t" -A HOTFIX_AGENT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 done
-# shortcut: the set holds IPs, and CDN frontends (Google, Firebase Hosting, Cloudflare) serve
-# other sites on them by SNI. Upgrade to an SNI-checking proxy if egress has to stop a
-# hostile agent.
+# shortcut: the set holds IPs, and CDN frontends (Google, Cloudflare) serve other sites on them
+# by SNI. Upgrade to an SNI-checking proxy if egress has to stop a hostile agent.
 sudo iptables -A HOTFIX_AGENT -p tcp -m multiport --dports 80,443 -m set --match-set hotfix-agent dst -j ACCEPT
 for t in iptables ip6tables; do
   sudo "$t" -A HOTFIX_AGENT -j REJECT

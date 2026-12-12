@@ -104,14 +104,8 @@ function readGrant(base: NodeJS.ProcessEnv) {
   return f && existsSync(f) ? readFileSync(f, "utf8").trim() : "";
 }
 
-// Only what a build needs. Locally this also keeps the Mac's own env out of the agent.
-// buildEnv: the variable the area's build.env names (dotenv lines or JSON of public build config).
-// In Actions the workflow passes its value as HOTFIX_BUILD_ENV, since a step can't name env keys at runtime.
-export function agentEnv(
-  base: NodeJS.ProcessEnv = process.env,
-  grant = readGrant(base),
-  buildEnv?: string,
-) {
+// Only what a build needs. This also keeps the runner's own env out of the agent.
+export function agentEnv(base: NodeJS.ProcessEnv = process.env, grant = readGrant(base)) {
   const keep = [
     "PATH",
     "HOME",
@@ -132,8 +126,7 @@ export function agentEnv(
   for (const k of keep) if (base[k]) env[k] = base[k] as string;
   // On a lead's own plan Claude Code talks to Anthropic directly with their token, which comes on
   // fd 3, not in its env; it never goes through the Worker, and no API key or proxy is set.
-  // Otherwise, in Actions, the agent uses the Worker's proxy with this ticket's grant, and locally
-  // the logged-in claude CLI.
+  // Otherwise the agent uses the Worker's proxy with this ticket's grant.
   if (base.HOTFIX_AUTH === "subscription") {
     delete env.ANTHROPIC_BASE_URL;
     env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR = "3";
@@ -141,18 +134,6 @@ export function agentEnv(
   } else if (base.ANTHROPIC_BASE_URL && grant) {
     env.ANTHROPIC_API_KEY = grant;
     env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
-  }
-  const cfg = (buildEnv && base[buildEnv]) || base.HOTFIX_BUILD_ENV;
-  if (cfg) {
-    const pairs: [string, string][] = cfg.trim().startsWith("{")
-      ? Object.entries(JSON.parse(cfg) as Record<string, string>)
-      : cfg.split("\n").flatMap((l) => {
-          const m = l.match(/^\s*([A-Z0-9_]+)\s*=\s*"?([^"]*)"?\s*$/);
-          return m ? [[m[1], m[2]] as [string, string]] : [];
-        });
-    // Public build config only. Anyone with write can change the variable, and this env is Claude
-    // Code's own, so a proxy, a CA or a preload in it would reach the model calls.
-    for (const [k, v] of pairs) if (/^(NEXT_PUBLIC|VITE|PUBLIC)_[A-Z0-9_]+$/.test(k)) env[k] = v;
   }
   return env;
 }
@@ -209,7 +190,6 @@ export async function runAgent(o: {
   transcript: string;
   maxTurns?: number;
   timeoutMs?: number;
-  buildEnv?: string;
   iphone?: boolean;
 }): Promise<AgentRun> {
   const fd3 = process.env.HOTFIX_AUTH === "subscription" ? tokenPipe() : undefined;
@@ -252,7 +232,7 @@ export async function runAgent(o: {
     raw = await runClaude(args, o.prompt, {
       cwd: o.cwd,
       timeoutMs: o.timeoutMs ?? 40 * 60_000,
-      env: agentEnv(process.env, undefined, o.buildEnv),
+      env: agentEnv(process.env),
       fd3,
     });
   } catch (e) {

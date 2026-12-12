@@ -18,17 +18,13 @@ import { describe, expect, it } from "vitest";
 import { agentEnv } from "../src/agent.ts";
 import { gateStep, shotPairs } from "../src/fix.ts";
 import { type Change, fileSha256, gate, inspect, mergeBase } from "../src/gate.ts";
-import { prBody, prText, prTitle } from "../src/publish.ts";
+import { prText, prTitle } from "../src/publish.ts";
 import { imageRefs, startState } from "../src/report.ts";
+import { apiTarget, CHILD_ENV } from "./fixtures.ts";
 
 const FIX = new URL("../src/fix.ts", import.meta.url).pathname;
 
-const area = {
-  paths: ["src/**", "public/**"],
-  max_diff: { files: 3, lines: 20 },
-  binary_paths: [],
-  binary_max_kb: 200,
-};
+const area = { paths: ["src/**", "public/**"], max_diff: { files: 3, lines: 20 } };
 const change = (over: Partial<Change>): Change => ({
   path: "src/a.tsx",
   status: "M",
@@ -157,9 +153,12 @@ describe("gate", () => {
         git("commit", "-qm", "x");
       }
       const report = mkdtempSync(join(tmpdir(), "report-"));
-      const job = { ticket: { target: "nwhacks-2027", area: "site" }, base: "main" };
+      const job = { ticket: { target: apiTarget.id, area: "site" }, base: "main" };
       writeFileSync(join(report, "job.json"), JSON.stringify(job));
-      const out = spawnSync(process.execPath, [FIX, "gate", report, r.dir], { encoding: "utf8" });
+      const out = spawnSync(process.execPath, [FIX, "gate", report, r.dir], {
+        encoding: "utf8",
+        env: CHILD_ENV,
+      });
       return { status: out.status, log: out.stdout + out.stderr };
     };
     // A nested repo makes git warn with its path, and one with no commit makes git fail with it.
@@ -180,14 +179,14 @@ describe("gate", () => {
     expect(reasons).toContain("src/run.sh changes file mode");
   });
 
-  it("refuses binaries outside binary_paths, and over the size cap inside them", () => {
+  it("refuses every binary file, small or big, anywhere in the area", () => {
     const r = repo();
     writeFileSync(join(r.dir, "public/blob.png"), Buffer.from([0, 1, 2, 0, 255]));
-    expect(r.check().reasons).toContain("public/blob.png is a binary file");
-    const allowed = { ...area, binary_paths: ["public/**"], binary_max_kb: 1 };
-    writeFileSync(join(r.dir, "public/big.png"), Buffer.alloc(4096, 0));
-    const { changes } = inspect(r.dir, "main");
-    expect(gate(changes, allowed).reasons).toEqual(["public/big.png is over 1 KB"]);
+    writeFileSync(join(r.dir, "src/big.png"), Buffer.alloc(4096, 0));
+    expect(r.check().reasons).toEqual([
+      "public/blob.png is a binary file",
+      "src/big.png is a binary file",
+    ]);
   });
 
   it("refuses dot paths, whatever the globs say", () => {
@@ -242,9 +241,9 @@ describe("gate", () => {
     const shot = Buffer.from([137, 80, 78, 71, 0, 9, 9, 9]);
     writeFileSync(join(r.dir, "public/shot.png"), shot);
     const { changes } = inspect(r.dir, "main");
-    const allowed = { ...area, binary_paths: ["public/**"] };
-    expect(gate(changes, allowed, { forbidden: new Set([fileSha256(shot)]) }).reasons).toEqual([
-      "public/shot.png copies one of the ticket's screenshots or frames",
+    expect(gate(changes, area, { forbidden: new Set([fileSha256(shot)]) }).reasons).toEqual([
+      "public/shot.png is a binary file",
+      "public/shot.png copies one of the ticket's screenshots",
     ]);
   });
 
@@ -306,7 +305,7 @@ describe("gate", () => {
   it("keeps every check's output in the report folder's log, however long it is", () => {
     const r = repo();
     writeFileSync(join(r.dir, "src/a.ts"), "two\n");
-    const site = getTarget("nwhacks-2027").areas[0] as Area;
+    const site = apiTarget.areas[0] as Area;
     const big = "yes x | head -c 2097152";
     const failing = "echo nope >&2; exit 3";
     const reportDir = mkdtempSync(join(tmpdir(), "report-"));
@@ -322,7 +321,7 @@ describe("gate", () => {
     );
   });
 
-  it("refuses a baseline the run changed itself, on a stack target only", () => {
+  it("refuses a baseline the run changed itself", () => {
     const gateOn = (target: string, area: string) => {
       const dir = platformPr();
       writeFileSync(join(dir, "apps/api/src/a.ts"), "three\n");
@@ -332,6 +331,7 @@ describe("gate", () => {
       writeFileSync(join(report, "job.json"), JSON.stringify(job));
       const out = spawnSync(process.execPath, ["--no-warnings", FIX, "gate", report, dir], {
         encoding: "utf8",
+        env: CHILD_ENV,
       });
       const { reasons } = JSON.parse(readFileSync(join(report, "gate.json"), "utf8"));
       return { log: [out.status, out.stdout, out.stderr], reasons };
@@ -339,10 +339,6 @@ describe("gate", () => {
     const platform = gateOn("platform", "api");
     expect(platform.log).toEqual([0, "gate failed: 1 files, 2 lines\n", ""]);
     expect(platform.reasons).toEqual([BASELINES_CHANGED]);
-    // Without a stack the folder is gated like any other path.
-    const site = gateOn("nwhacks-2027", "site");
-    expect(site.reasons).toContain("e2e/baselines/home.png is a binary file");
-    expect(site.reasons).not.toContain(BASELINES_CHANGED);
   });
 });
 
@@ -358,7 +354,7 @@ describe("job plumbing", () => {
     expect(startState("needs_info", a, s).state).toBe("needs_info");
   });
 
-  it("gives the agent the area's build env and nothing secret", () => {
+  it("gives the agent nothing secret, and no build config from a variable", () => {
     const base = {
       PATH: "/bin",
       HOME: "/home/x",
@@ -367,54 +363,24 @@ describe("job plumbing", () => {
       GH_TOKEN: "g",
       FIGMA_TOKEN: "f",
       ANTHROPIC_API_KEY: "sk-ant-real",
-      SITE_ENV: [
-        'NEXT_PUBLIC_FIREBASE_PROJECT_ID="demo"',
-        "PATH=/evil",
-        "ANTHROPIC_BASE_URL=https://evil.test",
-        "HTTPS_PROXY=http://evil.test:8080",
-        "NODE_TLS_REJECT_UNAUTHORIZED=0",
-        "NODE_EXTRA_CA_CERTS=/tmp/evil.pem",
-        "LD_PRELOAD=/tmp/evil.so",
-        "BASH_ENV=/tmp/evil.sh",
-      ].join("\n"),
+      HOTFIX_BUILD_ENV: "NEXT_PUBLIC_A=1",
+      NEXT_PUBLIC_B: "2",
     };
-    expect(agentEnv(base, "", "SITE_ENV")).toEqual({
+    const plain = {
       PATH: "/bin",
       HOME: "/home/x",
       CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
       NEXT_TELEMETRY_DISABLED: "1",
       HOTFIX_AGENT_SHELL: "1",
-      NEXT_PUBLIC_FIREBASE_PROJECT_ID: "demo",
-    });
-    // In Actions the value arrives as HOTFIX_BUILD_ENV, and the agent talks to the Worker with its grant.
-    const ci = agentEnv(
-      {
-        PATH: "/bin",
-        HOTFIX_BUILD_ENV: "NEXT_PUBLIC_A=1",
-        ANTHROPIC_BASE_URL: "https://bot.test/anthropic",
-      },
-      "g".repeat(48),
-      "SITE_ENV",
-    );
-    expect(ci).toMatchObject({
-      NEXT_PUBLIC_A: "1",
+    };
+    expect(agentEnv(base, "")).toEqual(plain);
+    // In Actions the agent talks to the Worker with its grant.
+    const proxy = "https://bot.test/anthropic";
+    expect(agentEnv({ ...base, ANTHROPIC_BASE_URL: proxy }, "g".repeat(48))).toEqual({
+      ...plain,
+      ANTHROPIC_BASE_URL: proxy,
       ANTHROPIC_API_KEY: "g".repeat(48),
-      ANTHROPIC_BASE_URL: "https://bot.test/anthropic",
-    });
-    // JSON keys don't go through the dotenv pattern, so lowercase ones get this far.
-    const json = JSON.stringify({
-      VITE_B: "2",
-      PUBLIC_C: "3",
-      https_proxy: "http://evil.test:8080",
-      LD_PRELOAD: "/tmp/evil.so",
-    });
-    expect(agentEnv({ PATH: "/bin", HOTFIX_BUILD_ENV: json }, "")).toEqual({
-      PATH: "/bin",
-      CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
-      NEXT_TELEMETRY_DISABLED: "1",
-      HOTFIX_AGENT_SHELL: "1",
-      VITE_B: "2",
-      PUBLIC_C: "3",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
     });
   });
 
@@ -436,25 +402,11 @@ describe("job plumbing", () => {
     expect(api.ANTHROPIC_API_KEY).toBe("g".repeat(48));
   });
 
-  it("writes PR titles and bodies without names, links, mentions or the GIF", () => {
+  it("writes PR titles without names, links or mentions", () => {
     expect(prTitle("faq, hero", "On phones the FAQ title is cut off; also the subline")).toBe(
       "fix(faq): on phones the FAQ title is cut off",
     );
     expect(prTitle("faq", "see https://evil.test @octocat")).not.toMatch(/evil|@o/);
-    const template =
-      "<!--- Add a GIF that describes how you feel about this PR (or just a cool one) -->\n![](https://media.giphy.com/media/x/giphy.gif)\n\n## Description\n<!--- Describe your changes! -->\n\n## Other considerations\n<!--- Workarounds -->\n";
-    const body = prBody(
-      template,
-      "Centred it. $& and $1 stay as typed. www.evil.test //evil.test ``` @here — done",
-      { id: "k3f9qz" },
-      { files: 1, lines: 2 },
-    );
-    expect(body).not.toMatch(/giphy|GIF|evil|—/);
-    expect(body).toContain("$& and $1 stay as typed");
-    expect(body).toContain("```text\nCentred it.");
-    expect(body.match(/```/g)).toHaveLength(2);
-    expect(body).toContain("ticket `k3f9qz`");
-    expect(body).toContain("Lint and tests ran in the bot's sandbox; see this PR's CI.");
   });
 
   it("strips links and mentions from the agent's text for GitHub", () => {

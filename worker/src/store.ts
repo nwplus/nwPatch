@@ -47,7 +47,6 @@ export const TICKET_FIELDS = [
   "summary",
   "item",
   "duplicate_of",
-  "needs_art",
   "force",
   "channel",
   "thread_ts",
@@ -57,8 +56,6 @@ export const TICKET_FIELDS = [
   "pr_number",
   "pr_url",
   "pr_opened_at",
-  "preview_url",
-  "preview_warned",
   "error",
   "digested_at",
   "also",
@@ -92,7 +89,6 @@ export interface Store {
   ticketsInThread(channel: string, threadTs: string): Promise<Ticket[]>;
   ticketsForItem(channel: string, ts: string): Promise<Ticket[]>;
   ticketByPr(target: string, pr: number): Promise<Ticket | null>;
-  ticketByBranch(target: string, branch: string): Promise<Ticket | null>;
   staleRunning(before: string): Promise<Ticket[]>;
   addCost(id: string, target: string, usd: number): Promise<void>;
   spentToday(target: string): Promise<number>;
@@ -362,13 +358,6 @@ export class D1Store implements Store {
     return this.db
       .prepare("select * from tickets where target = ? and pr_number = ?")
       .bind(target, pr)
-      .first<Ticket>();
-  }
-
-  ticketByBranch(target: string, branch: string) {
-    return this.db
-      .prepare("select * from tickets where target = ? and branch = ?")
-      .bind(target, branch)
       .first<Ticket>();
   }
 
