@@ -170,6 +170,25 @@ jobs:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
         run: node jobs/src/fix.ts prepare "$TICKET_ID" $FOLLOWUP_TS
+      # A private target's fix job clones with this, taken once from the Worker. It isn't revoked
+      # here, since the fix job revokes it after its clone.
+      - name: Read token
+        id: read
+        if: steps.prepare.outputs.private == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.HOTFIX_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOTFIX_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.prepare.outputs.repo_name }}
+          permission-contents: read
+          skip-token-revoke: true
+      - name: Hand the read token to the Worker
+        if: steps.prepare.outputs.private == 'true'
+        env:
+          READ_TOKEN: ${{ steps.read.outputs.token }}
+          HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
+        run: node jobs/src/fix.ts read-token "$TICKET_ID"
 
   # The agent's VM. It runs the agent and the target's build, and any step with sudo can read
   # every secret the job references from the runner's memory, so this job references none.
@@ -204,7 +223,7 @@ jobs:
       # First, before anything runs target code: this run's one grant goes to this ticket.
       - name: Grant and inputs
         run: node jobs/src/fix.ts fetch "$TICKET_ID" "$REPORT"
-      # Public target repos need no token to read; private ones need actions-private (not built).
+      # Public target repos need no token to read. Private ones run on a plan, where fetch clones them.
       - name: Check out the target
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -274,8 +293,9 @@ jobs:
           npm install -g "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION" "pnpm@11.28.11" > /dev/null
           chmod o+x "$HOME" "$HOME/work" "$GITHUB_WORKSPACE/.."
       - name: Grant and inputs
-        run: node jobs/src/fix.ts fetch "$TICKET_ID" "$REPORT"
+        run: node jobs/src/fix.ts fetch "$TICKET_ID" "$REPORT" "$GITHUB_WORKSPACE/target"
       - name: Check out the target
+        if: needs.prepare.outputs.private != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ needs.prepare.outputs.repo }}
@@ -284,6 +304,7 @@ jobs:
           fetch-depth: 50
           persist-credentials: false
       - name: Fetch the base for the diff
+        if: needs.prepare.outputs.private != 'true'
         env:
           BASE: ${{ needs.prepare.outputs.base }}
         run: git -C target fetch --depth=50 origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"

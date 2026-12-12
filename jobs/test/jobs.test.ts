@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { usageLimit } from "../src/agent.ts";
 import { cleanup, leftovers } from "../src/cleanup.ts";
 import { recheck } from "../src/design-check.ts";
-import { mergeForRedo, prepare } from "../src/fix.ts";
+import { handOverReadToken, mergeForRedo, prepare } from "../src/fix.ts";
 import { load } from "../src/load.ts";
 import { ask } from "../src/model.ts";
 import { openPr } from "../src/open.ts";
@@ -741,6 +741,26 @@ describe("prepare on a private target", () => {
     delete process.env.GITHUB_RUN_ID;
     expect(r?.private).toBe(true);
   });
+
+  // api() reads a 404 as nothing there, which here would mean the token went nowhere.
+  it("hands the read token to the Worker, and stops with a fixed line unless it's stored", async () => {
+    const token = `ghs_${"a".repeat(36)}`;
+    let status = 204;
+    on("PUT", /\/api\/tickets\/abc123\/read-token$/, () =>
+      status === 204 ? new Response(null, { status }) : new Response(`no ${token}`, { status }),
+    );
+    await handOverReadToken("abc123", token);
+    const put = sent("PUT", /read-token$/).map((c) => [c.headers.get("authorization"), c.body]);
+    expect(put).toEqual([["Bearer api", { token }]]);
+    for (const code of [400, 404, 409]) {
+      status = code;
+      const error = await handOverReadToken("abc123", token).then(
+        () => null,
+        (e: Error) => e,
+      );
+      expect(error?.message).toBe(`the Worker didn't take the read token (${code})`);
+    }
+  });
 });
 
 describe("publish", () => {
@@ -1421,7 +1441,8 @@ describe("push to the PR", () => {
 });
 
 describe("redo", () => {
-  it("merges the PR's branch into the latest base, leaving only the real conflicts", () => {
+  // The PR's branch and a base that moved on since, behind a bare remote, and a clone of the base.
+  function conflicted() {
     const d = mkdtempSync(join(tmpdir(), "redo-"));
     const git = (cwd: string, ...a: string[]) =>
       execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], {
@@ -1447,7 +1468,11 @@ describe("redo", () => {
     git(seed, "push", "-q", remote, "nwhacks2027_dev", "hotfix/x-abc123");
     const co = join(d, "checkout");
     git(d, "clone", "-q", "-b", "nwhacks2027_dev", remote, co);
+    return { co, git };
+  }
 
+  it("merges the PR's branch into the latest base, leaving only the real conflicts", () => {
+    const { co, git } = conflicted();
     expect(mergeForRedo(co, "hotfix/x-abc123", "nwhacks2027_dev")).toEqual(["src/a.ts"]);
     const a = readFileSync(join(co, "src/a.ts"), "utf8");
     expect(a).toContain("<<<<<<< HEAD");
@@ -1456,6 +1481,13 @@ describe("redo", () => {
     // The fix's other change came over without a conflict, and nothing got committed.
     expect(readFileSync(join(co, "src/b.ts"), "utf8")).toBe("b, fixed\n");
     expect(git(co, "rev-parse", "HEAD")).toBe(git(co, "rev-parse", "origin/nwhacks2027_dev"));
+  });
+
+  // A private target's clone already has both refs, and its token is revoked by then.
+  it("merges what the checkout already has, with no fetch, when asked to", () => {
+    const { co, git } = conflicted();
+    git(co, "remote", "set-url", "origin", join(co, "missing"));
+    expect(mergeForRedo(co, "hotfix/x-abc123", "nwhacks2027_dev", false)).toEqual(["src/a.ts"]);
   });
 });
 

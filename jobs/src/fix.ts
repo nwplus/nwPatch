@@ -20,6 +20,7 @@ import { getTarget } from "@nwplus/hotfix-targets/load";
 import { planButton, slackDecode } from "@nwplus/hotfix-targets/shared";
 import { assertRunner } from "./adapters.ts";
 import { runAgent, transcriptPath } from "./agent.ts";
+import { clonePrivate, revokeToken } from "./checkout.ts";
 import { readPng } from "./frame.ts";
 import { cutBand, deviceBucket, fileUrl, loadPack, pickFrame } from "./frames.ts";
 import { fileSha256, gate, inspect, mergeBase, runChecks } from "./gate.ts";
@@ -441,14 +442,30 @@ async function prepareRun(
   return { ...inputs, plan_owner: planOwner };
 }
 
+// prepare's read token for a private target, for the fix job to take once. Not through api(),
+// which reads a 404 as nothing there: here that would mean the token went nowhere.
+export async function handOverReadToken(ticketId: string, token: string) {
+  const res = await fetch(`${need("WORKER_URL")}/api/tickets/${ticketId}/read-token`, {
+    method: "PUT",
+    headers: {
+      authorization: `Bearer ${need("HOTFIX_API_SECRET")}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ token }),
+  });
+  if (res.status !== 204) throw new Error(`the Worker didn't take the read token (${res.status})`);
+}
+
 // A redo's starting point: the PR's branch merged into the latest base, uncommitted, with conflict
-// markers left for the agent. Returns the files that conflict.
-export function mergeForRedo(cwd: string, branch: string, base: string) {
-  const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" });
+// markers left for the agent. Returns the files that conflict. A private target's clone already
+// has both sides, and its token is revoked by now, so that one skips the fetch.
+export function mergeForRedo(cwd: string, branch: string, base: string, fetch = true) {
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" });
   const ref = `refs/remotes/origin/${branch}`;
   // Both sides as deep, so the merge finds where the branch left the base (deepened from there).
   const refs = [`+refs/heads/${branch}:${ref}`, `+refs/heads/${base}:refs/remotes/origin/${base}`];
-  git("fetch", "--quiet", "--no-tags", "--depth=200", "origin", ...refs);
+  if (fetch) git("fetch", "--quiet", "--no-tags", "--depth=200", "origin", ...refs);
   mergeBase(cwd, ref);
   const unmerged = () => git("diff", "--name-only", "--diff-filter=U").split("\n").filter(Boolean);
   try {
@@ -474,8 +491,9 @@ const grantFile = () => join(need("RUNNER_TEMP"), "hotfix-grant");
 const grantAuth = () => ({ authorization: `Bearer ${readFileSync(grantFile(), "utf8").trim()}` });
 
 // The fix job, which holds no secrets: trade the run's OIDC token for this ticket's grant, then
-// pull the inputs and files through the Worker and cut the frame's band locally.
-async function fetchInputs(ticketId: string, dir: string) {
+// pull the inputs and files through the Worker and cut the frame's band locally. A private target
+// is cloned here too, with a read token taken once from the Worker and revoked straight after.
+export async function fetchInputs(ticketId: string, dir: string, checkout?: string) {
   const worker = need("WORKER_URL");
   const oidc = await fetch(`${need("ACTIONS_ID_TOKEN_REQUEST_URL")}&audience=hotfix-bot`, {
     headers: { authorization: `Bearer ${need("ACTIONS_ID_TOKEN_REQUEST_TOKEN")}` },
@@ -494,6 +512,24 @@ async function fetchInputs(ticketId: string, dir: string) {
   const { inputs } = (await (
     await fetch(`${worker}/grant/inputs`, { headers: grantAuth() })
   ).json()) as { inputs: Inputs };
+  if (inputs.private) {
+    if (!checkout) throw new Error("the private checkout needs a folder");
+    const res = await fetch(`${worker}/grant/read-token`, { headers: grantAuth() });
+    if (!res.ok) throw new Error("no read token");
+    const { token } = (await res.json()) as { token: string };
+    try {
+      clonePrivate({
+        remote: `https://github.com/${inputs.repo}.git`,
+        ref: inputs.mode === "followup" ? inputs.branch : inputs.base,
+        base: inputs.base,
+        branch: inputs.mode === "redo" ? inputs.branch : undefined,
+        dir: checkout,
+        token,
+      });
+    } finally {
+      await revokeToken(token);
+    }
+  }
   mkdirSync(join(dir, "images"), { recursive: true });
   const paths: string[] = [];
   for (const [n, f] of inputs.files.entries()) {
@@ -609,7 +645,7 @@ export function fixResult(dir: string) {
 }
 
 if (import.meta.main) {
-  const [cmd, a, b] = process.argv.slice(2);
+  const [cmd, a, b, c] = process.argv.slice(2);
   if (cmd === "prepare" && a) {
     const auth = process.env.HOTFIX_AUTH === "subscription" ? "subscription" : "api";
     const inputs = await prepare(a, b, auth, process.env.HOTFIX_REDO === "true");
@@ -629,11 +665,14 @@ if (import.meta.main) {
       if (inputs.plan_owner && PLAN_OWNER_ID.test(inputs.plan_owner))
         output("plan_owner", inputs.plan_owner);
     }
+  } else if (cmd === "read-token" && a) {
+    await handOverReadToken(a, need("READ_TOKEN"));
+    console.log("read token handed over");
   } else if (cmd === "fetch" && a && b) {
-    const job = await fetchInputs(a, b);
-    console.log(
-      `fetched ${job.images.length} images${job.frame ? ` and the ${job.frame.label} frame` : ""}`,
-    );
+    const job = await fetchInputs(a, b, c);
+    const frame = job.frame ? ` and the ${job.frame.label} frame` : "";
+    const cloned = getTarget(job.ticket.target).private ? ", and cloned the target" : "";
+    console.log(`fetched ${job.images.length} images${frame}${cloned}`);
   } else if (
     ["agent", "gate", "send", "install"].includes(cmd ?? "") &&
     a &&
@@ -653,29 +692,41 @@ if (import.meta.main) {
     if (cmd === "install") {
       // Before the agent, outside Claude Code's sandbox: in there the agent's home is read-only,
       // so pnpm can't make its store or fetch the version the target pins. A failed install
-      // still lets the agent run and say so.
+      // still lets the agent run and say so. Its output stays in the report folder, and only a
+      // public target's tail makes it into this public log.
+      const log = join(dir, "install.log");
+      const fd = openSync(log, "w");
       try {
         execFileSync("sh", ["-c", area.build.install], {
           cwd: b as string,
-          stdio: "pipe",
+          stdio: ["ignore", fd, fd],
           timeout: 15 * 60_000,
-          maxBuffer: 64 * 1024 * 1024,
         });
         console.log("installed");
-      } catch (e) {
-        const { stdout = "", stderr = "" } = e as { stdout?: Buffer; stderr?: Buffer };
-        console.log(`install failed: ${`${stdout}${stderr}`.slice(-400)}`);
+      } catch {
+        const tail = target.private ? "" : `: ${String(readPlain(log) ?? "").slice(-400)}`;
+        console.log(`install failed${tail}`);
+      } finally {
+        closeSync(fd);
       }
     } else if (cmd === "agent") {
       const cwd = b as string;
-      const followup =
-        job.mode === "followup"
-          ? { thread: job.thread, diff: inspect(cwd, mergeBase(cwd, `origin/${job.base}`)).patch }
-          : undefined;
-      const redo =
-        job.mode === "redo"
-          ? { base: job.base, conflicts: mergeForRedo(cwd, job.branch, job.base) }
-          : undefined;
+      let followup: Followup | undefined;
+      let redo: Redo | undefined;
+      // A fixed line, since git's error names the repo and its refs and this log is public.
+      // Past the clone's depth the merge base needs a deeper fetch, which a revoked token can't do.
+      try {
+        if (job.mode === "followup") {
+          const diff = inspect(cwd, mergeBase(cwd, `origin/${job.base}`)).patch;
+          followup = { thread: job.thread, diff };
+        } else if (job.mode === "redo") {
+          const conflicts = mergeForRedo(cwd, job.branch, job.base, !target.private);
+          redo = { base: job.base, conflicts };
+        }
+      } catch {
+        console.error("couldn't find where the branch left its base");
+        process.exit(1);
+      }
       const run = await runAgentStep({
         target,
         area,
@@ -727,7 +778,7 @@ if (import.meta.main) {
     }
   } else {
     console.error(
-      "usage: fix.ts prepare <ticket> [followup ts] | fetch <ticket> <dir> | agent <dir> <checkout> | gate <dir> <checkout> | send <dir>",
+      "usage: fix.ts prepare <ticket> [followup ts] | read-token <ticket> | fetch <ticket> <dir> [checkout] | agent <dir> <checkout> | gate <dir> <checkout> | send <dir>",
     );
     process.exit(1);
   }

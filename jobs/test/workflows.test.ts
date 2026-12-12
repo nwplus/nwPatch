@@ -211,6 +211,76 @@ describe("workflow secrets", () => {
     expect(Object.keys(outputs)).toEqual(expect.arrayContaining(["private", "stack"]));
   });
 
+  // prepare runs no target code, so it mints the private target's read token and leaves it with
+  // the Worker. The fix job takes it once, clones, and revokes it.
+  it("mints a read-only token for a private target in prepare and hands it over in env", () => {
+    const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
+    type Step = {
+      name?: string;
+      id?: string;
+      if?: string;
+      uses?: string;
+      with?: Record<string, unknown>;
+      env?: Record<string, string>;
+      run?: string;
+    };
+    const steps = ticket.jobs.prepare?.steps as Step[];
+    const read = steps.findIndex((s) => s.name === "Read token");
+    const step = steps[read];
+    const pin = ((ticket.jobs.publish?.steps ?? []) as Step[]).find((s) => s.id === "app")?.uses;
+    expect(step?.uses).toBe(pin);
+    expect(step?.id).toBe("read");
+    expect(step?.if).toBe("steps.prepare.outputs.private == 'true'");
+    expect(Object.keys(step?.with ?? {}).filter((k) => k.startsWith("permission-"))).toEqual([
+      "permission-contents",
+    ]);
+    expect(step?.with).toMatchObject({
+      "permission-contents": "read",
+      "skip-token-revoke": true,
+      repositories: expr("steps.prepare.outputs.repo_name"),
+    });
+    expect(read).toBeGreaterThan(steps.findIndex((s) => s.id === "prepare"));
+    const handOff = steps[read + 1];
+    expect(handOff?.run).toBe('node jobs/src/fix.ts read-token "$TICKET_ID"');
+    expect(handOff?.env).toMatchObject({ READ_TOKEN: expr("steps.read.outputs.token") });
+    // Never in a command line or a job output, both of which other people can see.
+    expect(JSON.stringify([steps.map((s) => s.run), ticket.jobs.prepare?.outputs])).not.toContain(
+      "steps.read",
+    );
+  });
+
+  it("clones a private target in fetch, not with a checkout step", () => {
+    const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
+    const steps = ticket.jobs[PLAN_JOB]?.steps as {
+      name?: string;
+      if?: string;
+      uses?: string;
+      with?: Record<string, unknown>;
+      run?: string;
+    }[];
+    const target = steps.find((s) => s.uses?.startsWith("actions/checkout") && s.with?.repository);
+    const base = steps.find((s) => s.name === "Fetch the base for the diff");
+    for (const s of [target, base]) expect(s?.if).toBe("needs.prepare.outputs.private != 'true'");
+    expect(target?.with).not.toHaveProperty("token");
+    expect(steps.find((s) => s.name === "Grant and inputs")?.run).toBe(
+      'node jobs/src/fix.ts fetch "$TICKET_ID" "$REPORT" "$GITHUB_WORKSPACE/target"',
+    );
+  });
+
+  it("never gives the fix jobs the App's key or the read token", () => {
+    const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
+    const holders = (wf: Workflow) =>
+      ["fix", PLAN_JOB].filter((j) =>
+        /HOTFIX_APP_PRIVATE_KEY|READ_TOKEN/.test(JSON.stringify(wf.jobs[j])),
+      );
+    expect(holders(ticket)).toEqual([]);
+    const planted = structuredClone(ticket);
+    (planted.jobs[PLAN_JOB]?.steps as { env?: object }[])[0] = {
+      env: { READ_TOKEN: expr("steps.read.outputs.token") },
+    };
+    expect(holders(planted)).toEqual([PLAN_JOB]);
+  });
+
   // GitHub keeps its own value for these whatever a workflow's env says (GITHUB_TOKEN is just a
   // name), so the plan job's agent user once looked for the grant in the runner's temp folder.
   it("sets none of GitHub's own RUNNER_ or GITHUB_ variables in an env", () => {
