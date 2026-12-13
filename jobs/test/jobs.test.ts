@@ -10,6 +10,7 @@ import { usageLimit } from "../src/agent.ts";
 import { gitAuthEnv } from "../src/checkout.ts";
 import { cleanup, leftovers } from "../src/cleanup.ts";
 import { handOverReadToken, mergeForRedo, prepare } from "../src/fix.ts";
+import { leadsOf } from "../src/lib.ts";
 import { load } from "../src/load.ts";
 import { ask } from "../src/model.ts";
 import { addBaselines, identity, PREVIEW_OFF, publish, resetText } from "../src/publish.ts";
@@ -1703,6 +1704,20 @@ describe("load", () => {
       ["abc123", true],
       ["def456", false],
     ]);
+  });
+});
+
+describe("leadsOf", () => {
+  it("takes the Worker's leads for a target with a lead group, and just the list if it can't say", async () => {
+    const t = { ...apiTarget, slack: { ...apiTarget.slack, lead_group: "dev" } };
+    on("GET", /\/api\/leads\/api-site$/, () => [...apiTarget.slack.leads, "U0DEV00001"]);
+    expect(await leadsOf(t)).toEqual([...apiTarget.slack.leads, "U0DEV00001"]);
+    // Unmocked, the Worker answers 500.
+    routes = [];
+    expect(await leadsOf(t)).toEqual(apiTarget.slack.leads);
+    // No group, no call.
+    expect(await leadsOf(apiTarget)).toEqual(apiTarget.slack.leads);
+    expect(sent("GET", /\/api\/leads\//)).toHaveLength(2);
   });
 });
 

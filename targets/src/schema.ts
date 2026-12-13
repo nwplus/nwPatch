@@ -87,7 +87,15 @@ export const targetSchema = z.strictObject({
   // Private targets run only on a lead's own plan press, never the API path.
   private: z.boolean().default(false),
   stack,
-  slack: z.strictObject({ channels: z.array(slackId).min(1), leads: z.array(slackId) }),
+  slack: z.strictObject({
+    channels: z.array(slackId).min(1),
+    leads: z.array(slackId),
+    // A Slack user group's handle (dev for @dev). Everyone in it leads too, on top of leads.
+    lead_group: z
+      .string()
+      .regex(/^[a-z0-9._-]{1,21}$/)
+      .optional(),
+  }),
   budgets: z.strictObject({
     per_job_usd: z.number().positive(),
     per_day_usd: z.number().positive(),

@@ -1,7 +1,7 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import shipped from "../gen/targets.gen.json";
-import { createApp, drainQueue, loadPlanOwners, tick } from "../src/app.ts";
+import { createApp, drainQueue, loadPlanOwners, tick, withGroupLeads } from "../src/app.ts";
 import { BASELINE_TTL_S, baselineKey } from "../src/blobs.ts";
 import { daily, digestText } from "../src/digest.ts";
 import { GRANT_MS, sha256 } from "../src/grants.ts";
@@ -117,6 +117,20 @@ describe("entry file plan owners", () => {
     const res = await worker.fetch(api("/plans"), env as never, ctx);
     await waitOnExecutionContext(ctx);
     expect(((await res.json()) as { owners: string[] }).owners).toEqual([lead]);
+  });
+
+  it("counts the saved members of a shipped target's lead group as its leads", async () => {
+    const t = shipped.find((x) => x.phase !== "frozen" && x.slack.lead_group);
+    if (!t?.slack.lead_group) throw new Error("fixture needs a lead group");
+    const saved = { at: new Date().toISOString(), users: ["U0GROUP001"] };
+    await store().setSetting(`lead_group:${t.slack.lead_group}`, JSON.stringify(saved));
+    await store().addPlanOwner("U0GROUP001", "2026-12-13T00:00:00Z");
+    const ctx = createExecutionContext();
+    const plans = await worker.fetch(api("/plans"), env as never, ctx);
+    const leads = await worker.fetch(api(`/leads/${t.id}`), env as never, ctx);
+    await waitOnExecutionContext(ctx);
+    expect(((await plans.json()) as { owners: string[] }).owners).toEqual(["U0GROUP001"]);
+    expect(await leads.json()).toEqual([...t.slack.leads, "U0GROUP001"]);
   });
 });
 
@@ -1185,6 +1199,48 @@ describe("fixes off (risk never)", () => {
 });
 
 describe("queue and cron", () => {
+  it("reads the lead group once a week, keeps the copy if Slack says no, and drops leavers", async () => {
+    const s = store();
+    const { deps } = makeDeps(s);
+    const grouped = { ...target, slack: { ...target.slack, lead_group: "dev" } };
+    deps.targets = [grouped];
+    let groups: unknown = [
+      { handle: "dev", users: [MEMBER] },
+      { handle: "design", users: [DESIGNER] },
+    ];
+    let asked = 0;
+    const slack = deps.slack;
+    deps.slack = {
+      call: async (method, args) => {
+        if (method !== "usergroups.list") return slack.call(method, args);
+        asked++;
+        if (groups instanceof Error) throw groups;
+        return { usergroups: groups } as never;
+      },
+    };
+    const leads = async () => (await withGroupLeads(s, [grouped]))[0]?.slack.leads;
+    const day = (n: number) => new Date(Date.now() + n * 86_400_000);
+    expect(await leads()).toEqual([LEAD]);
+    // Nothing saved yet, so the first tick reads it.
+    await tick(deps, day(0));
+    expect(await leads()).toEqual([LEAD, MEMBER]);
+    groups = [{ handle: "dev", users: [] }];
+    await tick(deps, day(6));
+    expect(asked).toBe(1);
+    expect(await leads()).toEqual([LEAD, MEMBER]);
+    // Due, but Slack says no (before the app is reinstalled with usergroups:read).
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    groups = new Error("slack usergroups.list: missing_scope");
+    await tick(deps, day(7));
+    expect(quiet).toHaveBeenCalledWith("lead groups:", "slack usergroups.list: missing_scope");
+    quiet.mockRestore();
+    expect(await leads()).toEqual([LEAD, MEMBER]);
+    groups = [{ handle: "dev", users: [] }];
+    await tick(deps, day(7));
+    expect(asked).toBe(3);
+    expect(await leads()).toEqual([LEAD]);
+  });
+
   it("starts the watcher every tick while a fix is out, and not otherwise", async () => {
     const s = store();
     const { deps, dispatched } = makeDeps(s);

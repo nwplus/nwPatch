@@ -22,6 +22,15 @@ What the sandbox does and doesn't stop: the agent can't read the token at all, b
 
 GitHub turns off scheduled workflows after 60 days without repo activity. At each launch, open Actions, `watch`, and enable it if it says it's disabled. The Worker starts the watcher every 5 minutes while a fix is out (and the App's webhooks, once installed), so the cron is only the backstop. To check one ticket by hand: Run workflow with its id.
 
+## Read the lead group again
+
+The Worker reads each target's lead group once a week. To pick up a change sooner, delete its saved copy and the next tick (within 5 minutes) reads the group again:
+
+```sh
+cd worker
+pnpm exec wrangler d1 execute hotfix-bot --remote --command "delete from settings where key = 'lead_group:dev'"
+```
+
 ## The bot's branches
 
 Once a ticket is merged, live or closed, the watch workflow's cleanup job deletes its branch on the target repo. It only deletes a branch whose commits are all the bot's (a merge from the base doesn't count), so a branch someone else committed to stays until they delete it.
@@ -50,7 +59,7 @@ Set `phase: frozen` and redeploy the Worker. Reports get one reply saying the si
 
 ## The Worker's cron
 
-One trigger, every 5 minutes: it fails jobs past their time limit (and revokes their grants), resends triage dispatches that failed, starts queued fixes (3 at a time per target, 10 open branches at most, none while paused or past budget unless forced) and waiting follow-ups, and at 17:00 UTC posts the digest and the plan token reminders. The free plan allows 5 triggers per account; this uses one.
+One trigger, every 5 minutes: it fails jobs past their time limit (and revokes their grants), resends triage dispatches that failed, starts queued fixes (3 at a time per target, 10 open branches at most, none while paused or past budget unless forced) and waiting follow-ups, reads each lead group once a week, and at 17:00 UTC posts the digest and the plan token reminders. The free plan allows 5 triggers per account; this uses one.
 
 ## When something looks stuck
 

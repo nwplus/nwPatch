@@ -7,7 +7,16 @@ branches: { staging: main, prod: prod }
 phase: promote
 slack:
   channels: [C0CRWNBB2M8]
-  leads: [U08QV6CJBGB]   # Mackenzie
+  lead_group: dev   # everyone in @dev leads too, on top of this list
+  leads:
+    - U08QV6FQ75G   # Geoff, dev director
+    - U08QPTCQSFP   # Elaine, design director
+    - U071BC9H3SB   # Shannon
+    - U0B19L17WTF   # Eric Zuo
+    - U02HKJ509NW   # Jae Wu
+    - U07PZ1NB1HC   # Daksh
+    - U0B1S4ZHU0Z   # Leia
+    - U08QV6CJBGB   # Mackenzie
 budgets: { per_job_usd: 3, per_day_usd: 40 }   # unused: private targets run on plans only
 stack:
   postgres:

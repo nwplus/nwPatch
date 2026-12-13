@@ -7,6 +7,7 @@ import {
   readFileSync,
   writeFileSync,
 } from "node:fs";
+import type { Target } from "@nwplus/hotfix-targets";
 import { hasPlanButton, pingOwners } from "@nwplus/hotfix-targets/shared";
 
 export function need(name: string) {
@@ -107,6 +108,14 @@ export async function slack<T = Record<string, unknown>>(
   const json = (await res.json()) as { ok: boolean; error?: string };
   if (!json.ok) throw new Error(`slack ${method}: ${json.error}`);
   return json as T;
+}
+
+// The target's leads plus its Slack lead group, as the Worker last saved it. If the Worker can't
+// say, just the list, so nobody gets a lead's say by accident.
+export async function leadsOf(target: Target) {
+  if (!target.slack.lead_group) return target.slack.leads;
+  const leads = await api<string[] | null>(`/leads/${target.id}`).catch(() => null);
+  return leads ?? target.slack.leads;
 }
 
 export async function slackDownload(url: string) {

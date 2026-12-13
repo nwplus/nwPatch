@@ -83,6 +83,14 @@ describe("targets registry", () => {
     expect(targetSchema.safeParse(t).success).toBe(false);
   });
 
+  it("takes a Slack user group's handle for its leads, not a mention", () => {
+    const t = fixture();
+    t.slack = { channels: ["C0123ABCD"], leads: [], lead_group: "dev" };
+    expect(targetSchema.safeParse(t).success).toBe(true);
+    t.slack = { channels: ["C0123ABCD"], leads: [], lead_group: "@dev" };
+    expect(targetSchema.safeParse(t).success).toBe(false);
+  });
+
   it("keeps strings that end up in URLs and paths plain", () => {
     const bad = [
       { branches: { staging: "a..b", prod: "main" } },

@@ -38,6 +38,7 @@ import {
 } from "./gate.ts";
 import {
   api,
+  leadsOf,
   need,
   output,
   post,
@@ -375,12 +376,9 @@ async function prepareRun(
       ts: ticket.thread_ts,
       limit: 200,
     });
+    const leads = await leadsOf(target);
     for (const m of r.messages) {
-      const author = m.bot_id
-        ? "the bot"
-        : target.slack.leads.includes(m.user ?? "")
-          ? "lead"
-          : "member";
+      const author = m.bot_id ? "the bot" : leads.includes(m.user ?? "") ? "lead" : "member";
       thread.push({ author, text: slackDecode(m.text ?? "") });
       for (const f of m.files ?? []) {
         if (m.bot_id || f.mimetype !== "image/png" || !f.url_private_download) continue;

@@ -29,6 +29,42 @@ import {
   type TicketPatch,
 } from "./store.ts";
 
+// Everyone in a target's Slack lead group leads it too. The group changes about once a year, so the
+// cron reads it once a week, or as soon as there's no saved copy (deleting the copy is how to pick
+// up a change sooner). A press never waits on Slack.
+const leadGroupKey = (handle: string) => `lead_group:${handle}`;
+const LEAD_GROUP_MS = 7 * 86_400_000;
+type SavedGroup = { at: string; users: string[] };
+
+export async function withGroupLeads(store: Store, targets: Target[]) {
+  return Promise.all(
+    targets.map(async (t) => {
+      if (!t.slack.lead_group) return t;
+      const saved = await store.getSetting(leadGroupKey(t.slack.lead_group));
+      const users = saved ? (JSON.parse(saved) as SavedGroup).users : [];
+      return { ...t, slack: { ...t.slack, leads: [...t.slack.leads, ...users] } };
+    }),
+  );
+}
+
+async function refreshLeadGroups(d: Deps, now: Date) {
+  const due: string[] = [];
+  for (const h of new Set(d.targets.flatMap((t) => t.slack.lead_group ?? []))) {
+    const saved = await d.store.getSetting(leadGroupKey(h));
+    const at = saved ? Date.parse((JSON.parse(saved) as SavedGroup).at) : 0;
+    if (now.getTime() - at >= LEAD_GROUP_MS) due.push(h);
+  }
+  if (!due.length) return;
+  const { usergroups = [] } = await d.slack.call<{
+    usergroups?: { handle: string; users?: string[] }[];
+  }>("usergroups.list", { include_users: true });
+  // A group that's gone (renamed or disabled) saves no one.
+  for (const h of due) {
+    const users = usergroups.find((g) => g.handle === h)?.users ?? [];
+    await d.store.setSetting(leadGroupKey(h), JSON.stringify({ at: now.toISOString(), users }));
+  }
+}
+
 // The connected plans of people who still lead a target that isn't frozen.
 export async function loadPlanOwners(store: Store, targets: Target[]) {
   const rows = await store.planOwnerRows();
@@ -898,6 +934,11 @@ async function githubHook(d: Deps, event: string, p: Record<string, unknown>) {
 // Vancouver): the digest and the token reminder.
 export async function tick(d: Deps, now = new Date()) {
   const ago = (ms: number) => new Date(now.getTime() - ms).toISOString();
+  // A Slack error (no usergroups:read until the app is reinstalled) keeps the last saved copy, and
+  // the next tick tries again.
+  await refreshLeadGroups(d, now).catch((e: unknown) =>
+    console.error("lead groups:", e instanceof Error ? e.message : "error"),
+  );
   // Past the jobs' own limits (prepare, a 90-minute plan run and publish). A follow-up or redo goes back to its open PR like every other crash
   // path, and a fix gets Retry (no inputs: its prepare never finished, so it's a first fix).
   for (const t of await d.store.staleRunning(ago(130 * 60_000))) {
@@ -1179,6 +1220,11 @@ export function createApp(d: Deps) {
       spent_today: await d.store.spentToday(id),
       per_day_usd: t.budgets.per_day_usd,
     });
+  });
+  // With the lead group's saved members, so triage and follow-ups agree with the buttons.
+  api.get("/leads/:target", (c) => {
+    const t = d.targets.find((x) => x.id === c.req.param("target"));
+    return t ? c.json(t.slack.leads) : c.notFound();
   });
   api.get("/settings/:key", async (c) => {
     const key = c.req.param("key");

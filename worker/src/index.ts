@@ -1,6 +1,6 @@
 import type { Target } from "@nwplus/hotfix-targets";
 import targets from "../gen/targets.gen.json";
-import { createApp, type Deps, loadPlanOwners, tick } from "./app.ts";
+import { createApp, type Deps, loadPlanOwners, tick, withGroupLeads } from "./app.ts";
 import { kvBlobs } from "./blobs.ts";
 import { dispatcher, githubReads } from "./github.ts";
 import { slackClient } from "./slack.ts";
@@ -29,13 +29,14 @@ type Env = {
 
 async function deps(env: Env, ctx: ExecutionContext): Promise<Deps> {
   const store = new D1Store(env.DB);
+  const all = await withGroupLeads(store, targets as Target[]);
   return {
     store,
     slack: slackClient(env.SLACK_BOT_TOKEN),
     dispatch: dispatcher(env, store),
     github: githubReads(env, store),
     blobs: kvBlobs(env.BASELINES),
-    targets: targets as Target[],
+    targets: all,
     secrets: {
       slackSigning: env.SLACK_SIGNING_SECRET,
       api: env.HOTFIX_API_SECRET,
@@ -50,7 +51,7 @@ async function deps(env: Env, ctx: ExecutionContext): Promise<Deps> {
       workflow: "ticket.yml",
       jwksUrl: env.OIDC_JWKS_URL,
     },
-    planOwners: await loadPlanOwners(store, targets as Target[]),
+    planOwners: await loadPlanOwners(store, all),
     proxy: { models: env.PROXY_MODELS.split(","), maxTokens: Number(env.PROXY_MAX_TOKENS) },
     defer: (p) =>
       ctx.waitUntil(

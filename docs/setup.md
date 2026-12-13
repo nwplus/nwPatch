@@ -59,7 +59,7 @@ Delete `HOTFIX_PAT` from the repo's secrets and `GITHUB_DISPATCH_TOKEN` from the
 ## 5. Slack app
 
 1. api.slack.com/apps, Create New App, From an app manifest, paste `slack-manifest.yml` with `WORKER_HOST` swapped for the Worker's host.
-2. Request the install from a workspace admin. Keep it internal to the nwPlus workspace: apps distributed outside the Marketplace get 1 `conversations.replies` call a minute, which can't read a QA thread.
+2. Install it to the workspace, members can install apps themselves. Keep it internal to the nwPlus workspace: apps distributed outside the Marketplace get 1 `conversations.replies` call a minute, which can't read a QA thread.
 3. Add a second collaborator on the app.
 4. Put the Signing Secret and the Bot User OAuth Token in the Worker:
 
@@ -120,7 +120,7 @@ A lead who hasn't connected a plan and presses the button gets a short note sayi
 
 ### Disconnect a plan
 
-`/hotfix disconnect` lists the plans you may disconnect (a lead sees all of them, anyone else only their own), each with a Disconnect button. It removes the bot's record and replies with `gh secret delete CLAUDE_CODE_OAUTH_TOKEN --env claude-plan-<id> --repo nwplus/nwPatch` and a reminder to revoke the token in Claude's settings. To offboard someone, disconnect them first, since that takes effect at once. Taking them off `leads` in the target file only takes effect after the Worker redeploys, because the targets are bundled into it.
+`/hotfix disconnect` lists the plans you may disconnect (a lead sees all of them, anyone else only their own), each with a Disconnect button. It removes the bot's record and replies with `gh secret delete CLAUDE_CODE_OAUTH_TOKEN --env claude-plan-<id> --repo nwplus/nwPatch` and a reminder to revoke the token in Claude's settings. To offboard someone, disconnect them first, since that takes effect at once. Taking them off `leads` in the target file only takes effect after the Worker redeploys, because the targets are bundled into it. Taking them out of the lead group takes effect at the Worker's next weekly read, or sooner with "Read the lead group again" in the runbook.
 
 ### What a run on a plan uses
 
