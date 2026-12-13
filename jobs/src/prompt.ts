@@ -88,7 +88,7 @@ export function assemblePrompt(o: {
   parts.push(fill(playbook("platform"), vars));
   if (ticket.kind !== "site-bug") {
     parts.push(
-      `# Why this one is running\n\nA lead pressed Fix it anyway on a ${ticket.kind} ticket.\n\n${fill(playbook(ticket.kind), vars)}`,
+      `# Why this one is running\n\nA lead asked to fix this ${ticket.kind} ticket anyway.\n\n${fill(playbook(ticket.kind), vars)}`,
     );
   }
   if (o.followup) {
