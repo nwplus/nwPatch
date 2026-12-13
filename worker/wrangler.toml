@@ -25,7 +25,7 @@ migrations_dir = "migrations"
 # The e2e baselines a fix run re-records, held 7 days between the fix job and publish.
 [[kv_namespaces]]
 binding = "BASELINES"
-id = "BASELINES_KV_ID_TBD"
+id = "a7579e8d9ca14f9ea6ddefd19b6911dd"
 
 # One trigger: every 5 minutes it fails stuck jobs, resends lost dispatches, drains the queue and
 # starts the watcher while a fix is out, and once a day at 17:00 UTC (9am in Vancouver) it posts the
