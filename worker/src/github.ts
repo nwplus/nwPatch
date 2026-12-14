@@ -40,7 +40,7 @@ const gh = (fetcher: typeof fetch, token: string, path: string, init: RequestIni
     headers: {
       accept: "application/vnd.github+json",
       authorization: `Bearer ${token}`,
-      "user-agent": "nwplus-hotfix-bot",
+      "user-agent": "nwPatch",
       "x-github-api-version": "2022-11-28",
     },
   });

@@ -1,4 +1,4 @@
-# hotfix-bot
+# nwPatch
 
 This started with HackCamp's QA thread, which got 165 replies from 25 people in a week, and the first 38 of those held 36 separate things to fix, so most of the work was reading the thread, finding the right section and working out what screen size someone meant before anyone could even start on a fix. The bot does that part. It reads the QA thread under the staging link (and the hotfix channel after launch), splits each reply into tickets, and for anything that's actually broken it writes the fix and opens it as a draft PR, and posts the before and after screenshots in the hotfix channel so a reviewer can tell at a glance if it's right.
 

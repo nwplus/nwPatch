@@ -216,7 +216,7 @@ export const api = (path: string, init: RequestInit = {}, token = "test-api") =>
 
 export const OIDC = {
   audience: "hotfix-bot",
-  repo: "nwplus/hotfix-bot",
+  repo: "nwplus/nwPatch",
   ref: "refs/heads/main",
   workflow: "ticket.yml",
   jwksUrl: "https://jwks.test/keys",
@@ -251,10 +251,10 @@ export async function oidcKit() {
       aud: "hotfix-bot",
       exp: now + 300,
       nbf: now - 5,
-      repository: "nwplus/hotfix-bot",
+      repository: "nwplus/nwPatch",
       ref: "refs/heads/main",
-      workflow_ref: "nwplus/hotfix-bot/.github/workflows/ticket.yml@refs/heads/main",
-      job_workflow_ref: "nwplus/hotfix-bot/.github/workflows/ticket.yml@refs/heads/main",
+      workflow_ref: "nwplus/nwPatch/.github/workflows/ticket.yml@refs/heads/main",
+      job_workflow_ref: "nwplus/nwPatch/.github/workflows/ticket.yml@refs/heads/main",
       event_name: "workflow_dispatch",
       run_id: "1001",
       run_attempt: "1",

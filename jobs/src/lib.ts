@@ -133,7 +133,7 @@ export async function github<T = unknown>(
     headers: {
       accept: "application/vnd.github+json",
       authorization: `Bearer ${need("GH_TOKEN")}`,
-      "user-agent": "nwplus-hotfix-bot",
+      "user-agent": "nwPatch",
       "x-github-api-version": "2022-11-28",
     },
     body: init.body === undefined ? undefined : JSON.stringify(init.body),

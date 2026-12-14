@@ -1776,7 +1776,7 @@ describe("OIDC grants", () => {
     for (const over of [
       { repository: "someone/fork" },
       { ref: "refs/heads/feature" },
-      { workflow_ref: "nwplus/hotfix-bot/.github/workflows/ci.yml@refs/heads/main" },
+      { workflow_ref: "nwplus/nwPatch/.github/workflows/ci.yml@refs/heads/main" },
       { aud: "something-else" },
       { exp: Math.floor(Date.now() / 1000) - 10 },
       { event_name: "pull_request" },
@@ -2184,7 +2184,7 @@ describe("github dispatch", () => {
     }) as typeof fetch;
     const s = store();
     const send = dispatcher(
-      { BOT_REPO: "nwplus/hotfix-bot", GITHUB_APP_ID: "123", GITHUB_APP_PRIVATE_KEY: pem },
+      { BOT_REPO: "nwplus/nwPatch", GITHUB_APP_ID: "123", GITHUB_APP_PRIVATE_KEY: pem },
       s,
       fetcher,
     );
