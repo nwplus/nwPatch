@@ -141,7 +141,8 @@ it("stops a follow-up or a redo with one fixed line when its base is out of reac
   expect(agent("redo", "main", "platform", "api")).toEqual(stopped);
   // A public target's redo fetches first, and that fails here too.
   expect(agent("redo", "main", apiTarget.id, "site")).toEqual(stopped);
-});
+  // Three clones and three runs of fix.ts take 3 to 6 seconds, over vitest's default 5.
+}, 15_000);
 
 // A PNG's signature and IHDR's length, whose zeros make git call it binary, then a tag.
 const png = (tag: string) =>
