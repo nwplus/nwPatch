@@ -8,7 +8,7 @@ command = "pnpm --filter @nwplus/hotfix-targets json"
 watch_dir = "../targets"
 
 [vars]
-BOT_REPO = "dymackenzie/nwPatch"
+BOT_REPO = "nwplus/nwPatch"
 # Only OIDC tokens from ticket.yml on this ref get a grant.
 BOT_REF = "refs/heads/main"
 OIDC_AUDIENCE = "hotfix-bot"
