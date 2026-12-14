@@ -1,0 +1,144 @@
+id: platform
+name: nwPlus platform
+repo: nwplus/platform
+runner: actions-public
+private: true            # runs only on a lead's own plan press, never the API path
+branches: { staging: main, prod: prod }
+phase: promote
+slack:
+  channels: [C0CRWNBB2M8]
+  lead_group: dev   # everyone in @dev leads too, on top of this list
+  leads:
+    - U08QV6FQ75G   # Geoff, dev director
+    - U08QPTCQSFP   # Elaine, design director
+    - U071BC9H3SB   # Shannon
+    - U0B19L17WTF   # Eric Zuo
+    - U02HKJ509NW   # Jae Wu
+    - U07PZ1NB1HC   # Daksh
+    - U0B1S4ZHU0Z   # Leia
+    - U08QV6CJBGB   # Mackenzie
+budgets: { per_job_usd: 3, per_day_usd: 40 }   # unused: private targets run on plans only
+stack:
+  postgres:
+    image: "postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67"
+    port: 55432
+    user: seplus
+    password: seplus
+    db: seplus
+  setup: [cp -n .env.example .env, just migrate, just seed]
+  serve: pnpm turbo dev --filter=@nwplus/api --filter=@nwplus/auth --filter=@nwplus/mcp --filter=@nwplus/portal --filter=@nwplus/admin --filter=@nwplus/judging --filter=@nwplus/bio
+  ready:
+    api: http://localhost:4000/ready
+    auth: http://localhost:4001
+    portal: http://localhost:5173
+    admin: http://localhost:5174
+    judging: http://localhost:5175
+    bio: http://localhost:5177
+  generated: [apps/api/openapi.json, packages/api-client/src/**, apps/portal/src/route-tree.gen.ts]
+  e2e:
+    image: "mcr.microsoft.com/playwright:v1.65.0-noble@sha256:9beb546099e11f52d62e505537914870e01a67e0e6b00ae41da4775324e73dbe"
+    db: seplus_e2e
+    update: just e2e-run --update-snapshots=changed
+    verify: just e2e-run
+    baselines: e2e/baselines/
+    max_baselines: 10
+areas:
+  - id: api
+    paths: [apps/api/src/**, e2e/flows/**]
+    risk: ask
+    kinds: [site-bug, design, content, opinion, small-change]
+    urls: { staging: https://api.seminus.io, prod: https://api.nwplus.io }
+    deploy_workflow: deploy.yml
+    build: &build
+      install: pnpm install --frozen-lockfile
+      checks:
+        - just lint
+        - just typecheck
+        - just test
+        - just check-domain
+        - just check-boundaries
+        - just gen-client-check
+        - pnpm --filter @nwplus/portal build && git diff --exit-code -- apps/portal/src/route-tree.gen.ts
+    max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count
+    egress: &egress [cdn.sheetjs.com, raw.githubusercontent.com, fonts.googleapis.com, fonts.gstatic.com]   # sheetjs tarball, apps/www's image binaries, baseline fonts
+  - id: auth
+    paths: [apps/auth/src/**, e2e/flows/**]
+    risk: ask
+    kinds: [site-bug, design, content, opinion, small-change]
+    urls: { staging: https://auth.seminus.io, prod: https://auth.nwplus.io }
+    deploy_workflow: deploy.yml
+    build: *build
+    max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count
+    egress: *egress
+  - id: portal
+    paths: [apps/portal/src/**, e2e/flows/**]
+    risk: ask
+    kinds: [site-bug, design, content, opinion, small-change]
+    urls: { staging: https://portal.seminus.io, prod: https://portal.nwplus.io }
+    deploy_workflow: deploy.yml
+    build: *build
+    max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count
+    egress: *egress
+  - id: admin
+    paths: [apps/admin/src/**, e2e/flows/**]
+    risk: ask
+    kinds: [site-bug, design, content, opinion, small-change]
+    urls: { staging: https://admin.seminus.io, prod: https://admin.nwplus.io }
+    deploy_workflow: deploy.yml
+    build: *build
+    max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count
+    egress: *egress
+  - id: judging
+    paths: [apps/judging/src/**, e2e/flows/**]
+    risk: ask
+    kinds: [site-bug, design, content, opinion, small-change]
+    urls: { staging: https://judging.seminus.io, prod: https://judging.nwplus.io }
+    deploy_workflow: deploy.yml
+    build: *build
+    max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count
+    egress: *egress
+  - id: bio
+    paths: [apps/bio/src/**, e2e/flows/**]
+    risk: ask
+    kinds: [site-bug, design, content, opinion, small-change]
+    urls: { staging: https://bio.seminus.io, prod: https://bio.nwplus.io }
+    deploy_workflow: deploy.yml
+    build: *build
+    max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count
+    egress: *egress
+  - id: mcp
+    paths: [apps/mcp/src/**, e2e/flows/**]
+    risk: ask
+    kinds: [site-bug, design, content, opinion, small-change]
+    urls: { staging: https://api.seminus.io, prod: https://api.nwplus.io }
+    deploy_workflow: deploy.yml
+    build: *build
+    max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count
+    egress: *egress
+  - id: www
+    paths: [apps/www/components/**, apps/www/pages/**, apps/www/styles/**, apps/www/utilities/**, apps/www/utils/**, e2e/flows/**]
+    risk: ask
+    kinds: [site-bug, design, content, opinion, small-change]
+    urls: { staging: https://www.seminus.io, prod: https://nwplus.io }
+    deploy_workflow: deploy.yml
+    build: *build
+    max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count
+    egress: *egress
+  - id: sites
+    paths: [sites/*/src/**, e2e/flows/**]
+    risk: ask
+    kinds: [site-bug, design, content, opinion, small-change]
+    urls: { staging: https://nwhacks-2027.seminus.io, prod: https://nwhacks.io }
+    deploy_workflow: deploy.yml
+    build: *build
+    max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count
+    egress: *egress
+  - id: ui
+    paths: [packages/ui/src/**, packages/site-kit/src/**, e2e/flows/**]
+    risk: ask
+    kinds: [site-bug, design, content, opinion, small-change]
+    urls: { staging: https://portal.seminus.io, prod: https://portal.nwplus.io }
+    deploy_workflow: deploy.yml
+    build: *build
+    max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count
+    egress: *egress

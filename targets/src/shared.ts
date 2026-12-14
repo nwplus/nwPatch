@@ -54,7 +54,6 @@ export type Ticket = {
   summary: string;
   item: string;
   duplicate_of: string | null;
-  needs_art: number;
   force: number;
   channel: string | null;
   thread_ts: string | null;
@@ -64,8 +63,6 @@ export type Ticket = {
   pr_number: number | null;
   pr_url: string | null;
   pr_opened_at: string | null;
-  preview_url: string | null;
-  preview_warned: number;
   cost_usd: number;
   error: string | null;
   digested_at: string | null;
@@ -131,11 +128,18 @@ export function pingOwners(text: string, blocks: unknown[] | undefined, owners: 
   };
 }
 
+// A ticket's number in its thread (its place in creation order), or null when the thread has just one.
+export function ticketNumber(thread: { id: string }[], id: string) {
+  const i = thread.findIndex((x) => x.id === id);
+  return thread.length < 2 || i < 0 ? null : i + 1;
+}
+
 // A ticket's post: made by triage, and redrawn by the Worker once the ticket is done (its state then
 // has no buttons). extra lines are the bot's own text (already escaped where they quote anything).
 // plan: add the button a lead with a connected Claude plan presses to run the fix on it.
 // fixes: false for an area on risk never, which offers nothing that starts a fix.
 // api: false when the Worker holds no agent key, so Fix it anyway and Retry (API runs) can't run.
+// n: the ticket's number in a thread that holds several.
 export function ticketBlocks(
   t: Pick<Ticket, "id" | "kind" | "section" | "device" | "viewport" | "summary" | "state">,
   extra: string[],
@@ -143,6 +147,7 @@ export function ticketBlocks(
   plan = false,
   fixes = true,
   api = true,
+  n: number | null = null,
 ) {
   const where = [t.section, t.device && t.device !== "unknown" ? t.device : null, t.viewport]
     .filter(Boolean)
@@ -155,7 +160,7 @@ export function ticketBlocks(
       type: "section",
       text: {
         type: "mrkdwn",
-        text: `*${LABEL[t.kind] ?? t.kind}* · ${slackText(where)} · \`${t.id}\`\n> ${slackText(t.summary)}${source}`,
+        text: `${n ? `*${n}.* ` : ""}*${LABEL[t.kind] ?? t.kind}* · ${slackText(where)} · \`${t.id}\`\n> ${slackText(t.summary)}${source}`,
       },
     },
   ];
@@ -172,3 +177,12 @@ export function ticketBlocks(
   if (actions.length) blocks.push({ type: "actions", elements: actions });
   return blocks;
 }
+
+// What a fix run may upload as e2e baselines. The fix job, the Worker and publish all check these.
+export const BASELINE_MAX_BYTES = 10 * 1024 * 1024;
+export const BASELINE_MAX_FILES = 120;
+export const baselinePathOk = (path: string, prefix: string) =>
+  path.startsWith(prefix) &&
+  !path.includes("..") &&
+  !path.includes("//") &&
+  /^[\w./-]+\.png$/.test(path);

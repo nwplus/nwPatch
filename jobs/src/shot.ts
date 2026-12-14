@@ -1,50 +1,6 @@
-import { createReadStream, existsSync, statSync } from "node:fs";
-import { createServer, type Server } from "node:http";
-import { extname, join, normalize, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { type Browser, chromium, devices, type Page, webkit } from "playwright";
 import { parseViewport, type Viewport } from "./viewport.ts";
-
-const TYPES: Record<string, string> = {
-  ".html": "text/html",
-  ".js": "text/javascript",
-  ".css": "text/css",
-  ".json": "application/json",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".webp": "image/webp",
-  ".woff2": "font/woff2",
-  ".ico": "image/x-icon",
-  ".txt": "text/plain",
-};
-
-// A static server for a build's out/ folder, like Firebase Hosting with cleanUrls.
-export function serve(dir: string): Promise<{ url: string; server: Server }> {
-  const server = createServer((req, res) => {
-    const path = normalize(decodeURIComponent((req.url ?? "/").split("?")[0] ?? "/")).replace(
-      /^(\.\.[/\\])+/,
-      "",
-    );
-    const candidates = [join(dir, path), join(dir, path, "index.html"), join(dir, `${path}.html`)];
-    const file = candidates.find((f) => f.startsWith(dir) && existsSync(f) && statSync(f).isFile());
-    if (!file) {
-      res.writeHead(404).end("not found");
-      return;
-    }
-    res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream" });
-    createReadStream(file).pipe(res);
-  });
-  return new Promise((resolve) =>
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      resolve({
-        url: `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`,
-        server,
-      });
-    }),
-  );
-}
 
 export type ShotOptions = {
   url: string;
@@ -74,7 +30,7 @@ export const browserEnv = (env: NodeJS.ProcessEnv = process.env) =>
     ["PATH", "HOME", "TMPDIR", "LANG"].flatMap((k) => (env[k] ? [[k, env[k] as string]] : [])),
   );
 
-// The page is untrusted (a PR preview runs agent-written code), so Chromium keeps its sandbox.
+// The page is untrusted (it runs agent-written code), so Chromium keeps its sandbox.
 // Except in the agent's own shell: Claude Code's sandbox there blocks the user namespaces Chromium's
 // needs, and the agent can run that page's code in it anyway.
 export const chromiumSandbox = (env: NodeJS.ProcessEnv = process.env) =>
@@ -175,7 +131,7 @@ export async function shot(o: ShotOptions) {
   }
 }
 
-const USAGE = `node jobs/src/shot.ts (--url <url> | --serve <out dir> [--path /]) --viewport 393x852
+const USAGE = `node jobs/src/shot.ts --url <url> --viewport 393x852
   [--browser chromium|webkit] [--section faq] [--out shot.png] [--full] [--measure]
 Prints JSON: horizontal overflow, or with --measure the section's top/bottom and page height.`;
 
@@ -183,8 +139,6 @@ if (import.meta.main) {
   const { values: v } = parseArgs({
     options: {
       url: { type: "string" },
-      serve: { type: "string" },
-      path: { type: "string", default: "/" },
       viewport: { type: "string", default: "1440x900" },
       browser: { type: "string", default: "chromium" },
       section: { type: "string" },
@@ -194,22 +148,17 @@ if (import.meta.main) {
     },
   });
   const viewport = parseViewport(v.viewport);
-  if ((!v.url && !v.serve) || !viewport || !["chromium", "webkit"].includes(v.browser ?? "")) {
+  if (!v.url || !viewport || !["chromium", "webkit"].includes(v.browser ?? "")) {
     console.error(USAGE);
     process.exit(1);
   }
-  const served = v.serve ? await serve(resolve(v.serve)) : null;
-  try {
-    const o: ShotOptions = {
-      url: served ? `${served.url}${v.path}` : (v.url as string),
-      viewport,
-      browser: v.browser as "chromium" | "webkit",
-      section: v.section,
-      out: v.out,
-      full: v.full,
-    };
-    console.log(JSON.stringify(v.measure ? await measure(o) : await shot(o)));
-  } finally {
-    served?.server.close();
-  }
+  const o: ShotOptions = {
+    url: v.url,
+    viewport,
+    browser: v.browser as "chromium" | "webkit",
+    section: v.section,
+    out: v.out,
+    full: v.full,
+  };
+  console.log(JSON.stringify(v.measure ? await measure(o) : await shot(o)));
 }

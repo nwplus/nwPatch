@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
 import Anthropic from "@anthropic-ai/sdk";
@@ -9,18 +9,16 @@ export type Ask = {
   prompt: string;
   images?: string[];
   schema: Record<string, unknown>;
-  model?: "small" | "vision";
+  model?: "small";
 };
 export type Answer<T> = { data: T; cost: number };
 
 const MODELS = {
   small: process.env.HOTFIX_SMALL_MODEL ?? "claude-haiku-5-5",
-  vision: process.env.HOTFIX_VISION_MODEL ?? "claude-sonnet-5-5",
 };
 // $ per million tokens, input then output.
 const PRICES: Record<string, [number, number]> = {
   "claude-haiku-5-5": [0.1, 0.5],
-  "claude-sonnet-5-5": [2, 10],
   "claude-opus-5-5": [4, 20],
 };
 const MEDIA: Record<string, "image/png" | "image/jpeg" | "image/gif" | "image/webp"> = {
@@ -31,7 +29,7 @@ const MEDIA: Record<string, "image/png" | "image/jpeg" | "image/gif" | "image/we
   ".webp": "image/webp",
 };
 
-// Workload identity federation (docs/setup.md step 13) once all four are set, the key until then.
+// Workload identity federation (docs/setup.md step 9) once all four are set, the key until then.
 const FEDERATION = [
   "ANTHROPIC_FEDERATION_RULE_ID",
   "ANTHROPIC_ORGANIZATION_ID",
@@ -46,7 +44,7 @@ export async function ask<T>(a: Ask): Promise<Answer<T>> {
   if (!process.env.GITHUB_ACTIONS) return viaCli<T>(a);
   const missing = FEDERATION.filter((k) => !process.env[k]).join(", ");
   throw new Error(
-    `No Anthropic access in this job: set the ANTHROPIC_API_KEY repo secret (docs/setup.md step 8), or all four federation variables (missing ${missing}; step 13).`,
+    `No Anthropic access in this job: set the ANTHROPIC_API_KEY repo secret (docs/setup.md step 7), or all four federation variables (missing ${missing}; step 9).`,
   );
 }
 
@@ -97,14 +95,14 @@ async function viaSdk<T>(a: Ask, client: Anthropic): Promise<Answer<T>> {
 export function runClaude(
   args: string[],
   input: string,
-  opts: { cwd?: string; timeoutMs?: number; env?: Record<string, string> } = {},
+  opts: { cwd?: string; timeoutMs?: number; env?: Record<string, string>; fd3?: number } = {},
 ) {
   return new Promise<string>((resolve, reject) => {
     const child = spawn("claude", args, {
       cwd: opts.cwd,
       env: opts.env ?? process.env,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+      stdio: opts.fd3 === undefined ? ["pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe", opts.fd3],
+    }) as ChildProcessWithoutNullStreams;
     let out = "";
     let err = "";
     const timer = setTimeout(() => child.kill("SIGTERM"), opts.timeoutMs ?? 300_000);

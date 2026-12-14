@@ -36,8 +36,8 @@ describe("screenshot browsers", () => {
     }
   });
 
-  // The watcher shoots PR previews, which run agent-written code, so only the agent's own shell
-  // (already inside Claude Code's sandbox) may turn Chromium's sandbox off.
+  // The page runs agent-written code, so only the agent's own shell (already inside Claude Code's
+  // sandbox) may turn Chromium's sandbox off.
   it("keep Chromium's sandbox everywhere but the agent's shell", async () => {
     const viewport = { width: 1440, height: 900 };
     launches.length = 0;

@@ -1,4 +1,13 @@
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import type { Target } from "@nwplus/hotfix-targets";
 import { hasPlanButton, pingOwners } from "@nwplus/hotfix-targets/shared";
 
 export function need(name: string) {
@@ -8,6 +17,21 @@ export function need(name: string) {
 }
 
 export const readJson = <T>(path: string) => JSON.parse(readFileSync(path, "utf8")) as T;
+
+// On a plan run the agent user owns the report folder and send reads it as the runner, so no
+// following links and no waiting on a pipe: anything but a plain file reads as missing.
+export function readPlain(path: string) {
+  try {
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      return fstatSync(fd).isFile() ? readFileSync(fd) : null;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
 export const writeJson = (path: string, data: unknown) =>
   writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`);
 
@@ -52,6 +76,16 @@ export async function apiText(path: string) {
   return res.text();
 }
 
+// No path in the error: publish's log is public, and a baseline's path names a platform file.
+export async function apiBytes(path: string) {
+  const res = await fetch(`${need("WORKER_URL")}/api${path}`, {
+    headers: { authorization: `Bearer ${need("HOTFIX_API_SECRET")}` },
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`api GET bytes: ${res.status}`);
+  return Buffer.from(await res.arrayBuffer());
+}
+
 // Posts and updates don't unfurl unless the call asks: only a ticket's post does, so its hidden
 // source link shows the reporter's message as a preview card.
 const QUIET = { unfurl_links: false, unfurl_media: false };
@@ -76,37 +110,18 @@ export async function slack<T = Record<string, unknown>>(
   return json as T;
 }
 
+// The target's leads plus its Slack lead group, as the Worker last saved it. If the Worker can't
+// say, just the list, so nobody gets a lead's say by accident.
+export async function leadsOf(target: Target) {
+  if (!target.slack.lead_group) return target.slack.leads;
+  const leads = await api<string[] | null>(`/leads/${target.id}`).catch(() => null);
+  return leads ?? target.slack.leads;
+}
+
 export async function slackDownload(url: string) {
   const res = await fetch(url, { headers: { authorization: `Bearer ${need("SLACK_BOT_TOKEN")}` } });
   if (!res.ok) throw new Error(`slack file: ${res.status}`);
   return Buffer.from(await res.arrayBuffer());
-}
-
-export async function slackUpload(
-  channel: string,
-  thread: string,
-  files: { path: string; title: string; name?: string }[],
-  comment?: string,
-) {
-  const ids: { id: string; title: string }[] = [];
-  for (const f of files) {
-    const data = readFileSync(f.path);
-    const { upload_url, file_id } = await slack<{ upload_url: string; file_id: string }>(
-      "files.getUploadURLExternal",
-      { filename: f.name ?? f.path.split("/").pop(), length: String(data.length) },
-    );
-    const res = await fetch(upload_url, { method: "POST", body: data });
-    if (!res.ok) throw new Error(`slack upload: ${res.status}`);
-    ids.push({ id: file_id, title: f.title });
-  }
-  if (!ids.length) return ids;
-  await slack("files.completeUploadExternal", {
-    files: ids,
-    channel_id: channel,
-    thread_ts: thread,
-    initial_comment: comment,
-  });
-  return ids;
 }
 
 export async function github<T = unknown>(

@@ -25,7 +25,7 @@ describe("pingOwners", () => {
   });
 
   it("leaves every other post alone, and skips ids that aren't Slack users", () => {
-    const other = actions({ type: "button", action_id: "open_pr" });
+    const other = actions({ type: "button", action_id: "not_a_bug" });
     expect(pingOwners("Hi", other, ["U0OWNER001"])).toEqual({ text: "Hi", blocks: other });
     expect(pingOwners("Hi", undefined, ["U0OWNER001"])).toEqual({ text: "Hi", blocks: undefined });
     const plan = actions(planButton("abc123"));

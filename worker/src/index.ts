@@ -1,13 +1,15 @@
 import type { Target } from "@nwplus/hotfix-targets";
 import targets from "../gen/targets.gen.json";
-import { createApp, type Deps, tick } from "./app.ts";
-import { dispatcher } from "./github.ts";
+import { createApp, type Deps, loadPlanOwners, tick, withGroupLeads } from "./app.ts";
+import { kvBlobs } from "./blobs.ts";
+import { dispatcher, githubReads } from "./github.ts";
 import { slackClient } from "./slack.ts";
 import { D1Store } from "./store.ts";
 
 // Everything Workers-specific lives in this file, so the app can move to @hono/node-server later.
 type Env = {
   DB: D1Database;
+  BASELINES: KVNamespace;
   BOT_REPO: string;
   SLACK_SIGNING_SECRET: string;
   SLACK_BOT_TOKEN: string;
@@ -23,17 +25,18 @@ type Env = {
   OIDC_JWKS_URL?: string;
   PROXY_MODELS: string;
   PROXY_MAX_TOKENS: string;
-  // Comma-separated Slack ids of the leads who've connected a Claude plan. Empty turns that off.
-  PLAN_OWNERS?: string;
 };
 
-function deps(env: Env, ctx: ExecutionContext): Deps {
+async function deps(env: Env, ctx: ExecutionContext): Promise<Deps> {
   const store = new D1Store(env.DB);
+  const all = await withGroupLeads(store, targets as Target[]);
   return {
     store,
     slack: slackClient(env.SLACK_BOT_TOKEN),
     dispatch: dispatcher(env, store),
-    targets: targets as Target[],
+    github: githubReads(env, store),
+    blobs: kvBlobs(env.BASELINES),
+    targets: all,
     secrets: {
       slackSigning: env.SLACK_SIGNING_SECRET,
       api: env.HOTFIX_API_SECRET,
@@ -48,11 +51,7 @@ function deps(env: Env, ctx: ExecutionContext): Deps {
       workflow: "ticket.yml",
       jwksUrl: env.OIDC_JWKS_URL,
     },
-    planOwners: (env.PLAN_OWNERS ?? "")
-      .split(",")
-      .map((x) => x.trim())
-      .filter((x) => /^U[A-Z0-9]{8,12}$/.test(x)),
-    planDocs: `https://github.com/${env.BOT_REPO}/blob/main/docs/setup.md#12-optional-fixes-on-a-leads-claude-plan`,
+    planOwners: await loadPlanOwners(store, all),
     proxy: { models: env.PROXY_MODELS.split(","), maxTokens: Number(env.PROXY_MAX_TOKENS) },
     defer: (p) =>
       ctx.waitUntil(
@@ -64,10 +63,10 @@ function deps(env: Env, ctx: ExecutionContext): Deps {
 }
 
 export default {
-  fetch(req: Request, env: Env, ctx: ExecutionContext) {
-    return createApp(deps(env, ctx)).fetch(req);
+  async fetch(req: Request, env: Env, ctx: ExecutionContext) {
+    return createApp(await deps(env, ctx)).fetch(req);
   },
   scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext) {
-    ctx.waitUntil(tick(deps(env, ctx)));
+    ctx.waitUntil(deps(env, ctx).then(tick));
   },
 } satisfies ExportedHandler<Env>;

@@ -1,6 +1,7 @@
 import type { Target } from "@nwplus/hotfix-targets";
-import shipped from "../gen/targets.gen.json";
 import type { Deps } from "../src/app.ts";
+import { memoryBlobs } from "../src/blobs.ts";
+import { type EnvironmentState, GithubError } from "../src/github.ts";
 import type { Slack } from "../src/slack.ts";
 import type { NewTicket, Store } from "../src/store.ts";
 
@@ -14,25 +15,76 @@ export const DESIGNER = "U0DESIGN01";
 export const OWNER = "U0OWNER001";
 export const OWNER2 = "U0OWNER002";
 
-// The shipped target, on auto whatever the file says for now, so the tests cover the fix path.
-// noFixes is the same target with every area on risk never (tickets only).
-export const target: Target = {
-  ...(shipped[0] as Target),
+// Public with a stack, for the API path (Retry, Fix it anyway), which private targets never take.
+// Ids are made up, and risk is auto so the tests cover the fix path. noFixes is the same target
+// with every area on risk never (tickets only).
+export const apiTarget: Target = {
+  id: "api-site",
+  name: "nwHacks 2027",
+  repo: "nwplus/external-templates",
+  runner: "actions-public",
+  branches: { staging: "nwhacks2027_dev", prod: "nwhacks2027_main" },
+  phase: "promote",
+  private: false,
+  stack: {
+    postgres: {
+      image:
+        "postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67",
+      port: 55432,
+      user: "seplus",
+      password: "seplus",
+      db: "seplus",
+    },
+    setup: ["just migrate"],
+    serve: "pnpm turbo dev",
+    ready: { api: "http://localhost:4000/ready" },
+    generated: [],
+    e2e: {
+      image:
+        "mcr.microsoft.com/playwright:v1.65.0-noble@sha256:9beb546099e11f52d62e505537914870e01a67e0e6b00ae41da4775324e73dbe",
+      db: "seplus_e2e",
+      update: "just e2e-run --update-snapshots=changed",
+      verify: "just e2e-run",
+      baselines: "e2e/baselines/",
+      max_baselines: 10,
+    },
+  },
   slack: { channels: [HOTFIX], leads: [LEAD] },
-  areas: (shipped[0] as Target).areas.map((a) => ({
-    ...a,
-    risk: "auto" as const,
-    ...(a.design && {
-      design: { ...a.design, frame_pack: { ...a.design.frame_pack, uploaders: [DESIGNER] } },
-    }),
-  })),
+  budgets: { per_job_usd: 3, per_day_usd: 40 },
+  areas: [
+    {
+      id: "site",
+      paths: ["src/**", "public/**"],
+      notes:
+        "Styling is Tailwind; use the existing scale and components rather than one-off values.\n",
+      risk: "auto",
+      kinds: ["site-bug", "design", "content", "opinion"],
+      urls: { staging: "https://dev.api-site.example", prod: "https://api-site.example" },
+      deploy_workflow: "deploy.yml",
+      build: {
+        install: "pnpm install --frozen-lockfile",
+        checks: ["pnpm run lint", "pnpm run test"],
+      },
+      max_diff: { files: 8, lines: 200 },
+      egress: ["api.example.com", "fonts.googleapis.com", "fonts.gstatic.com"],
+      content: {
+        cms: "the platform admin: FAQs, sponsors and the application deadline",
+        code_fallbacks: ["src/constants/faq.ts"],
+        owner: OWNER,
+      },
+    },
+  ],
 };
+export const target: Target = apiTarget;
 export const noFixes: Target = {
   ...target,
   areas: target.areas.map((a) => ({ ...a, risk: "never" as const })),
 };
 
 export const newTicket = async (s: Store, t: NewTicket) => (await s.createTicket(t)).ticket;
+
+// A private target with a stack, copied from platform.yaml, for the read token and baselines.
+export const privateTarget: Target = { ...apiTarget, id: "platform", private: true };
 
 export type Call = { method: string; args: Record<string, unknown> };
 
@@ -63,12 +115,35 @@ export function fakeSlack(opts: { slowMs?: number } = {}) {
 export function makeDeps(store: Store, opts: { slowMs?: number } = {}) {
   const { slack, calls } = fakeSlack(opts);
   const dispatched: { type: string; payload: Record<string, unknown> }[] = [];
+  const github = {
+    envs: {} as Record<string, EnvironmentState>,
+    secrets: {} as Record<string, string>,
+    fail: false,
+    // Set to make reads throw a GithubError with this status (secretStatus: secret reads only).
+    status: 0,
+    secretStatus: 0,
+  };
+  const guard = (secret = false) => {
+    const status = github.status || (secret ? github.secretStatus : 0);
+    if (status) throw new GithubError(status, `github: ${status}`);
+    if (github.fail) throw new Error("github down");
+  };
   const pending: Promise<unknown>[] = [];
   const deps: Deps = {
     store,
     slack,
     dispatch: async (type, payload) => {
       dispatched.push({ type, payload });
+    },
+    github: {
+      environment: async (n) => {
+        guard();
+        return github.envs[n] ?? "missing";
+      },
+      secretUpdatedAt: async (s, e) => {
+        guard(true);
+        return github.secrets[e ? `${e}/${s}` : s] ?? null;
+      },
     },
     targets: [target],
     secrets: {
@@ -81,7 +156,7 @@ export function makeDeps(store: Store, opts: { slowMs?: number } = {}) {
     oidc: OIDC,
     proxy: { models: ["claude-opus-5-5", "claude-haiku-5-5"], maxTokens: 32000 },
     planOwners: [],
-    planDocs: "https://docs.test/setup",
+    blobs: memoryBlobs(),
     defer: (p) => pending.push(p),
     fetcher: async () => new Response("ok"),
   };
@@ -92,7 +167,7 @@ export function makeDeps(store: Store, opts: { slowMs?: number } = {}) {
       await Promise.all(pending);
     }
   };
-  return { deps, calls, dispatched, settle };
+  return { deps, calls, dispatched, github, settle };
 }
 
 const enc = new TextEncoder();

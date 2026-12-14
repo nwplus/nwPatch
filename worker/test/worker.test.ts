@@ -1,8 +1,10 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
-import { createApp, drainQueue, tick } from "../src/app.ts";
-import { digestText } from "../src/digest.ts";
-import { GRANT_MS } from "../src/grants.ts";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import shipped from "../gen/targets.gen.json";
+import { createApp, drainQueue, loadPlanOwners, tick, withGroupLeads } from "../src/app.ts";
+import { BASELINE_TTL_S, baselineKey } from "../src/blobs.ts";
+import { daily, digestText } from "../src/digest.ts";
+import { GRANT_MS, sha256 } from "../src/grants.ts";
 import worker from "../src/index.ts";
 import { slackClient, verifySlack } from "../src/slack.ts";
 import { D1Store, type Ticket, today } from "../src/store.ts";
@@ -19,17 +21,19 @@ import {
   makeDeps,
   newTicket,
   noFixes,
+  OIDC,
   OUTSIDE,
   OWNER,
   OWNER2,
   oidcKit,
+  privateTarget,
   QA,
   slackRequest,
   target,
 } from "./helpers.ts";
 
 const store = () => new D1Store(env.DB);
-const T = "nwhacks-2027";
+const T = target.id;
 const base = { target: T, kind: "site-bug", summary: "x" } as const;
 
 beforeEach(async () => {
@@ -44,6 +48,7 @@ beforeEach(async () => {
       "runs",
       "results",
       "presses",
+      "plan_owners",
     ].map((t) => env.DB.prepare(`delete from ${t}`)),
   );
 });
@@ -100,6 +105,32 @@ describe("entry file", () => {
     expect((await worker.fetch(api("/tickets", {}, "nope"), env as never, ctx)).status).toBe(401);
     expect((await worker.fetch(api("/tickets"), env as never, ctx)).status).toBe(200);
     await waitOnExecutionContext(ctx);
+  });
+});
+
+describe("entry file plan owners", () => {
+  it("loads connected plans from D1 for a lead of a shipped target", async () => {
+    const lead = shipped.find((t) => t.phase !== "frozen")?.slack.leads[0];
+    if (!lead) throw new Error("fixture needs a lead");
+    await store().addPlanOwner(lead, "2026-12-11T00:00:00Z");
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(api("/plans"), env as never, ctx);
+    await waitOnExecutionContext(ctx);
+    expect(((await res.json()) as { owners: string[] }).owners).toEqual([lead]);
+  });
+
+  it("counts the saved members of a shipped target's lead group as its leads", async () => {
+    const t = shipped.find((x) => x.phase !== "frozen" && x.slack.lead_group);
+    if (!t?.slack.lead_group) throw new Error("fixture needs a lead group");
+    const saved = { at: new Date().toISOString(), users: ["U0GROUP001"] };
+    await store().setSetting(`lead_group:${t.slack.lead_group}`, JSON.stringify(saved));
+    await store().addPlanOwner("U0GROUP001", "2026-12-13T00:00:00Z");
+    const ctx = createExecutionContext();
+    const plans = await worker.fetch(api("/plans"), env as never, ctx);
+    const leads = await worker.fetch(api(`/leads/${t.id}`), env as never, ctx);
+    await waitOnExecutionContext(ctx);
+    expect(((await plans.json()) as { owners: string[] }).owners).toEqual(["U0GROUP001"]);
+    expect(await leads.json()).toEqual([...t.slack.leads, "U0GROUP001"]);
   });
 });
 
@@ -299,26 +330,10 @@ describe("intake", () => {
   });
 
   describe("replies in a listed channel", () => {
-    // The target lists HOTFIX; its frame pack lives in the thread under 300.000.
+    // The target lists HOTFIX.
     async function setup() {
       const s = store();
       const made = makeDeps(s);
-      made.deps.targets = [
-        {
-          ...target,
-          areas: target.areas.map((a) =>
-            a.design
-              ? {
-                  ...a,
-                  design: {
-                    ...a.design,
-                    frame_pack: { ...a.design.frame_pack, slack_thread: "300.000" },
-                  },
-                }
-              : a,
-          ),
-        },
-      ];
       const app = createApp(made.deps);
       const post = async (channel: string, ts: string, user: string, thread_ts?: string) => {
         const e = { type: "message", channel, ts, thread_ts, user, text: "x" };
@@ -329,16 +344,14 @@ describe("intake", () => {
       return { s, post, sent, ...made };
     }
 
-    it("triages a reply under an ordinary post, and nothing in an unlisted channel, under the bot's own posts or in the frames thread", async () => {
+    it("triages a reply under an ordinary post, and nothing in an unlisted channel or under the bot's own posts", async () => {
       const { s, post, sent } = await setup();
       await post(HOTFIX, "100.000", MEMBER);
       await post(HOTFIX, "101.000", DESIGNER, "100.000");
       await post(QA, "102.000", MEMBER, "50.000");
       // 90.000 is a post the bot never took in (its own, say).
       await post(HOTFIX, "103.000", MEMBER, "90.000");
-      await post(HOTFIX, "300.000", LEAD);
-      await post(HOTFIX, "301.000", DESIGNER, "300.000");
-      expect(sent()).toEqual([`${HOTFIX}-100.000`, `${HOTFIX}-101.000`, `${HOTFIX}-300.000`]);
+      expect(sent()).toEqual([`${HOTFIX}-100.000`, `${HOTFIX}-101.000`]);
       // Stored with its thread, so triage reads the post and the replies before it as context.
       expect((await s.getMessage(`${HOTFIX}-101.000`))?.thread_ts).toBe("100.000");
     });
@@ -369,6 +382,29 @@ describe("intake", () => {
       await tick(deps, new Date(Date.now() + 6 * 60_000));
       expect(sent()).toEqual([`${HOTFIX}-100.000`, `${HOTFIX}-101.000`]);
     });
+  });
+
+  it("ignores a member's reply in a thread tracked for a target that is gone", async () => {
+    const s = store();
+    await s.addQaThread({
+      channel: QA,
+      ts: "100.000",
+      target: "nwhacks-2027",
+      registered_by: LEAD,
+    });
+    const { deps, dispatched, settle } = makeDeps(s);
+    const app = createApp(deps);
+    const e = {
+      type: "message",
+      channel: QA,
+      ts: "101.000",
+      thread_ts: "100.000",
+      user: MEMBER,
+      text: "x",
+    };
+    await app.fetch(await slackRequest("/slack/events", event(e)));
+    await settle();
+    expect(dispatched).toEqual([]);
   });
 
   it("stops holding after 10 minutes when the first message never gets triaged", async () => {
@@ -405,7 +441,40 @@ describe("intake", () => {
       await env.DB.prepare("update messages set dispatched_at = ?").bind(ago(25)).run();
     }
     expect(dispatched.map((x) => x.payload.message_id)).toEqual(Array(3).fill(`${QA}-300.000`));
-    expect((await s.getMessage(`${QA}-300.000`))?.resent).toBe(3);
+    // 3 resends, then the next tick told the leads (4).
+    expect((await s.getMessage(`${QA}-300.000`))?.resent).toBe(4);
+  });
+
+  it("flags a message still untriaged after its resends to the leads, once", async () => {
+    const s = store();
+    const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
+    const sent = async (ts: string, created: number, dispatched: number, resent: number) => {
+      await message(s, `${QA}-${ts}`, MEMBER);
+      await env.DB.prepare(
+        "update messages set created_at = ?, dispatched_at = ?, resent = ? where id = ?",
+      )
+        .bind(ago(created), ago(dispatched), resent, `${QA}-${ts}`)
+        .run();
+    };
+    // Out of resends; past 2 hours with some left; still being resent; from a day before.
+    await sent("300.000", 90, 25, 3);
+    await sent("301.000", 150, 25, 1);
+    await sent("302.000", 60, 25, 1);
+    await sent("303.000", 30 * 60, 29 * 60, 3);
+    const { deps, calls } = makeDeps(s);
+    await tick(deps);
+    await tick(deps);
+    const flags = calls.filter((c) => c.method === "reactions.add").map((c) => c.args);
+    expect(flags.map((a) => `${a.channel} ${a.timestamp} ${a.name}`).sort()).toEqual([
+      `${QA} 300.000 warning`,
+      `${QA} 301.000 warning`,
+    ]);
+    const posts = calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args);
+    expect(posts.map((a) => a.channel)).toEqual([HOTFIX, HOTFIX]);
+    expect(posts.map((a) => String(a.text)).sort()).toEqual([
+      `Triage failed on <https://slack.test/archives/${QA}/p300000|this report>. Can a lead take a look?`,
+      `Triage failed on <https://slack.test/archives/${QA}/p301000|this report>. Can a lead take a look?`,
+    ]);
   });
 });
 
@@ -469,6 +538,19 @@ describe("follow-ups", () => {
     expect(calls.some((c) => String(c.args.text).includes("paused"))).toBe(true);
   });
 
+  it("waits while 3 jobs hold the target's slots, one of them dispatched but not running yet", async () => {
+    const { s, t, reply, dispatched } = await setup(MEMBER);
+    for (let i = 0; i < 2; i++) {
+      const x = await newTicket(s, { ...base, message_id: `busy${i}`, state: "queued" });
+      await s.updateTicket(x.id, { state: "running" });
+    }
+    const sent = await newTicket(s, { ...base, message_id: "busy2", state: "queued" });
+    await s.updateTicket(sent.id, { dispatched_at: new Date().toISOString() });
+    await reply("201.000");
+    expect(dispatched).toEqual([]);
+    expect(await s.getSetting(`followup_pending:${t.id}`)).toBe("201.000");
+  });
+
   it("queues a reply that comes in while one is running, then starts it when that finishes", async () => {
     const { s, t, reply, dispatched, deps, settle } = await setup(MEMBER);
     await s.updateTicket(t.id, { state: "running" });
@@ -480,52 +562,6 @@ describe("follow-ups", () => {
     expect(res.status).toBe(200);
     await settle();
     expect(dispatched.map((x) => x.type)).toEqual(["followup"]);
-  });
-});
-
-describe("design threads", () => {
-  it("reruns the design check when a designer drops a PNG, and asks for a PNG instead of a Figma link", async () => {
-    const s = store();
-    const t = await newTicket(s, {
-      ...base,
-      kind: "opinion",
-      message_id: "m",
-      state: "routed",
-      channel: HOTFIX,
-      thread_ts: "400.000",
-    });
-    const { deps, dispatched, calls, settle } = makeDeps(s);
-    const app = createApp(deps);
-    const post = async (user: string, extra: Record<string, unknown>) => {
-      await app.fetch(
-        await slackRequest(
-          "/slack/events",
-          event({
-            type: "message",
-            channel: HOTFIX,
-            ts: `40${calls.length}.5`,
-            thread_ts: "400.000",
-            user,
-            ...extra,
-          }),
-        ),
-      );
-      await settle();
-    };
-    await post(MEMBER, {
-      subtype: "file_share",
-      files: [{ id: "F0FRAME01", mimetype: "image/png" }],
-    });
-    expect(dispatched).toEqual([]);
-    await post(DESIGNER, {
-      subtype: "file_share",
-      files: [{ id: "F0FRAME01", mimetype: "image/png" }],
-    });
-    expect(dispatched).toEqual([
-      { type: "recheck", payload: { ticket_id: t.id, file: "F0FRAME01", target: T } },
-    ]);
-    await post(DESIGNER, { text: "here https://www.figma.com/design/AbC/x?node-id=1-2" });
-    expect(calls.some((c) => String(c.args.text).includes("1x PNG"))).toBe(true);
   });
 });
 
@@ -696,50 +732,7 @@ describe("controls", () => {
     expect(dispatched).toEqual([{ type: "fix", payload: { ticket_id: t.id, target: T } }]);
   });
 
-  it("pushes a side-branch follow-up only on a lead's press, and only when one is waiting", async () => {
-    const s = store();
-    const t = await newTicket(s, {
-      ...base,
-      message_id: "m",
-      state: "pr_open",
-      channel: HOTFIX,
-      thread_ts: "800.000",
-    });
-    const { deps, dispatched, settle } = makeDeps(s);
-    const replies: string[] = [];
-    deps.fetcher = async (_u, init) => {
-      replies.push(JSON.parse(String(init?.body)).text);
-      return new Response("ok");
-    };
-    const app = createApp(deps);
-    const press = async (user: string) => {
-      const p = {
-        type: "block_actions",
-        user: { id: user },
-        channel: { id: HOTFIX },
-        message: { ts: "1" },
-        response_url: "https://hooks.slack.test/r",
-        actions: [{ action_id: "push_followup", value: t.id }],
-      };
-      await app.fetch(await slackRequest("/slack/interactions", interaction(p)));
-      await settle();
-    };
-    await press(LEAD);
-    expect(replies).toEqual(["There's no follow-up waiting to be pushed."]);
-    await s.setSetting(
-      `push:${t.id}`,
-      JSON.stringify({ side: "hotfix/x", head: "a", commit: "b" }),
-    );
-    await press(MEMBER);
-    expect(replies.at(-1)).toBe("Only leads can do that.");
-    expect(dispatched).toEqual([]);
-    await press(LEAD);
-    expect(dispatched).toEqual([
-      { type: "push_followup", payload: { ticket_id: t.id, target: T } },
-    ]);
-  });
-
-  it("opens the PR on a lead's press of Open the PR, once publish left its title and body", async () => {
+  it("never dispatches from a Push to the PR or Open the PR button left on an old post", async () => {
     const s = store();
     const t = await newTicket(s, {
       ...base,
@@ -749,42 +742,30 @@ describe("controls", () => {
       channel: HOTFIX,
       thread_ts: "800.000",
     });
-    const { deps, dispatched, settle, calls } = makeDeps(s);
-    const replies: string[] = [];
-    deps.fetcher = async (_u, init) => {
-      replies.push(JSON.parse(String(init?.body)).text);
-      return new Response("ok");
-    };
-    const app = createApp(deps);
-    const press = async (user: string) => {
-      const p = {
-        type: "block_actions",
-        user: { id: user },
-        channel: { id: HOTFIX },
-        message: { ts: "1" },
-        response_url: "https://hooks.slack.test/r",
-        actions: [{ action_id: "open_pr", value: t.id }],
-      };
-      await app.fetch(await slackRequest("/slack/interactions", interaction(p)));
-      await settle();
-    };
-    await press(LEAD);
-    expect(replies).toEqual(["There's no PR waiting to be opened."]);
+    // Rows an older post would have found, so only the missing handlers stop the press.
+    const commit = "c".repeat(40);
+    await s.setSetting(`push:${t.id}`, JSON.stringify({ side: "hotfix/x", head: commit, commit }));
     await s.setSetting(`pr:${t.id}`, JSON.stringify({ title: "fix: x", body: "y" }));
-    await press(MEMBER);
-    expect(replies.at(-1)).toBe("Only leads can do that.");
-    await press(LEAD);
-    expect(dispatched).toEqual([{ type: "open_pr", payload: { ticket_id: t.id, target: T } }]);
-    expect(calls.find((c) => c.method === "chat.postMessage")?.args.text).toBe(
-      `<@${LEAD}> is opening the PR.`,
-    );
-    await s.updateTicket(t.id, { pr_number: 77, pr_url: "https://github.com/x/pull/77" });
-    await press(LEAD);
-    expect(replies.at(-1)).toBe("The PR is already open: <https://github.com/x/pull/77|#77>.");
-    expect(dispatched).toHaveLength(1);
+    const { deps, dispatched, settle } = makeDeps(s);
+    const app = createApp(deps);
+    for (const action_id of ["push_followup", "open_pr"])
+      for (const user of [LEAD, MEMBER]) {
+        const p = {
+          type: "block_actions",
+          user: { id: user },
+          channel: { id: HOTFIX },
+          message: { ts: "1" },
+          response_url: "https://hooks.slack.test/r",
+          actions: [{ action_id, value: `${t.id}:${commit}` }],
+        };
+        const res = await app.fetch(await slackRequest("/slack/interactions", interaction(p)));
+        expect(res.status).toBe(200);
+        await settle();
+      }
+    expect(dispatched).toEqual([]);
   });
 
-  it("answers /hotfix status, pause and frames refresh, with the lead check and the cooldown", async () => {
+  it("answers /hotfix status and pause with the lead check, and anything else with help", async () => {
     const s = store();
     await newTicket(s, {
       ...base,
@@ -817,11 +798,15 @@ describe("controls", () => {
     expect(await cmd("pause", MEMBER)).toContain("Only leads");
     expect(await cmd("pause")).toContain("Paused");
     expect(await s.getSetting(`paused:${T}`)).toBe("1");
-    expect(await cmd("frames refresh", MEMBER)).toContain("Only leads");
-    expect(await cmd("frames refresh")).toContain("Refreshing");
-    expect(await cmd("frames refresh")).toContain("last hour");
+    // Figma and the frame pack are gone, so their old commands get the help line too.
+    const help = await cmd("help");
+    const link = "https://www.figma.com/design/AbC123/Site?node-id=12-34";
+    for (const old of ["figma", `figma ${link}`, "frames", "frames refresh"])
+      expect(await cmd(old), old).toBe(help);
+    expect(help).toMatch(/^Try `\/hotfix status`/);
+    expect(help).not.toMatch(/frames|figma/);
     await settle();
-    expect(dispatched).toEqual([{ type: "frames", payload: { target: T, force: true } }]);
+    expect(dispatched).toEqual([]);
   });
 
   it("puts parked tickets back in the queue on resume, oldest first", async () => {
@@ -938,6 +923,154 @@ describe("done tickets", () => {
       `Closed by <@${MEMBER}>`,
       "Live",
     ]);
+  });
+});
+
+describe("a thread with several tickets", () => {
+  async function setup(user = MEMBER) {
+    const s = store();
+    await message(s, `${QA}-50.000`, MEMBER);
+    const make = (summary: string) =>
+      newTicket(s, {
+        ...base,
+        summary,
+        message_id: `${QA}-50.000`,
+        state: "pr_open",
+        channel: HOTFIX,
+        thread_ts: "200.000",
+        post_ts: `20${summary.length}.000`,
+      });
+    const one = await make("first");
+    const two = await make("second one");
+    const made = makeDeps(s);
+    const app = createApp(made.deps);
+    const reply = async (text: string, ts = "301.000", from = user) => {
+      await app.fetch(
+        await slackRequest(
+          "/slack/events",
+          event({ type: "message", channel: HOTFIX, ts, thread_ts: "200.000", user: from, text }),
+        ),
+      );
+      await made.settle();
+    };
+    const posts = () =>
+      made.calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args);
+    return { s, one, two, app, reply, posts, ...made };
+  }
+
+  it("sends a reply that starts with a number to that ticket", async () => {
+    const { s, two, reply, posts, dispatched } = await setup();
+    for (const text of ["2 still broken", "#2 still broken", "2. still broken"]) {
+      await s.deleteSetting(`followup_at:${two.id}`);
+      dispatched.length = 0;
+      await reply(text);
+      expect(dispatched).toEqual([
+        { type: "followup", payload: { ticket_id: two.id, ts: "301.000", target: T } },
+      ]);
+      expect(posts().some((p) => p.text === "Which one is this about?")).toBe(false);
+    }
+  });
+
+  it("asks which one a reply with no number is about", async () => {
+    const { one, two, reply, posts, dispatched } = await setup();
+    await reply("still broken");
+    expect(dispatched).toEqual([]);
+    const ask = posts().find((p) => p.text === "Which one is this about?");
+    expect(ask).toMatchObject({ channel: HOTFIX, thread_ts: "200.000" });
+    type Btn = { action_id: string; value: string; text: { text: string } };
+    const blocks = (ask?.blocks ?? []) as { type: string; elements?: Btn[] }[];
+    const buttons = blocks.filter((b) => b.type === "actions").flatMap((b) => b.elements ?? []);
+    expect(buttons.map((b) => [b.action_id, b.value, b.text.text])).toEqual([
+      ["pick_ticket", `${one.id}:301.000`, "1. first"],
+      ["pick_ticket", `${two.id}:301.000`, "2. second one"],
+    ]);
+  });
+
+  it("ignores a reply from someone who isn't the reporter, a lead or a claimer", async () => {
+    const { reply, posts, dispatched } = await setup();
+    await reply("still broken", "301.000", "U0RANDOM01");
+    expect(posts()).toEqual([]);
+    expect(dispatched).toEqual([]);
+  });
+
+  it("asks rather than guessing when the number is bigger than the thread", async () => {
+    const { reply, posts } = await setup();
+    await reply("12 things");
+    expect(posts().some((p) => p.text === "Which one is this about?")).toBe(true);
+  });
+
+  it("routes the stored reply on a press, once", async () => {
+    const { s, one, reply } = await setup();
+    await reply("still broken");
+    const replies: string[] = [];
+    const made = makeDeps(s);
+    made.deps.fetcher = async (_u, init) => {
+      replies.push(JSON.parse(String(init?.body)).text);
+      return new Response("ok");
+    };
+    const second = createApp(made.deps);
+    const press = async () => {
+      await second.fetch(
+        await slackRequest(
+          "/slack/interactions",
+          interaction({
+            type: "block_actions",
+            user: { id: MEMBER },
+            channel: { id: HOTFIX },
+            message: { ts: "1" },
+            response_url: "https://hooks.slack.test/r",
+            actions: [{ action_id: "pick_ticket", value: `${one.id}:301.000` }],
+          }),
+        ),
+      );
+      await made.settle();
+    };
+    await press();
+    expect(made.dispatched).toEqual([
+      { type: "followup", payload: { ticket_id: one.id, ts: "301.000", target: T } },
+    ]);
+    await press();
+    expect(made.dispatched).toHaveLength(1);
+    expect(replies).toEqual(["Sent to 1.", "That reply already went to a ticket."]);
+  });
+
+  it("lets only the reply's author or a lead pick", async () => {
+    const { s, one, reply } = await setup();
+    await reply("still broken");
+    const made = makeDeps(s);
+    const replies: string[] = [];
+    made.deps.fetcher = async (_u, init) => {
+      replies.push(JSON.parse(String(init?.body)).text);
+      return new Response("ok");
+    };
+    await createApp(made.deps).fetch(
+      await slackRequest(
+        "/slack/interactions",
+        interaction({
+          type: "block_actions",
+          user: { id: OWNER },
+          channel: { id: HOTFIX },
+          message: { ts: "1" },
+          response_url: "https://hooks.slack.test/r",
+          actions: [{ action_id: "pick_ticket", value: `${one.id}:301.000` }],
+        }),
+      ),
+    );
+    await made.settle();
+    expect(replies).toEqual(["Only the person who wrote it or a lead can pick."]);
+    expect(made.dispatched).toEqual([]);
+  });
+
+  it("keeps a ticket's number on its post when another closes", async () => {
+    const { two, app, settle, calls } = await setup();
+    await app.fetch(
+      api(`/tickets/${two.id}`, { method: "PATCH", body: JSON.stringify({ state: "closed" }) }),
+    );
+    await settle();
+    const u = calls.find((c) => c.method === "chat.update")?.args as {
+      blocks: { text: { text: string } }[];
+    };
+    expect(u.blocks[0]?.text.text.startsWith("*2.* ")).toBe(true);
   });
 });
 
@@ -1066,6 +1199,48 @@ describe("fixes off (risk never)", () => {
 });
 
 describe("queue and cron", () => {
+  it("reads the lead group once a week, keeps the copy if Slack says no, and drops leavers", async () => {
+    const s = store();
+    const { deps } = makeDeps(s);
+    const grouped = { ...target, slack: { ...target.slack, lead_group: "dev" } };
+    deps.targets = [grouped];
+    let groups: unknown = [
+      { handle: "dev", users: [MEMBER] },
+      { handle: "design", users: [DESIGNER] },
+    ];
+    let asked = 0;
+    const slack = deps.slack;
+    deps.slack = {
+      call: async (method, args) => {
+        if (method !== "usergroups.list") return slack.call(method, args);
+        asked++;
+        if (groups instanceof Error) throw groups;
+        return { usergroups: groups } as never;
+      },
+    };
+    const leads = async () => (await withGroupLeads(s, [grouped]))[0]?.slack.leads;
+    const day = (n: number) => new Date(Date.now() + n * 86_400_000);
+    expect(await leads()).toEqual([LEAD]);
+    // Nothing saved yet, so the first tick reads it.
+    await tick(deps, day(0));
+    expect(await leads()).toEqual([LEAD, MEMBER]);
+    groups = [{ handle: "dev", users: [] }];
+    await tick(deps, day(6));
+    expect(asked).toBe(1);
+    expect(await leads()).toEqual([LEAD, MEMBER]);
+    // Due, but Slack says no (before the app is reinstalled with usergroups:read).
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    groups = new Error("slack usergroups.list: missing_scope");
+    await tick(deps, day(7));
+    expect(quiet).toHaveBeenCalledWith("lead groups:", "slack usergroups.list: missing_scope");
+    quiet.mockRestore();
+    expect(await leads()).toEqual([LEAD, MEMBER]);
+    groups = [{ handle: "dev", users: [] }];
+    await tick(deps, day(7));
+    expect(asked).toBe(3);
+    expect(await leads()).toEqual([LEAD]);
+  });
+
   it("starts the watcher every tick while a fix is out, and not otherwise", async () => {
     const s = store();
     const { deps, dispatched } = makeDeps(s);
@@ -1073,12 +1248,13 @@ describe("queue and cron", () => {
     await newTicket(s, { ...base, message_id: "m1", state: "routed" });
     await tick(deps);
     expect(watches()).toEqual([]);
-    // Pushed under pr_gate none, no PR yet: the watcher is what finds the one a lead opens.
+    // An open PR gets the watcher.
     const t = await newTicket(s, {
       ...base,
       message_id: "m2",
       state: "pr_open",
       branch: "hotfix/x-abc123",
+      pr_number: 4,
     });
     await tick(deps);
     expect(watches()).toEqual([{ type: "watch", payload: { target: T } }]);
@@ -1131,7 +1307,7 @@ describe("queue and cron", () => {
     });
     await s.updateTicket(t.id, { state: "running" });
     await env.DB.prepare("update tickets set running_at = ?")
-      .bind(new Date(Date.now() - 71 * 60_000).toISOString())
+      .bind(new Date(Date.now() - 131 * 60_000).toISOString())
       .run();
     await s.createGrant({
       hash: "h",
@@ -1156,7 +1332,31 @@ describe("queue and cron", () => {
     expect(retry).toBeTruthy();
   });
 
-  it("posts the digest once a day, with the Figma reminder 14 days out, escaped", async () => {
+  it("sends a follow-up past its time limit back to its PR, fails a fix, and gives both 130 minutes", async () => {
+    const s = store();
+    const running = async (id: string, mode: string, minutes: number) => {
+      const t = await newTicket(s, { ...base, message_id: id, state: "queued" });
+      await s.updateTicket(t.id, { state: "running" });
+      await s.setInputs(t.id, JSON.stringify({ mode }));
+      await env.DB.prepare("update tickets set running_at = ? where id = ?")
+        .bind(new Date(Date.now() - minutes * 60_000).toISOString(), t.id)
+        .run();
+      return t.id;
+    };
+    const followup = await running("a", "followup", 131);
+    const redo = await running("b", "redo", 131);
+    const fix = await running("c", "fix", 131);
+    const slow = await running("d", "followup", 120);
+    const { deps } = makeDeps(s);
+    await tick(deps);
+    const state = async (id: string) => (await s.getTicket(id))?.state;
+    expect([await state(followup), await state(redo)]).toEqual(["pr_open", "pr_open"]);
+    expect((await s.getTicket(followup))?.error).toBe("the job ran past its time limit");
+    expect(await state(fix)).toBe("failed");
+    expect(await state(slow)).toBe("running");
+  });
+
+  it("posts the digest once a day, escaped", async () => {
     const s = store();
     await newTicket(s, {
       ...base,
@@ -1166,20 +1366,13 @@ describe("queue and cron", () => {
       summary: "<!here> sticky navbar",
       section: "navbar",
     });
-    const expiring = {
+    const two = {
       ...target,
       // A second listed channel is only for intake: nothing posts there.
       slack: { ...target.slack, channels: [HOTFIX, QA] },
-      areas: target.areas.map((a) => ({
-        ...a,
-        design: a.design && {
-          ...a.design,
-          figma: { file: "K", page: "1:2", token_expires: "2026-12-16" },
-        },
-      })),
     };
     const { deps, calls } = makeDeps(s);
-    deps.targets = [expiring];
+    deps.targets = [two];
     const at = new Date("2026-12-01T17:02:00Z");
     await tick(deps, at);
     await tick(deps, at);
@@ -1188,11 +1381,105 @@ describe("queue and cron", () => {
       .map((c) => String(c.args.text));
     expect(posts.filter((p) => p.includes("digest"))).toHaveLength(1);
     expect(posts.find((p) => p.includes("digest"))).toContain("&lt;!here&gt; sticky navbar");
-    expect(posts.some((p) => p.includes("expires in 14 days"))).toBe(true);
     expect(calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args.channel)).toEqual(
-      [HOTFIX, HOTFIX],
+      [HOTFIX],
     );
     expect(digestText(target, [], true)).toBeNull();
+  });
+
+  it("lists routed design tickets with the opinions, and marks both digested", async () => {
+    const s = store();
+    const routed = (kind: string, summary: string) =>
+      newTicket(s, { ...base, kind, message_id: summary, state: "routed", summary });
+    const op = await routed("opinion", "sticky navbar");
+    const design = await routed("design", "lights behind the shelf");
+    const digest = digestText(target, [op, design], true);
+    expect(digest?.text).toContain("Design calls for leads");
+    expect(digest?.text).toContain("lights behind the shelf");
+    expect(digest?.digested).toEqual([op.id, design.id]);
+  });
+});
+
+describe("token reminders", () => {
+  const at = new Date("2026-12-01T17:02:00Z");
+  const ago = (days: number) => new Date(at.getTime() - days * 86_400_000).toISOString();
+  const posted = (calls: { method: string; args: Record<string, unknown> }[]) =>
+    calls
+      .filter((c) => c.method === "chat.postMessage")
+      .map((c) => ({ channel: c.args.channel, text: String(c.args.text) }));
+  const planKey = `claude-plan-${LEAD}/CLAUDE_CODE_OAUTH_TOKEN`;
+
+  it("reminds a plan owner 14, 7 and 1 days before their token is a year old, in one hotfix channel", async () => {
+    const { deps, calls, github } = makeDeps(store());
+    deps.planOwners = [LEAD];
+    const days = async (n: number) => {
+      calls.length = 0;
+      github.secrets[planKey] = ago(n);
+      await daily(deps, at);
+      return posted(calls);
+    };
+    expect(await days(350)).toEqual([]);
+    expect(await days(351)).toEqual([
+      { channel: HOTFIX, text: expect.stringContaining(`<@${LEAD}>`) },
+    ]);
+    expect((await days(351))[0]?.text).toContain("/hotfix connect");
+    expect(await days(358)).toHaveLength(1);
+    expect(await days(364)).toHaveLength(1);
+    expect(await days(365)).toEqual([]);
+  });
+
+  it("skips a plan owner with no date, and carries on when GitHub fails", async () => {
+    const s = store();
+    await newTicket(s, {
+      ...base,
+      kind: "opinion",
+      message_id: "m",
+      state: "routed",
+      summary: "sticky navbar",
+      section: "navbar",
+    });
+    const { deps, calls, github } = makeDeps(s);
+    deps.planOwners = [LEAD];
+    await tick(deps, at);
+    expect(posted(calls)).toHaveLength(1);
+    expect(posted(calls)[0]?.text).toContain("digest");
+    github.fail = true;
+    github.secrets[planKey] = ago(351);
+    calls.length = 0;
+    await newTicket(s, {
+      ...base,
+      message_id: "n",
+      state: "routed",
+      kind: "opinion",
+      summary: "x",
+    });
+    await tick(deps, new Date(at.getTime() + 86_400_000));
+    expect(posted(calls).filter((p) => p.text.includes("digest"))).toHaveLength(1);
+    expect(posted(calls).filter((p) => !p.text.includes("digest"))).toEqual([]);
+  });
+
+  it("keeps going when a post fails: the next target's digest still goes out, and the failed one retries", async () => {
+    const s = store();
+    const other = { ...target, id: "other", slack: { channels: ["C0OTHER001"], leads: [LEAD] } };
+    const mk = (tg: string, m: string) =>
+      newTicket(s, { ...base, target: tg, kind: "opinion", message_id: m, state: "routed" });
+    const first = await mk(T, "m1");
+    await mk("other", "m2");
+    const { deps, calls } = makeDeps(s);
+    deps.targets = [target, other];
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const call = deps.slack.call;
+    deps.slack = {
+      call: async (method, args) => {
+        if (method === "chat.postMessage" && args.channel === HOTFIX) throw new Error("slack down");
+        return call(method, args);
+      },
+    };
+    await daily(deps, at);
+    expect(posted(calls).map((p) => p.channel)).toEqual(["C0OTHER001"]);
+    expect((await s.getTicket(first.id))?.digested_at).toBeNull();
+    expect(err).toHaveBeenCalled();
+    err.mockRestore();
   });
 });
 
@@ -1231,6 +1518,21 @@ describe("ticket API", () => {
     expect((await patch({ state: "routed" })).status).toBe(409);
   });
 
+  // The preview columns stay in D1, but nothing writes them anymore, so a patch can't either.
+  it("drops preview_url and preview_warned from a patch", async () => {
+    const s = store();
+    const t = await newTicket(s, { ...base, message_id: "m", state: "pr_open" });
+    const app = createApp(makeDeps(s).deps);
+    const body = JSON.stringify({ preview_url: "https://p.test", preview_warned: 1, error: "x" });
+    expect((await app.fetch(api(`/tickets/${t.id}`, { method: "PATCH", body }))).status).toBe(200);
+    const row = await env.DB.prepare(
+      "select preview_url, preview_warned, error from tickets where id = ?",
+    )
+      .bind(t.id)
+      .first();
+    expect(row).toEqual({ preview_url: null, preview_warned: 0, error: "x" });
+  });
+
   it("only reads and writes the settings jobs need", async () => {
     const s = store();
     await s.setSetting("gh_token", JSON.stringify({ token: "ghs_secret" }));
@@ -1243,32 +1545,48 @@ describe("ticket API", () => {
     expect(
       (await app.fetch(api(`/settings/paused:${T}`, { method: "PUT", body: "1" }))).status,
     ).toBe(403);
-    expect((await app.fetch(api(`/settings/frames:${T}`))).status).toBe(200);
+    // Figma and the frame pack are gone, and so are their keys, even with an old row left behind.
+    for (const key of [`figma:${T}:site`, `design:${T}:site`, `frames:${T}`]) {
+      const read = await app.fetch(api(`/settings/${key}`));
+      const write = await app.fetch(api(`/settings/${key}`, { method: "PUT", body: "{}" }));
+      expect([read.status, write.status], key).toEqual([403, 403]);
+    }
+    // Open the PR and Push to the PR are gone, and so are their keys, even with an old row left.
+    for (const key of ["push:abc234", "pr:abc234"]) {
+      const read = await app.fetch(api(`/settings/${key}`));
+      const write = await app.fetch(api(`/settings/${key}`, { method: "PUT", body: "{}" }));
+      expect([read.status, write.status], key).toEqual([403, 403]);
+    }
+    // The watcher's note on a ticket whose PR closed.
+    const closed = "/settings/pr_closed:abc234";
+    const put = await app.fetch(api(closed, { method: "PUT", body: JSON.stringify({ n: 5 }) }));
+    expect(put.status).toBe(204);
+    expect(await (await app.fetch(api(closed))).json()).toEqual({ n: 5 });
+    expect((await app.fetch(api(closed, { method: "DELETE" }))).status).toBe(204);
+    expect((await app.fetch(api(closed))).status).toBe(404);
+    expect((await app.fetch(api("/settings/pr_closing:abc234"))).status).toBe(403);
+    // The watcher's note that a ticket's PR reached staging.
+    const staged = "/settings/staged:abc234";
+    const at = JSON.stringify({ at: "2026-12-12T00:00:00.000Z" });
+    expect((await app.fetch(api(staged, { method: "PUT", body: at }))).status).toBe(204);
+    expect(await (await app.fetch(api(staged))).json()).toEqual({ at: "2026-12-12T00:00:00.000Z" });
+    expect((await app.fetch(api(staged, { method: "DELETE" }))).status).toBe(204);
+    expect((await app.fetch(api(staged))).status).toBe(404);
+    expect((await app.fetch(api("/settings/staging:abc234"))).status).toBe(403);
   });
 
-  it("hands out the Figma render lease to one holder at a time", async () => {
+  it("has no Figma lease or frame refresh routes", async () => {
     const app = createApp(makeDeps(store()).deps);
-    const take = () =>
-      app.fetch(
-        api(`/leases/figma-render:${T}`, {
-          method: "POST",
-          body: JSON.stringify({ seconds: 600 }),
-        }),
-      );
-    expect((await take()).status).toBe(204);
-    expect((await take()).status).toBe(409);
-    await app.fetch(api(`/leases/figma-render:${T}`, { method: "DELETE" }));
-    expect((await take()).status).toBe(204);
-    expect((await app.fetch(api("/leases/gh_token", { method: "POST", body: "{}" }))).status).toBe(
-      403,
-    );
+    const body = JSON.stringify({ target: T, seconds: 600 });
+    for (const path of [`/leases/figma-render:${T}`, "/frames/refresh"])
+      expect((await app.fetch(api(path, { method: "POST", body }))).status, path).toBe(404);
   });
 });
 
 describe("github webhooks", () => {
   const repository = { full_name: "nwplus/external-templates" };
 
-  it("dispatches watch for the target's own hotfix PRs and bot comments only", async () => {
+  it("dispatches watch for the target's own hotfix PRs only, and ignores comments", async () => {
     const s = store();
     await newTicket(s, { ...base, message_id: "m", state: "pr_open", pr_number: 42 });
     const { deps, dispatched, settle } = makeDeps(s);
@@ -1292,18 +1610,13 @@ describe("github webhooks", () => {
       repository,
       pull_request: { number: 42, head: { ref: "feature/x", repo: repository } },
     });
-    await send("issue_comment", {
-      action: "created",
-      repository,
-      issue: { number: 42, pull_request: {} },
-      comment: { user: { login: "someone" } },
-    });
-    await send("issue_comment", {
+    const comment = await send("issue_comment", {
       action: "created",
       repository,
       issue: { number: 42, pull_request: {} },
       comment: { user: { login: "github-actions[bot]" } },
     });
+    expect(comment.status).toBeLessThan(300);
     await send("workflow_run", {
       action: "completed",
       repository,
@@ -1318,13 +1631,10 @@ describe("github webhooks", () => {
     );
     await settle();
     expect(unsigned.status).toBe(401);
-    expect(dispatched).toEqual([
-      { type: "watch", payload: { target: T } },
-      { type: "watch", payload: { target: T } },
-    ]);
+    expect(dispatched).toEqual([{ type: "watch", payload: { target: T } }]);
   });
 
-  it("learns a PR number when a lead opens the PR for a pushed branch", async () => {
+  it("doesn't link a PR to a ticket by its branch", async () => {
     const s = store();
     const t = await newTicket(s, {
       ...base,
@@ -1334,7 +1644,7 @@ describe("github webhooks", () => {
       channel: HOTFIX,
       thread_ts: "600.000",
     });
-    const { deps, settle, calls } = makeDeps(s);
+    const { deps, dispatched, settle, calls } = makeDeps(s);
     await createApp(deps).fetch(
       await githubRequest("pull_request", {
         action: "opened",
@@ -1347,14 +1657,9 @@ describe("github webhooks", () => {
       }),
     );
     await settle();
-    expect((await s.getTicket(t.id))?.pr_number).toBe(77);
-    expect(calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args)).toEqual([
-      expect.objectContaining({
-        channel: HOTFIX,
-        thread_ts: "600.000",
-        text: "PR: <https://github.com/nwplus/external-templates/pull/77|#77>",
-      }),
-    ]);
+    expect((await s.getTicket(t.id))?.pr_number).toBeNull();
+    expect(dispatched).toEqual([]);
+    expect(calls.filter((c) => c.method === "chat.postMessage")).toEqual([]);
   });
 });
 
@@ -1573,6 +1878,24 @@ describe("OIDC grants", () => {
     });
   });
 
+  it("posts a run's shots to the thread once per grant", async () => {
+    const { app, grant, calls } = await setup();
+    const token = await grant();
+    const complete = (files: { id: string; title: string }[]) =>
+      app.fetch(
+        new Request("https://bot.test/grant/upload/complete", {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+          body: JSON.stringify({ files, comment: "Before / After" }),
+        }),
+      );
+    // A bad request doesn't use up the one post.
+    expect((await complete([])).status).toBe(400);
+    expect((await complete([{ id: "F0ABCDEF1", title: "After" }])).status).toBe(204);
+    expect((await complete([{ id: "F0ABCDEF2", title: "After" }])).status).toBe(429);
+    expect(calls.filter((c) => c.method === "files.completeUploadExternal")).toHaveLength(1);
+  });
+
   it("takes the fix result with the grant and gives it to publish with the API secret", async () => {
     const { t, app, grant } = await setup();
     const token = await grant();
@@ -1591,7 +1914,7 @@ describe("OIDC grants", () => {
 
   describe("Anthropic proxy", () => {
     const stream = (inTok: number, outTok: number, model = "claude-opus-5-5", end = true) =>
-      `event: message_start\ndata: {"type":"message_start","message":{"model":"${model}","usage":{"input_tokens":${inTok},"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}}\n\n` +
+      `event: message_start\ndata: {"type":"message_start","message":{"model":"${model}","stop_reason":null,"usage":{"input_tokens":${inTok},"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}}\n\n` +
       (end
         ? `event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":${outTok}}}\n\n`
         : "");
@@ -1647,6 +1970,73 @@ describe("OIDC grants", () => {
       expect(g.spent).toBeGreaterThan(0.2);
     });
 
+    it("charges the whole reservation for a stream cut off after message_start and a few pings", async () => {
+      const { app, grant, settle, setSse } = await setup();
+      const ping = 'event: ping\ndata: {"type": "ping"}\n\n';
+      setSse(stream(1000, 0, "claude-opus-5-5", false) + ping.repeat(3));
+      await (await call(app, await grant(), { max_tokens: 10_000 })).text();
+      await settle();
+      const g = (await env.DB.prepare("select spent from grants").first()) as { spent: number };
+      expect(g.spent).toBeGreaterThan(0.2);
+    });
+
+    it("reserves a fixed amount per screenshot, not its base64's length", async () => {
+      const { app, grant, settle, setSse } = await setup();
+      // No final usage, so the whole reservation is what gets charged.
+      setSse(stream(1000, 0, "claude-opus-5-5", false));
+      const image = {
+        type: "image",
+        source: { type: "base64", media_type: "image/png", data: "A".repeat(300_000) },
+      };
+      await (
+        await call(app, await grant(), {
+          max_tokens: 1000,
+          messages: [
+            {
+              role: "user",
+              content: [image, { type: "tool_result", tool_use_id: "t1", content: [image] }],
+            },
+          ],
+        })
+      ).text();
+      await settle();
+      const g = (await env.DB.prepare("select spent from grants").first()) as { spent: number };
+      // By length the two images alone reserve 200k tokens ($0.80). At 5000 each it's $0.04, plus
+      // $0.02 of output.
+      expect(g.spent).toBeGreaterThan(0.06);
+      expect(g.spent).toBeLessThan(0.1);
+    });
+
+    it("still proxies a body whose messages are malformed", async () => {
+      const { app, grant, setSse } = await setup();
+      setSse(stream(10, 10));
+      const token = await grant();
+      const bad = [
+        "nope",
+        null,
+        { x: 1 },
+        [
+          null,
+          "a",
+          { content: "a" },
+          { content: [null, { type: "image" }, { type: "image", source: null }] },
+        ],
+        [
+          {
+            content: [
+              { type: "tool_result", content: "text" },
+              { type: "tool_result", content: null },
+            ],
+          },
+        ],
+      ];
+      for (const messages of bad) {
+        const res = await call(app, token, { messages });
+        expect(res.status).toBe(200);
+        await res.text();
+      }
+    });
+
     it("refuses calls that would pass the cap, a third concurrent call, and unknown models or server tools", async () => {
       const { app, grant, setSse } = await setup();
       setSse(stream(10, 10));
@@ -1666,6 +2056,45 @@ describe("OIDC grants", () => {
       expect((await call(app, token)).status).toBe(403);
     });
 
+    it("refuses a max_tokens that isn't a positive integer and leaves the grant's spend alone", async () => {
+      const { app, grant, setSse } = await setup();
+      setSse(stream(10, 10));
+      const token = await grant();
+      for (const max_tokens of [-1_000_000_000, 0, 1.5, "1000", null])
+        expect((await call(app, token, { max_tokens })).status, String(max_tokens)).toBe(400);
+      const g = (await env.DB.prepare("select spent, inflight from grants").first()) as {
+        spent: number;
+        inflight: number;
+      };
+      expect(g).toEqual({ spent: 0, inflight: 0 });
+    });
+
+    it("refuses fields that raise the price or hide what's billed, and lets their defaults through", async () => {
+      const { app, grant, setSse } = await setup();
+      setSse(stream(10, 10));
+      const token = await grant();
+      for (const extra of [
+        { speed: "fast" },
+        { inference_geo: "us" },
+        { fallbacks: "default" },
+        { fallbacks: [{ model: "claude-opus-4-8", max_tokens: 128_000 }] },
+        { thread: { type: "create" } },
+      ])
+        expect((await call(app, token, extra)).status, JSON.stringify(extra)).toBe(400);
+      for (const extra of [{ speed: "standard" }, { inference_geo: "global" }]) {
+        const res = await call(app, token, extra);
+        expect(res.status, JSON.stringify(extra)).toBe(200);
+        await res.text();
+      }
+    });
+
+    it("refuses a plan run's grant, since those runs call Anthropic on the lead's own plan", async () => {
+      const { s, t, app, grant, setSse } = await setup();
+      setSse(stream(10, 10));
+      await s.setAuth(t.id, "subscription");
+      expect((await call(app, await grant())).status).toBe(403);
+    });
+
     it("stops while paused or past the day's budget", async () => {
       const { s, app, grant, setSse } = await setup();
       setSse(stream(10, 10));
@@ -1675,6 +2104,25 @@ describe("OIDC grants", () => {
       await s.setSetting(`paused:${T}`, "0");
       await s.addCost("x", T, 40);
       expect((await call(app, token)).status).toBe(403);
+    });
+
+    it("counts a call in flight against the day's budget, then settles the day to what it cost", async () => {
+      const { s, app, grant, settle, setSse } = await setup();
+      setSse(stream(100, 100));
+      const token = await grant();
+      await s.addCost("x", T, 39.7);
+      // About $0.20 reserved each, so a second one doesn't fit while the first is out.
+      const first = await call(app, token, { max_tokens: 10_000 });
+      expect(first.status).toBe(200);
+      expect((await call(app, token, { max_tokens: 10_000 })).status).toBe(403);
+      await first.text();
+      await settle();
+      const again = await call(app, token, { max_tokens: 10_000 });
+      expect(again.status).toBe(200);
+      await again.text();
+      await settle();
+      // Each cost 100 in at $4/M and 100 out at $20/M.
+      expect(await s.spentToday(T)).toBeCloseTo(39.7 + 2 * 0.0024, 6);
     });
 
     it("answers 529 when Anthropic can't be reached, so Claude Code waits and retries", async () => {
@@ -1778,6 +2226,54 @@ describe("github dispatch", () => {
   });
 });
 
+describe("read-only GitHub checks", () => {
+  const requests: { method: string; url: string }[] = [];
+  const json = (body: unknown) => Response.json(body);
+  const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname.replace("/repos/nwplus/nwPatch", "");
+    requests.push({ method: init?.method ?? "GET", url: path });
+    if (path === "/environments/claude-plan-B")
+      return json({
+        deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
+      });
+    if (path === "/environments/claude-plan-B/deployment-branch-policies")
+      return json({ branch_policies: [{ name: "main", type: "branch" }] });
+    if (path === "/environments/claude-plan-C") return json({ deployment_branch_policy: null });
+    if (path === "/environments/claude-plan-B/secrets/CLAUDE_CODE_OAUTH_TOKEN")
+      return json({ updated_at: "2026-12-01T00:00:00Z" });
+    if (path === "/actions/secrets/FIGMA_TOKEN")
+      return json({ updated_at: "2026-11-01T00:00:00Z" });
+    if (path === "/environments/claude-plan-D") return new Response("no", { status: 500 });
+    return new Response(null, { status: 404 });
+  }) as typeof fetch;
+  const reads = async () => {
+    const { githubReads } = await import("../src/github.ts");
+    return githubReads(
+      { BOT_REPO: "nwplus/nwPatch", GITHUB_DISPATCH_TOKEN: "t" },
+      store(),
+      fakeFetch,
+    );
+  };
+
+  it("reads whether a plan's environment exists and is limited to main", async () => {
+    const r = await reads();
+    expect(await r.environment("claude-plan-A")).toBe("missing");
+    expect(await r.environment("claude-plan-B")).toBe("main-only");
+    expect(await r.environment("claude-plan-C")).toBe("open");
+    await expect(r.environment("claude-plan-D")).rejects.toThrow();
+  });
+
+  it("reads when a secret last changed, and never asks for more than a GET", async () => {
+    const r = await reads();
+    expect(await r.secretUpdatedAt("CLAUDE_CODE_OAUTH_TOKEN", "claude-plan-B")).toBe(
+      "2026-12-01T00:00:00Z",
+    );
+    expect(await r.secretUpdatedAt("FIGMA_TOKEN")).toBe("2026-11-01T00:00:00Z");
+    expect(await r.secretUpdatedAt("FIGMA_TOKEN", "claude-plan-A")).toBeNull();
+    expect(requests.every((q) => q.method === "GET")).toBe(true);
+  });
+});
+
 describe("fixes on a lead's own Claude plan", () => {
   const press = (user: string, action_id: string, value: string) =>
     interaction({
@@ -1789,11 +2285,16 @@ describe("fixes on a lead's own Claude plan", () => {
       actions: [{ action_id, value }],
     });
 
-  async function setup(state = "routed", auth: "api" | "subscription" = "api") {
+  async function setup(
+    state = "routed",
+    auth: "api" | "subscription" = "api",
+    on: string = base.target,
+  ) {
     const s = store();
     await message(s, `${QA}-50.000`, MEMBER);
     let t = await newTicket(s, {
       ...base,
+      target: on,
       message_id: `${QA}-50.000`,
       state: "queued",
       channel: HOTFIX,
@@ -1803,6 +2304,7 @@ describe("fixes on a lead's own Claude plan", () => {
       t = (await s.updateTicket(t.id, { state: state as "routed" })) as Ticket;
     if (auth === "subscription") await s.setAuth(t.id, "subscription");
     const made = makeDeps(s);
+    made.deps.targets = [target, privateTarget];
     made.deps.planOwners = [OWNER, OWNER2];
     const replies: string[] = [];
     made.deps.fetcher = async (_u, init) => {
@@ -1825,12 +2327,24 @@ describe("fixes on a lead's own Claude plan", () => {
     return { s, t, app, click, claim, replies, noPlanRuns, ...made };
   }
 
-  it("refuses a lead who hasn't connected a plan, with the setup link", async () => {
+  it("keeps plan owners in the database, counting only leads of targets that aren't frozen", async () => {
+    const s = store();
+    expect(await s.addPlanOwner(LEAD, "2026-12-11T00:00:00Z")).toBe(true);
+    expect(await s.addPlanOwner(LEAD, "2026-12-12T00:00:00Z")).toBe(false);
+    await s.addPlanOwner(MEMBER, "2026-12-11T00:00:00Z"); // not a lead anywhere
+    expect(await loadPlanOwners(s, [target])).toEqual([LEAD]);
+    expect(await loadPlanOwners(s, [{ ...target, phase: "frozen" }])).toEqual([]);
+    expect((await s.planOwnerRows()).find((r) => r.user === LEAD)?.connected_at).toBe(
+      "2026-12-12T00:00:00Z",
+    );
+    expect(await s.removePlanOwner(LEAD)).toBe(true);
+    expect(await s.removePlanOwner(LEAD)).toBe(false);
+  });
+
+  it("points someone who hasn't connected a plan to /hotfix connect", async () => {
     const { click, replies, dispatched } = await setup();
     await click(LEAD, "fix_subscription");
-    expect(replies).toEqual([
-      "Connect your Claude plan first: <https://docs.test/setup|how to connect it>.",
-    ]);
+    expect(replies).toEqual([expect.stringContaining("/hotfix connect")]);
     expect(dispatched).toEqual([]);
   });
 
@@ -1874,6 +2388,51 @@ describe("fixes on a lead's own Claude plan", () => {
     expect(dispatched).toEqual([]);
   });
 
+  it("starts one run for a double-click on a plan button", async () => {
+    const { s, t, click, replies, dispatched } = await setup("queued", "subscription");
+    await s.updateTicket(t.id, { state: "running" });
+    await s.updateTicket(t.id, { state: "pr_open" });
+    await click(OWNER, "followup_subscription", `${t.id}|701.000`);
+    await click(OWNER, "followup_subscription", `${t.id}|701.000`);
+    expect(dispatched.map((x) => x.type)).toEqual(["followup"]);
+    expect(replies).toEqual(["Already starting."]);
+  });
+
+  it("puts the ticket back and says so when GitHub doesn't take a plan fix", async () => {
+    const { s, t, deps, click, replies, dispatched } = await setup("routed");
+    const send = deps.dispatch;
+    deps.dispatch = async () => {
+      throw new Error("github dispatch: 502");
+    };
+    await click(OWNER, "fix_subscription");
+    const after = await s.getTicket(t.id);
+    expect([after?.state, after?.dispatched_at, after?.auth]).toEqual(["routed", null, "api"]);
+    expect(replies).toEqual([
+      "GitHub didn't take the job, so the fix didn't start. Press again in a minute.",
+    ]);
+    // The press that didn't start holds nothing up.
+    deps.dispatch = send;
+    await click(OWNER, "fix_subscription");
+    expect(dispatched.map((x) => x.type)).toEqual(["fix"]);
+  });
+
+  it("frees the ticket and says so when GitHub doesn't take a plan follow-up", async () => {
+    const { s, t, deps, click, replies, dispatched } = await setup("queued", "subscription");
+    await s.updateTicket(t.id, { state: "running" });
+    await s.updateTicket(t.id, { state: "pr_open" });
+    const send = deps.dispatch;
+    deps.dispatch = async () => {
+      throw new Error("github dispatch: 502");
+    };
+    await click(OWNER, "followup_subscription", `${t.id}|701.000`);
+    expect(replies).toEqual([
+      "GitHub didn't take the job, so the follow-up didn't start. Press again in a minute.",
+    ]);
+    deps.dispatch = send;
+    await click(OWNER, "followup_subscription", `${t.id}|701.000`);
+    expect(dispatched.map((x) => x.type)).toEqual(["followup"]);
+  });
+
   it("lets two presses use the same person's plan at once", async () => {
     const { s, click, dispatched } = await setup();
     const other = await newTicket(s, { ...base, message_id: "m2", state: "routed" });
@@ -1882,11 +2441,11 @@ describe("fixes on a lead's own Claude plan", () => {
     expect(dispatched.filter((x) => x.payload.auth === "subscription")).toHaveLength(2);
   });
 
-  it("is off with an empty list", async () => {
+  it("points to /hotfix connect when nobody has connected a plan", async () => {
     const { deps, click, replies, dispatched } = await setup();
     deps.planOwners = [];
     await click(OWNER, "fix_subscription");
-    expect(replies[0]).toContain("turned off");
+    expect(replies[0]).toContain("/hotfix connect");
     expect(dispatched).toEqual([]);
   });
 
@@ -1967,6 +2526,37 @@ describe("fixes on a lead's own Claude plan", () => {
     expect(await (await claim("r9", "followup")).json()).toEqual({ owner: OWNER });
   });
 
+  it("asks for the plan follow-up once a reply that came in during the run can start", async () => {
+    const { s, t, app, deps, calls, dispatched, settle } = await setup("queued", "subscription");
+    await s.updateTicket(t.id, { state: "running" });
+    await app.fetch(
+      await slackRequest(
+        "/slack/events",
+        event({
+          type: "message",
+          channel: HOTFIX,
+          ts: "701.000",
+          thread_ts: "700.000",
+          user: MEMBER,
+          text: "still off",
+        }),
+      ),
+    );
+    await settle();
+    const asks = () =>
+      calls.filter((c) => JSON.stringify(c.args.blocks ?? "").includes("followup_subscription"));
+    expect(asks()).toEqual([]);
+    await app.fetch(
+      api(`/tickets/${t.id}`, { method: "PATCH", body: JSON.stringify({ state: "pr_open" }) }),
+    );
+    await settle();
+    // The cron looks at waiting follow-ups every 5 minutes, and mustn't ask again.
+    await tick(deps);
+    expect(asks()).toHaveLength(1);
+    expect(JSON.stringify(asks()[0]?.args.blocks)).toContain(`"${t.id}|701.000"`);
+    expect(dispatched.filter((x) => x.type === "followup")).toEqual([]);
+  });
+
   it("redoes a conflicting PR on a connected lead's press, once the watcher saw the conflict", async () => {
     const { s, t, click, claim, replies, dispatched } = await setup("queued", "subscription");
     await s.updateTicket(t.id, { state: "running" });
@@ -1996,6 +2586,31 @@ describe("fixes on a lead's own Claude plan", () => {
     expect(waiting?.args.text).toMatch(
       new RegExp(`^<@${OWNER}> <@${OWNER2}>, this waits for your Claude plan\\. `),
     );
+  });
+
+  it("treats a private target as having no key: the queue sends it to the plan button", async () => {
+    const { s, t, deps, calls, dispatched } = await setup("queued", "api", "platform");
+    expect(deps.secrets.anthropic).not.toBe("");
+    await drainQueue(deps, privateTarget);
+    expect(dispatched).toEqual([]);
+    expect((await s.getTicket(t.id))?.state).toBe("routed");
+    const waiting = calls.find((c) =>
+      JSON.stringify(c.args.blocks ?? "").includes("Fix with my Claude plan"),
+    );
+    expect(waiting?.args.text).toContain("Fixes only run on a lead's Claude plan right now");
+  });
+
+  it("leaves Retry off a stopped private ticket even with a key", async () => {
+    const { t, app, deps, calls, settle } = await setup("running", "api", "platform");
+    expect(deps.secrets.anthropic).not.toBe("");
+    const body = JSON.stringify({ state: "failed", error: "the agent stopped" });
+    await app.fetch(api(`/tickets/${t.id}`, { method: "PATCH", body }));
+    await settle();
+    const stopped = calls.find((c) => String(c.args.text).includes("This one stopped"));
+    const blocks = JSON.stringify(stopped?.args.blocks);
+    expect(blocks).toContain("fix_subscription");
+    expect(blocks).not.toContain('"retry"');
+    expect(blocks).not.toContain("fix_anyway");
   });
 
   it("tells the jobs whether the plan buttons are on, who has them, and whether the Worker holds a key", async () => {
@@ -2042,5 +2657,367 @@ describe("fixes on a lead's own Claude plan", () => {
       `<@${OWNER}> <@${OWNER2}>, this waits for your Claude plan. Fixes only run on a lead's Claude plan right now, so this waits for Fix with my Claude plan.`,
     ]);
     expect(JSON.stringify(notes[0]?.args.blocks)).toContain("fix_subscription");
+  });
+});
+
+describe("connecting a Claude plan", () => {
+  const SECRET = `claude-plan-${LEAD}/CLAUDE_CODE_OAUTH_TOKEN`;
+
+  function setup() {
+    const s = store();
+    const made = makeDeps(s);
+    const replies: string[] = [];
+    made.deps.fetcher = async (_u, init) => {
+      replies.push(JSON.parse(String(init?.body)).text);
+      return new Response("ok");
+    };
+    const app = createApp(made.deps);
+    const cmd = async (text: string, user = LEAD) =>
+      (await (
+        await app.fetch(
+          await slackRequest(
+            "/slack/commands",
+            new URLSearchParams({ text, user_id: user, channel_id: OUTSIDE }).toString(),
+          ),
+        )
+      ).json()) as { text: string; blocks?: unknown[] };
+    const press = async (user: string, action_id: string, value: string) => {
+      await app.fetch(
+        await slackRequest(
+          "/slack/interactions",
+          interaction({
+            type: "block_actions",
+            user: { id: user },
+            channel: { id: OUTSIDE },
+            message: { ts: "1" },
+            response_url: "https://hooks.slack.test/r",
+            actions: [{ action_id, value }],
+          }),
+        ),
+      );
+      await made.settle();
+    };
+    return { s, cmd, press, replies, ...made };
+  }
+
+  it("gives a lead the commands to connect their plan, with the environment step only when it's needed", async () => {
+    const { cmd, github } = setup();
+    const body = await cmd("connect");
+    const blocks = JSON.stringify(body.blocks);
+    expect(body.text + blocks).toContain("claude setup-token");
+    expect(blocks).toContain(`gh api -X PUT repos/${OIDC.repo}/environments/claude-plan-${LEAD}`);
+    expect(blocks).toContain(
+      `gh secret set CLAUDE_CODE_OAUTH_TOKEN --env claude-plan-${LEAD} --repo ${OIDC.repo}`,
+    );
+    expect(blocks).toContain('"action_id":"plan_check"');
+    github.envs[`claude-plan-${LEAD}`] = "main-only";
+    const done = JSON.stringify((await cmd("connect")).blocks);
+    expect(done).not.toContain("gh api");
+    expect(done).toContain("gh secret set");
+  });
+
+  it("only lets leads connect a plan", async () => {
+    const { cmd } = setup();
+    expect((await cmd("connect", MEMBER)).text).toContain("Only leads");
+  });
+
+  it("records a plan on Check once the environment and the token are there, and says so once in the hotfix channel", async () => {
+    const { s, press, github, calls } = setup();
+    github.envs[`claude-plan-${LEAD}`] = "main-only";
+    github.secrets[SECRET] = "2026-12-11T00:00:00Z";
+    await press(LEAD, "plan_check", LEAD);
+    await press(LEAD, "plan_check", LEAD);
+    expect(await s.planOwnerRows()).toEqual([{ user: LEAD, connected_at: "2026-12-11T00:00:00Z" }]);
+    const posts = calls.filter(
+      (c) =>
+        c.method === "chat.postMessage" &&
+        String(c.args.text).includes(`<@${LEAD}> connected their Claude plan`),
+    );
+    expect(posts.map((c) => c.args.channel)).toEqual([HOTFIX]);
+  });
+
+  it("says which step is missing on Check, and records nothing", async () => {
+    const { s, press, github, replies } = setup();
+    await press(LEAD, "plan_check", LEAD);
+    expect(replies.at(-1)).toContain("Step 2");
+    expect(replies.at(-1)).toContain("may not be able to see it");
+    github.envs[`claude-plan-${LEAD}`] = "open";
+    await press(LEAD, "plan_check", LEAD);
+    expect(replies.at(-1)).toContain("Step 2");
+    github.envs[`claude-plan-${LEAD}`] = "main-only";
+    await press(LEAD, "plan_check", LEAD);
+    expect(replies.at(-1)).toContain("Step 3");
+    expect(replies.at(-1)).toContain("may not be able to see it");
+    expect(await s.planOwnerRows()).toEqual([]);
+  });
+
+  it("says to try again when GitHub doesn't answer, and records nothing", async () => {
+    const { s, cmd, press, github, replies } = setup();
+    github.fail = true;
+    expect((await cmd("connect")).text).toContain("Try again");
+    await press(LEAD, "plan_check", LEAD);
+    expect(replies.at(-1)).toContain("Try again");
+    expect(await s.planOwnerRows()).toEqual([]);
+  });
+
+  it("says the bot's GitHub token can't read it on a 401 or 403, names the permission, and records nothing", async () => {
+    const { s, cmd, press, github, replies } = setup();
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    github.status = 403;
+    expect((await cmd("connect")).text).toContain("Actions read");
+    await press(LEAD, "plan_check", LEAD);
+    expect(replies.at(-1)).toContain("Actions read");
+    expect(replies.at(-1)).not.toContain("Try again");
+    expect(err).toHaveBeenCalledWith(expect.stringContaining("github"), expect.anything());
+    github.status = 0;
+    github.envs[`claude-plan-${LEAD}`] = "main-only";
+    github.secretStatus = 401;
+    await press(LEAD, "plan_check", LEAD);
+    expect(replies.at(-1)).toContain("Environments read");
+    github.status = 500;
+    await press(LEAD, "plan_check", LEAD);
+    expect(replies.at(-1)).toContain("Try again");
+    expect(await s.planOwnerRows()).toEqual([]);
+    err.mockRestore();
+  });
+
+  it("tells them how to store the token without admin, and where to see a missing step", async () => {
+    const { cmd, press, replies } = setup();
+    expect(JSON.stringify((await cmd("connect")).blocks)).toContain("--no-store");
+    await press(LEAD, "plan_check", LEAD);
+    expect(replies.at(-1)).toContain("repo admin");
+    expect(replies.at(-1)).not.toContain("Mackenzie");
+  });
+
+  it("posts nothing for a TBD hotfix channel, still replies, and replies even if the post fails", async () => {
+    const { s, press, github, calls, deps, replies } = setup();
+    github.envs[`claude-plan-${LEAD}`] = "main-only";
+    github.secrets[SECRET] = "2026-12-11T00:00:00Z";
+    deps.targets = [{ ...target, slack: { channels: ["CHANNEL_ID_TBD"], leads: [LEAD] } }];
+    await press(LEAD, "plan_check", LEAD);
+    expect(replies.at(-1)).toContain("Connected.");
+    expect(calls.filter((c) => c.method === "chat.postMessage")).toEqual([]);
+    await s.removePlanOwner(LEAD);
+    deps.targets = [target];
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const call = deps.slack.call;
+    deps.slack = {
+      call: async (method, args) => {
+        if (method === "chat.postMessage") throw new Error("slack down");
+        return call(method, args);
+      },
+    };
+    await press(LEAD, "plan_check", LEAD);
+    expect(replies.at(-1)).toContain("Connected.");
+    err.mockRestore();
+  });
+
+  it("says a plan wasn't connected on a second Disconnect press, and to revoke it in Claude settings", async () => {
+    const { s, press, replies } = setup();
+    await s.addPlanOwner(MEMBER, "2026-12-11T00:00:00Z");
+    await press(MEMBER, "plan_disconnect", MEMBER);
+    expect(replies.at(-1)).toContain("Claude settings");
+    await press(MEMBER, "plan_disconnect", MEMBER);
+    expect(replies.at(-1)).toContain("wasn't connected");
+    expect(replies.at(-1)).not.toContain("gh secret delete");
+  });
+
+  it("lets a lead disconnect any plan and anyone else only their own, with the gh line to delete the token", async () => {
+    const { s, cmd, press, replies } = setup();
+    await s.addPlanOwner(LEAD, "2026-12-11T00:00:00Z");
+    await s.addPlanOwner(MEMBER, "2026-12-11T00:00:00Z");
+    const buttons = (b: { blocks?: unknown[] }) =>
+      JSON.stringify(b.blocks).match(/"action_id":"plan_disconnect"/g)?.length;
+    const lead = await cmd("disconnect");
+    expect(buttons(lead)).toBe(2);
+    expect(JSON.stringify(lead.blocks)).toContain(`<@${LEAD}>`);
+    expect(JSON.stringify(lead.blocks)).toContain(`<@${MEMBER}>`);
+    const own = await cmd("disconnect", MEMBER);
+    expect(buttons(own)).toBe(1);
+    expect(JSON.stringify(own.blocks)).toContain(`<@${MEMBER}>`);
+    expect(JSON.stringify(own.blocks)).not.toContain(`<@${LEAD}>`);
+    await press(MEMBER, "plan_disconnect", LEAD);
+    expect(replies.at(-1)).toContain("Only leads");
+    expect((await s.planOwnerRows()).length).toBe(2);
+    await press(MEMBER, "plan_disconnect", MEMBER);
+    expect(replies.at(-1)).toContain(
+      `gh secret delete CLAUDE_CODE_OAUTH_TOKEN --env claude-plan-${MEMBER} --repo ${OIDC.repo}`,
+    );
+    expect((await s.planOwnerRows()).map((r) => r.user)).toEqual([LEAD]);
+  });
+});
+
+describe("the read token and baselines", () => {
+  const PNG = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]);
+  const TOKEN = `ghs_${"a".repeat(36)}`;
+  const PATH = "e2e/baselines/a/b.png";
+
+  async function setup(running = true, on = "platform") {
+    const s = store();
+    const t = await newTicket(s, {
+      ...base,
+      target: on,
+      message_id: "p",
+      state: "queued",
+      channel: HOTFIX,
+      thread_ts: "700.000",
+    });
+    if (running) await s.updateTicket(t.id, { state: "running" });
+    await s.setInputs(t.id, JSON.stringify({ mode: "fix" }));
+    const kit = await oidcKit();
+    const made = makeDeps(s);
+    made.deps.targets = [target, privateTarget];
+    made.deps.fetcher = async () => Response.json(kit.jwks);
+    const app = createApp(made.deps);
+    const token = running
+      ? (
+          (await (
+            await app.fetch(
+              new Request("https://bot.test/oidc/exchange", {
+                method: "POST",
+                headers: { authorization: `Bearer ${await kit.sign()}` },
+                body: JSON.stringify({ ticket_id: t.id }),
+              }),
+            )
+          ).json()) as { token: string }
+        ).token
+      : "";
+    const send = (path: string, init: RequestInit = {}, auth = token) =>
+      app.fetch(
+        new Request(`https://bot.test${path}`, {
+          ...init,
+          headers: { ...(auth && { authorization: `Bearer ${auth}` }), ...init.headers },
+        }),
+      );
+    const putBaseline = (path: string, body: BodyInit = PNG, headers: HeadersInit = {}) =>
+      send(`/grant/baselines/${path}`, { method: "PUT", body, headers });
+    const putToken = (token: string, id = t.id) =>
+      app.fetch(
+        api(`/tickets/${id}/read-token`, { method: "PUT", body: JSON.stringify({ token }) }),
+      );
+    return { s, t, app, made, send, putBaseline, putToken, token };
+  }
+
+  it("hands the read token over once, only for a running private ticket", async () => {
+    const { t, send, putToken, app } = await setup();
+    expect((await putToken("ghs_short")).status).toBe(400);
+    expect((await putToken("nope")).status).toBe(400);
+    expect((await send("/grant/read-token")).status).toBe(404);
+    expect((await putToken(TOKEN)).status).toBe(204);
+    const got = await send("/grant/read-token");
+    expect(await got.json()).toEqual({ token: TOKEN });
+    expect((await send("/grant/read-token")).status).toBe(404);
+    expect((await send("/grant/read-token", {}, "f".repeat(48))).status).toBe(401);
+    expect((await send("/grant/read-token", {}, "")).status).toBe(401);
+    expect(await store().getSetting(`read_token:${t.id}`)).toBeNull();
+    expect(
+      (await app.fetch(api("/tickets/nope/read-token", { method: "PUT", body: "{}" }))).status,
+    ).toBe(404);
+  });
+
+  it("refuses a read token for a public target or a ticket that isn't running", async () => {
+    expect((await (await setup(true, T)).putToken(TOKEN)).status).toBe(409);
+    expect((await (await setup(false)).putToken(TOKEN)).status).toBe(409);
+  });
+
+  it("protects the new api routes with the api secret", async () => {
+    const { t, app } = await setup();
+    const routes = [
+      ["PUT", `/api/tickets/${t.id}/read-token`],
+      ["GET", `/api/tickets/${t.id}/baselines/${PATH}?run=1`],
+      ["DELETE", `/api/tickets/${t.id}/baselines?run=1`],
+    ];
+    for (const [method, path] of routes) {
+      const bare = await app.fetch(new Request(`https://bot.test${path}`, { method }));
+      expect(bare.status, `${method} ${path}`).toBe(401);
+      const wrong = await app.fetch(
+        new Request(`https://bot.test${path}`, {
+          method,
+          headers: { authorization: "Bearer nope" },
+        }),
+      );
+      expect(wrong.status, `${method} ${path}`).toBe(401);
+    }
+  });
+
+  it("stores a baseline under ticket/run/path and serves it back to the api", async () => {
+    const { t, made, putBaseline, app } = await setup();
+    const run = (await made.deps.store.getTicket(t.id))?.run_id as string;
+    expect((await putBaseline(PATH)).status).toBe(204);
+    expect(await made.deps.blobs.get(baselineKey(t.id, run, PATH))).toEqual(PNG);
+    const got = await app.fetch(api(`/tickets/${t.id}/baselines/${PATH}?run=${run}`));
+    expect(got.headers.get("content-type")).toBe("image/png");
+    expect(new Uint8Array(await got.arrayBuffer())).toEqual(PNG);
+    expect((await app.fetch(api(`/tickets/${t.id}/baselines/${PATH}?run=${run}x`))).status).toBe(
+      400,
+    );
+    expect((await app.fetch(api(`/tickets/${t.id}/baselines/${PATH}`))).status).toBe(400);
+    expect(
+      (await app.fetch(api(`/tickets/${t.id}/baselines/e2e/baselines/zz.png?run=${run}`))).status,
+    ).toBe(404);
+    const gone = await app.fetch(
+      api(`/tickets/${t.id}/baselines?run=${run}`, { method: "DELETE" }),
+    );
+    expect(gone.status).toBe(204);
+    expect(await made.deps.blobs.list(`${t.id}/${run}/`)).toEqual([]);
+    expect((await app.fetch(api(`/tickets/${t.id}/baselines/${PATH}?run=${run}`))).status).toBe(
+      404,
+    );
+  });
+
+  it("refuses bad baseline paths, non-PNG bodies and big files", async () => {
+    const { s, t, putBaseline, send, made, token } = await setup();
+    for (const p of [
+      "e2e/baselines/../x.png",
+      "/etc/x.png",
+      "docs/x.png",
+      "e2e/baselines/a.txt",
+      "e2e/baselines//a.png",
+      "e2e/baselines/%2e%2e/x.png",
+      "e2e/baselines/a%2F..%2Fb.png",
+    ]) {
+      expect((await putBaseline(p)).status, p).toBe(400);
+    }
+    expect(
+      (await send("/grant/baselines/e2e/baselines/%E0%A4%A.png", { method: "PUT", body: PNG }))
+        .status,
+    ).toBe(400);
+    expect((await putBaseline(PATH, new Uint8Array([1, 2, 3, 4]))).status).toBe(400);
+    const big = await putBaseline(PATH, PNG, { "content-length": String(10 * 1024 * 1024 + 1) });
+    expect(big.status).toBe(413);
+    const over = new Uint8Array(10 * 1024 * 1024 + 1);
+    over.set(PNG);
+    expect((await putBaseline(PATH, over)).status).toBe(413);
+    // Nothing stored, and none of them used up any of the grant's 120.
+    expect(await made.deps.blobs.list(`${t.id}/`)).toEqual([]);
+    const count = `baselines:${await sha256(token)}`;
+    expect(await s.getSetting(count)).toBeNull();
+    // The counter really is that key: the first good one counts there.
+    expect((await putBaseline(PATH)).status).toBe(204);
+    expect(await s.getSetting(count)).toBe("1");
+  });
+
+  it("404s a baseline for a ticket whose target is gone", async () => {
+    const { putBaseline } = await setup(true, "nwhacks-2027");
+    expect((await putBaseline(PATH)).status).toBe(404);
+  });
+
+  it("needs a grant for a baseline", async () => {
+    const { send } = await setup();
+    expect((await send(`/grant/baselines/${PATH}`, { method: "PUT", body: PNG }, "")).status).toBe(
+      401,
+    );
+  });
+
+  it("caps a grant at 120 baselines", async () => {
+    const { putBaseline } = await setup();
+    for (let i = 0; i < 120; i++)
+      expect((await putBaseline(`e2e/baselines/${i}.png`)).status).toBe(204);
+    expect((await putBaseline("e2e/baselines/over.png")).status).toBe(429);
+  });
+
+  it("gives grants 95 minutes and the cron 130 before it fails a job", () => {
+    expect(GRANT_MS).toBe(95 * 60_000);
+    expect(BASELINE_TTL_S).toBe(7 * 86_400);
   });
 });

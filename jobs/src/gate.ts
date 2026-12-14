@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { closeSync, openSync, writeSync } from "node:fs";
 import { matchesGlob } from "node:path";
 import type { Area } from "@nwplus/hotfix-targets";
 
@@ -21,7 +22,7 @@ export type GateResult = {
   lines: number;
   changes: Change[];
 };
-export type GateArea = Pick<Area, "paths" | "max_diff" | "binary_paths" | "binary_max_kb">;
+export type GateArea = Pick<Area, "paths" | "max_diff">;
 
 const MAX_PATCH = 64 * 1024;
 const MAX_LINE = 500;
@@ -50,14 +51,9 @@ export function gate(
     else if (c.status === "A" ? c.newMode !== FILE : c.status === "M" && c.oldMode !== c.newMode) {
       reasons.push(`${c.path} changes file mode`);
     }
-    if (c.binary) {
-      if (!area.binary_paths.some((p) => matchesGlob(c.path, p)))
-        reasons.push(`${c.path} is a binary file`);
-      else if (c.size > area.binary_max_kb * 1024)
-        reasons.push(`${c.path} is over ${area.binary_max_kb} KB`);
-    }
+    if (c.binary) reasons.push(`${c.path} is a binary file`);
     if (c.sha256 && o.forbidden?.has(c.sha256))
-      reasons.push(`${c.path} copies one of the ticket's screenshots or frames`);
+      reasons.push(`${c.path} copies one of the ticket's screenshots`);
   }
   const lines = changes.reduce((n, c) => n + c.added + c.deleted, 0);
   if (changes.length > area.max_diff.files)
@@ -67,7 +63,8 @@ export function gate(
   if (o.patch !== undefined) {
     if (Buffer.byteLength(o.patch) > MAX_PATCH)
       reasons.push(`the patch is over ${MAX_PATCH / 1024} KB`);
-    const added = o.patch.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++"));
+    // +++ b/<path> headers count too: an added line that starts with ++ looks the same.
+    const added = o.patch.split("\n").filter((l) => l.startsWith("+"));
     if (added.some((l) => l.length - 1 > MAX_LINE))
       reasons.push(`an added line is over ${MAX_LINE} characters`);
     if (added.some((l) => CREDENTIAL.test(l)))
@@ -78,8 +75,9 @@ export function gate(
   return { ok: reasons.length === 0, reasons, files: changes.length, lines, changes };
 }
 
+// stderr captured, not inherited: git names the agent's folders in it, and the gate's log is public.
 const git = (cwd: string, args: string[]) =>
-  execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe", maxBuffer: 64 * 1024 * 1024 });
 
 // Where the branch left the base. A follow-up diffs against this, not the base's tip, so commits
 // that landed on the base since don't show up as reverts. Shallow clones get deepened until it resolves.
@@ -95,13 +93,15 @@ export function mergeBase(cwd: string, base: string) {
 }
 
 // Everything in the working tree against `base`, staged so modes, blob ids and sizes are real.
-export function inspect(cwd: string, base: string) {
+// exclude: folders left out of both the changes and the patch, like a stack's baselines.
+export function inspect(cwd: string, base: string, exclude: string[] = []) {
   git(cwd, ["add", "--all"]);
-  const raw = git(cwd, ["diff", "--cached", "--raw", "-z", "--no-renames", base]).split("\0");
+  const only = exclude.length ? ["--", ...exclude.map((p) => `:(exclude)${p}`)] : [];
+  const diff = (...args: string[]) =>
+    git(cwd, ["diff", "--cached", ...args, "--no-renames", base, ...only]);
+  const raw = diff("--raw", "-z").split("\0");
   const stats = new Map<string, [string, string]>();
-  for (const entry of git(cwd, ["diff", "--cached", "--numstat", "-z", "--no-renames", base]).split(
-    "\0",
-  )) {
+  for (const entry of diff("--numstat", "-z").split("\0")) {
     const [a, d, ...p] = entry.split("\t");
     if (p.length) stats.set(p.join("\t"), [a ?? "0", d ?? "0"]);
   }
@@ -119,7 +119,11 @@ export function inspect(cwd: string, base: string) {
       live && binary
         ? createHash("sha256")
             .update(
-              execFileSync("git", ["cat-file", "blob", blob], { cwd, maxBuffer: 64 * 1024 * 1024 }),
+              execFileSync("git", ["cat-file", "blob", blob], {
+                cwd,
+                stdio: "pipe",
+                maxBuffer: 64 * 1024 * 1024,
+              }),
             )
             .digest("hex")
         : null;
@@ -135,21 +139,34 @@ export function inspect(cwd: string, base: string) {
       sha256,
     });
   }
-  return { changes, patch: git(cwd, ["diff", "--cached", "--binary", "--no-renames", base]) };
+  return { changes, patch: diff("--binary") };
 }
 
 export const diffSince = (cwd: string, base: string) => inspect(cwd, base).patch;
 
+export const BASELINES_CHANGED = "the agent changed e2e baselines, which only the bot re-records";
+
+// Whether this run's own change, once staged, touches any of these folders. HEAD is where it began.
+export const touches = (cwd: string, folders: string[]) =>
+  folders.length > 0 &&
+  !!git(cwd, ["diff", "--cached", "--name-only", "--no-renames", "HEAD", "--", ...folders]);
+
 export const fileSha256 = (data: Buffer) => createHash("sha256").update(data).digest("hex");
 
-// The area's checks (lint, tests) run here too, so a pass doesn't rest on the agent's word.
-export function runChecks(cwd: string, checks: string[]) {
+// The area's checks (lint, tests) run here too, so a pass doesn't rest on the agent's word. Their
+// output goes to the log, a file, since a pipe's buffer fails a check that prints a lot.
+export function runChecks(cwd: string, checks: string[], log?: string) {
   const failed: string[] = [];
   for (const c of checks) {
+    const fd = log ? openSync(log, "a") : null;
     try {
-      execFileSync("sh", ["-c", c], { cwd, stdio: "pipe", timeout: 15 * 60_000 });
+      if (fd !== null) writeSync(fd, `$ ${c}\n`);
+      const out = fd ?? "ignore";
+      execFileSync("sh", ["-c", c], { cwd, stdio: ["ignore", out, out], timeout: 15 * 60_000 });
     } catch {
       failed.push(c);
+    } finally {
+      if (fd !== null) closeSync(fd);
     }
   }
   return failed;

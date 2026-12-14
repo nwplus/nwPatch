@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getTarget } from "@nwplus/hotfix-targets/load";
 import { slackDecode } from "@nwplus/hotfix-targets/shared";
-import { api, slack, slackDownload, writeJson } from "./lib.ts";
+import { api, leadsOf, slack, slackDownload, writeJson } from "./lib.ts";
 import type { Report } from "./triage.ts";
 
 export type SlackFile = {
@@ -143,11 +143,11 @@ export async function loadMessage(
   if (!msg) return null;
 
   // Names stay in Slack; the model sees roles.
+  const leads = await leadsOf(target);
   const names = new Map<string, string>();
   const who = (u?: string, bot?: string) => {
     if (bot || !u) return "the bot";
-    if (!names.has(u))
-      names.set(u, `${target.slack.leads.includes(u) ? "lead" : "member"}-${names.size + 1}`);
+    if (!names.has(u)) names.set(u, `${leads.includes(u) ? "lead" : "member"}-${names.size + 1}`);
     return names.get(u) as string;
   };
 
@@ -198,7 +198,7 @@ export async function loadMessage(
     ticket: row.ticket ?? null,
     text: slackDecode(msg.text ?? ""),
     author: who(row.user),
-    is_lead: target.slack.leads.includes(row.user),
+    is_lead: leads.includes(row.user),
     files,
     context: before.map((m) => ({
       author: who(m.user, m.bot_id),

@@ -1,8 +1,8 @@
 name: watch
 
 # The Worker starts this every 5 minutes while a fix is out, and the GitHub App's webhooks (once
-# installed) on preview comments, merges and deploys. The cron is only a backstop: scheduled runs
-# can start late, and switch off after 60 days without repo activity.
+# installed) on merges and deploys. The cron is only a backstop: scheduled runs can start late, and
+# switch off after 60 days without repo activity.
 # Every run checks all of a target's open PRs, so runs share one queue and a dropped one loses nothing.
 on:
   repository_dispatch:
@@ -46,8 +46,8 @@ jobs:
       - name: Target repos
         id: repos
         run: |
-          node --input-type=module -e 'import { loadTargets } from "./targets/src/load.ts"; console.log("names=" + [...new Set(loadTargets().map((t) => t.repo.split("/")[1]))].join(","))' >> "$GITHUB_OUTPUT"
-      # Only the target repos, and only what watching needs: no contents access.
+          node --input-type=module -e 'import { loadTargets } from "./targets/src/load.ts"; console.log("names=" + [...new Set(loadTargets().filter((t) => t.phase !== "frozen").map((t) => t.repo.split("/")[1]))].join(","))' >> "$GITHUB_OUTPUT"
+      # Only the target repos, and only what watching needs: contents is read-only, for the compare API.
       - name: App token
         id: app
         if: vars.HOTFIX_APP_CLIENT_ID != ''
@@ -59,20 +59,17 @@ jobs:
           repositories: ${{ steps.repos.outputs.names }}
           permission-pull-requests: write
           permission-actions: read
-      # Browsers install inside the step, only when a screenshot is due.
+          permission-contents: read
       - name: Watch
         env:
-          HOTFIX_INSTALL_BROWSERS: "1"
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
-          GH_TOKEN: ${{ steps.app.outputs.token || secrets.HOTFIX_PAT }}
-        run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          node jobs/src/watch.ts "$TARGET"
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: node jobs/src/watch.ts "$TARGET"
 
   # Deletes the branches of tickets that are done. Its own VM and token: deleting a branch takes
-  # write access to the target's code, which the watcher, opening preview pages in a browser, never
-  # holds. GitHub's API only; nothing from the target runs here.
+  # write access to the target's code, which the watcher never holds. GitHub's API only; nothing
+  # from the target runs here.
   cleanup:
     needs: watch
     runs-on: ubuntu-latest
@@ -96,7 +93,7 @@ jobs:
       - name: Target repos
         id: repos
         run: |
-          node --input-type=module -e 'import { loadTargets } from "./targets/src/load.ts"; console.log("names=" + [...new Set(loadTargets().map((t) => t.repo.split("/")[1]))].join(","))' >> "$GITHUB_OUTPUT"
+          node --input-type=module -e 'import { loadTargets } from "./targets/src/load.ts"; console.log("names=" + [...new Set(loadTargets().filter((t) => t.phase !== "frozen").map((t) => t.repo.split("/")[1]))].join(","))' >> "$GITHUB_OUTPUT"
       - name: App token
         id: app
         if: vars.HOTFIX_APP_CLIENT_ID != ''
@@ -110,6 +107,6 @@ jobs:
       - name: Clean up
         env:
           HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
-          GH_TOKEN: ${{ steps.app.outputs.token || secrets.HOTFIX_PAT }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
           HOTFIX_APP_SLUG: ${{ vars.HOTFIX_APP_SLUG }}
         run: node jobs/src/cleanup.ts "$TARGET"

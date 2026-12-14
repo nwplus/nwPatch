@@ -8,7 +8,7 @@ import type { Loaded } from "./load.ts";
 import type { Item, OpenTicket } from "./triage.ts";
 
 type Triaged = {
-  items: (Item & { needs_art?: boolean; design_reason?: string })[];
+  items: Item[];
   actions: { action: "close" | "claim"; ticket: string | null; note: string }[];
   status_question: boolean;
   cost: number;
@@ -138,12 +138,12 @@ export async function report(dir: string) {
   let answering = asked?.state === "needs_info" ? asked : null;
   let answered = !!asked && !answering;
   let created = 0;
+  // Tickets of this message made so far (this run or an earlier one), so each keeps its number.
+  let n = 0;
+  const numbered = topLevelHere && reportable.length > 1;
 
   for (const [index, it] of t.items.entries()) {
     if (it.kind === "not_site") continue;
-    // A design item the check never got to goes to the leads rather than nowhere.
-    const unchecked = it.kind === "design" && !it.design_reason;
-    if (unchecked) it.kind = "opinion";
     const dupe = it.duplicate_of ? await api<Ticket>(`/tickets/${it.duplicate_of}`) : null;
     const images = imageRefs(r, it.images);
     if (it.kind === "duplicate" && dupe && dupe.state !== "needs_info") {
@@ -171,12 +171,8 @@ export async function report(dir: string) {
       viewport: it.viewport,
       summary: it.summary,
       item: JSON.stringify({ ...it, image_files: images }),
-      needs_art: it.needs_art ? 1 : 0,
     };
     const extra = [
-      it.design_reason && !unchecked ? `Design check: ${slackText(it.design_reason)}` : null,
-      unchecked ? "Design check unavailable, so this went to the leads" : null,
-      it.needs_art ? "Needs art from the designers" : null,
       images.some((f) => f.name.endsWith("(still)"))
         ? "This came from a recording. If its still doesn't show the problem, a screenshot helps"
         : null,
@@ -209,7 +205,14 @@ export async function report(dir: string) {
           update.channel,
           update.thread_ts,
           "Thanks, that's enough to go on.",
-          ticketBlocks(ticket, extra, link, plans.on, area.risk !== "never", plans.api),
+          ticketBlocks(
+            ticket,
+            extra,
+            link,
+            plans.on,
+            area.risk !== "never",
+            plans.api && !target.private,
+          ),
           PREVIEW,
         );
         // This post has the buttons now, so it's the one that changes when the ticket closes.
@@ -229,15 +232,17 @@ export async function report(dir: string) {
         state: start.state,
       },
     });
+    n++;
     if (!ticket.created && ticket.post_ts) continue;
     created++;
+    const prefix = numbered ? `${n}. ` : "";
 
     if (it.kind === "needs_info") {
       // Ask where the reporter is; the answer comes back through triage, tied to this ticket.
       const q = await post(
         r.channel,
         thread,
-        slackText(it.question ?? "Which section is this, and on what screen?"),
+        prefix + slackText(it.question ?? "Which section is this, and on what screen?"),
       );
       await api(`/tickets/${ticket.id}`, {
         method: "PATCH",
@@ -245,27 +250,42 @@ export async function report(dir: string) {
       });
       continue;
     }
-    // A single report posted in the hotfix channel keeps its own thread; anything else gets a post.
-    const single = topLevelHere && reportable.length === 1;
-    const fallback = slackText(ticket.summary);
-    const posted = single
+    // From a top-level message here, every ticket lives in that message's thread. Anything else gets
+    // a post in the hotfix channel that links back, so the bot doesn't fill someone else's thread.
+    const fallback = prefix + slackText(ticket.summary);
+    const posted = topLevelHere
       ? await post(
           r.channel,
           r.ts,
           fallback,
-          ticketBlocks(ticket, extra, null, plans.on, area.risk !== "never", plans.api),
+          ticketBlocks(
+            ticket,
+            extra,
+            null,
+            plans.on,
+            area.risk !== "never",
+            plans.api && !target.private,
+            numbered ? n : null,
+          ),
           PREVIEW,
         )
       : await post(
           hotfix,
           null,
           fallback,
-          ticketBlocks(ticket, extra, link, plans.on, area.risk !== "never", plans.api),
+          ticketBlocks(
+            ticket,
+            extra,
+            link,
+            plans.on,
+            area.risk !== "never",
+            plans.api && !target.private,
+          ),
           PREVIEW,
         );
     await api(`/tickets/${ticket.id}`, {
       method: "PATCH",
-      body: single
+      body: topLevelHere
         ? { channel: r.channel, thread_ts: r.ts, post_ts: posted.ts }
         : { channel: hotfix, thread_ts: posted.ts, post_ts: posted.ts },
     });

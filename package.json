@@ -11,9 +11,7 @@
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "typecheck": "pnpm -r typecheck",
-    "test": "pnpm -r test",
-    "local": "node jobs/src/local.ts",
-    "triage:fixture": "node jobs/src/triage-fixture.ts"
+    "test": "pnpm -r test"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.5",

@@ -15,9 +15,6 @@ OIDC_AUDIENCE = "hotfix-bot"
 # What the fix agent may call through /anthropic: its own model and the small one Claude Code uses.
 PROXY_MODELS = "claude-opus-5-5,claude-haiku-5-5"
 PROXY_MAX_TOKENS = "32000"
-# The one list of leads who've connected their own Claude plan (Slack ids, comma-separated). Each
-# needs a claude-plan-<id> environment in the bot repo (docs/setup.md step 12). Empty is off.
-PLAN_OWNERS = "U08QV6CJBGB"
 
 [[d1_databases]]
 binding = "DB"
@@ -25,9 +22,14 @@ database_name = "hotfix-bot"
 database_id = "184a3bdf-0ea8-41b8-8bf2-9b6418d88659"
 migrations_dir = "migrations"
 
+# The e2e baselines a fix run re-records, held 7 days between the fix job and publish.
+[[kv_namespaces]]
+binding = "BASELINES"
+id = "a7579e8d9ca14f9ea6ddefd19b6911dd"
+
 # One trigger: every 5 minutes it fails stuck jobs, resends lost dispatches, drains the queue and
 # starts the watcher while a fix is out, and once a day at 17:00 UTC (9am in Vancouver) it posts the
-# digest and the Figma token reminder.
+# digest and the plan token reminders.
 [triggers]
 crons = ["*/5 * * * *"]
 

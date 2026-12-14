@@ -1,6 +1,12 @@
-import { slackText } from "@nwplus/hotfix-targets/shared";
+import {
+  BASELINE_MAX_BYTES,
+  BASELINE_MAX_FILES,
+  baselinePathOk,
+  slackText,
+} from "@nwplus/hotfix-targets/shared";
 import type { Hono } from "hono";
 import type { Deps } from "./app.ts";
+import { BASELINE_TTL_S, baselineKey } from "./blobs.ts";
 import type { Grant, Ticket } from "./store.ts";
 
 // The fix job's VM runs the agent and the target's code, so it holds no secrets at all. It trades
@@ -33,8 +39,8 @@ export type Claims = {
   runner_environment?: string;
 };
 
-// ticket.yml's fix job timeout, plus 5 minutes.
-export const GRANT_MS = (60 + 5) * 60_000;
+// A plan run's 90 minutes, plus 5.
+export const GRANT_MS = (90 + 5) * 60_000;
 const ISSUER = "https://token.actions.githubusercontent.com";
 const enc = new TextEncoder();
 const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
@@ -170,7 +176,8 @@ export function metered(body: ReadableStream<Uint8Array>, done: (cost: number | 
     readUsage(tailText, u);
     const model = head.match(/"model":\s*"([^"]+)"/)?.[1];
     // No final usage block (a dropped stream): the caller keeps the whole reservation.
-    const final = /"stop_reason"/.test(tailText) && /"output_tokens"/.test(tailText);
+    // message_start's stop_reason is null, so only the final one is a string.
+    const final = /"stop_reason":\s*"/.test(tailText);
     done(final ? usageCost(u, model) : null);
   };
   return new ReadableStream<Uint8Array>({
@@ -213,7 +220,38 @@ type Body = {
   max_tokens?: unknown;
   tools?: { type?: unknown }[];
   mcp_servers?: unknown;
+  messages?: unknown;
+  speed?: unknown;
+  inference_geo?: unknown;
+  fallbacks?: unknown;
+  thread?: unknown;
 };
+
+// The most one image costs on the proxy's models (Opus 5.5's high-res tier caps at 4784), rounded up.
+const IMAGE_TOKENS = 5000;
+
+// Base64 screenshots, counted and sized so the reservation can price them apart from their length.
+function imageBlocks(v: unknown, depth = 0): { count: number; chars: number } {
+  const sum = { count: 0, chars: 0 };
+  if (!v || typeof v !== "object" || depth > 8) return sum;
+  const b = v as {
+    type?: unknown;
+    source?: { type?: unknown; data?: unknown } | null;
+    content?: unknown;
+  };
+  if (Array.isArray(v)) {
+    for (const x of v) {
+      const r = imageBlocks(x, depth + 1);
+      sum.count += r.count;
+      sum.chars += r.chars;
+    }
+    return sum;
+  }
+  if (b.type === "image" && b.source?.type === "base64" && typeof b.source.data === "string") {
+    return { count: 1, chars: b.source.data.length };
+  }
+  return imageBlocks(b.content, depth + 1);
+}
 
 export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
   const lookup = async (token: string | undefined): Promise<{ g: Grant; t: Ticket } | null> => {
@@ -310,6 +348,9 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
     const b = await c.req.json<{ files?: { id: string; title: string }[]; comment?: string }>();
     const files = (b.files ?? []).filter((f) => /^F[A-Z0-9]{6,}$/.test(f.id)).slice(0, 6);
     if (!files.length) return c.text("no files", 400);
+    // A run posts its shots once, so a grant can't keep posting to the thread.
+    if (!(await d.store.lease(`posted:${x.g.hash}`, x.g.expires, Date.now())))
+      return c.text("this run already posted its shots", 429);
     await d.slack.call("files.completeUploadExternal", {
       files: files.map((f) => ({ id: f.id, title: slackText(String(f.title)).slice(0, 80) })),
       channel_id: x.t.channel,
@@ -326,6 +367,45 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
     const body = await c.req.text();
     if (body.length > 256 * 1024) return c.text("result over 256 KB", 413);
     await d.store.putResult(x.t.id, body);
+    return c.body(null, 204);
+  });
+
+  // The GitHub read token prepare minted for a private target. One read, then it's gone.
+  app.get("/grant/read-token", async (c) => {
+    const x = await lookup(bearer(c.req.header("authorization")));
+    if (!x) return c.text("unauthorized", 401);
+    const key = `read_token:${x.t.id}`;
+    const token = await d.store.getSetting(key);
+    if (!token) return c.notFound();
+    await d.store.deleteSetting(key);
+    return c.json({ token });
+  });
+
+  // Where the fix job leaves its re-recorded e2e baselines for publish. KV, capped by count and size.
+  app.put("/grant/baselines/*", async (c) => {
+    const x = await lookup(bearer(c.req.header("authorization")));
+    if (!x) return c.text("unauthorized", 401);
+    const stack = d.targets.find((t) => t.id === x.t.target)?.stack;
+    if (!stack) return c.notFound();
+    let path: string;
+    try {
+      const raw = new URL(c.req.url).pathname.slice("/grant/baselines/".length);
+      path = decodeURIComponent(raw);
+    } catch {
+      return c.text("bad path", 400);
+    }
+    if (!baselinePathOk(path, stack.e2e.baselines)) return c.text("bad baseline path", 400);
+    if (Number(c.req.header("content-length")) > BASELINE_MAX_BYTES)
+      return c.text("baseline over 10 MiB", 413);
+    const png = new Uint8Array(await c.req.arrayBuffer());
+    if (png.length > BASELINE_MAX_BYTES) return c.text("baseline over 10 MiB", 413);
+    if (!PNG_MAGIC.every((b, i) => png[i] === b)) return c.text("not a PNG", 400);
+    // shortcut: read then write, so parallel uploads can overshoot the cap by a few, tighten if it matters.
+    const key = `baselines:${x.g.hash}`;
+    const count = Number(await d.store.getSetting(key)) || 0;
+    if (count >= BASELINE_MAX_FILES) return c.text("too many baselines", 429);
+    await d.store.setSetting(key, String(count + 1));
+    await d.blobs.put(baselineKey(x.t.id, x.g.run_id, path), png, BASELINE_TTL_S);
     return c.body(null, 204);
   });
 
@@ -352,6 +432,8 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
         status,
       );
     if (!x) return error(401, "no valid hotfix grant");
+    // A plan run calls Anthropic with the lead's own token, never through here.
+    if (x.t.auth === "subscription") return error(403, "plan runs don't use the club's key");
     const target = d.targets.find((t) => t.id === x.t.target);
     if (!x.t.force && (await d.store.getSetting(`paused:${x.t.target}`)) === "1")
       return error(403, "the bot is paused");
@@ -371,6 +453,24 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
       (body.tools ?? []).some((t) => t.type !== undefined && t.type !== "custom")
     ) {
       return error(400, "server tools aren't allowed");
+    }
+    // Priced past what the reservation sees: fast mode bills 2x and US-only inference 1.1x,
+    // fallbacks rerun on other models with their own max_tokens, and a thread sends only the new
+    // messages while the whole conversation is billed.
+    if (
+      (body.speed ?? "standard") !== "standard" ||
+      (body.inference_geo ?? "global") !== "global" ||
+      body.fallbacks !== undefined ||
+      body.thread !== undefined
+    ) {
+      return error(400, "fields that change the price aren't allowed");
+    }
+    // A negative one would make the reservation negative and lower the grant's spend.
+    if (
+      body.max_tokens !== undefined &&
+      !(Number.isInteger(body.max_tokens) && Number(body.max_tokens) > 0)
+    ) {
+      return error(400, "max_tokens must be a positive integer");
     }
     let forward = text;
     let maxTokens = typeof body.max_tokens === "number" ? body.max_tokens : d.proxy.maxTokens;
@@ -393,7 +493,9 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
     if (path !== "/v1/messages") return passThrough(await send());
 
     const [inp, out] = priceOf(body.model);
-    const reserved = (maxTokens * out + (forward.length / 3) * inp) / 1e6;
+    const img = imageBlocks(body.messages);
+    const reserved =
+      (maxTokens * out + ((forward.length - img.chars) / 3 + img.count * IMAGE_TOKENS) * inp) / 1e6;
     if (
       target &&
       (await d.store.spentToday(target.id)) + reserved > target.budgets.per_day_usd &&
@@ -406,11 +508,14 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
         403,
         `this job's budget ($${x.g.cap}) is used up, or two calls are already running`,
       );
+    // In today's spend from now, so the calls in flight can't all check against the same total.
+    await d.store.addCost(x.t.id, x.t.target, reserved);
     let upstream: Response;
     try {
       upstream = await send();
     } catch {
       await d.store.settle(x.g.hash, reserved, 0);
+      await d.store.addCost(x.t.id, x.t.target, -reserved);
       // Overloaded, not a bad request: Claude Code waits and retries a 529, and gives up on a 400.
       return Response.json(
         { type: "error", error: { type: "overloaded_error", message: "couldn't reach Anthropic" } },
@@ -420,6 +525,7 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
     // Anthropic doesn't bill errors, so those give the whole reservation back.
     if (!upstream.body || !upstream.ok) {
       await d.store.settle(x.g.hash, reserved, 0);
+      await d.store.addCost(x.t.id, x.t.target, -reserved);
       return passThrough(upstream);
     }
     let settle: (cost: number | null) => void = () => {};
@@ -429,7 +535,7 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
       }).then(async (cost) => {
         const charged = cost ?? reserved;
         await d.store.settle(x.g.hash, reserved, charged);
-        if (charged > 0) await d.store.addCost(x.t.id, x.t.target, charged);
+        if (charged !== reserved) await d.store.addCost(x.t.id, x.t.target, charged - reserved);
       }),
     );
     return passThrough(

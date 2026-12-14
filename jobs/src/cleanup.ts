@@ -4,7 +4,7 @@ import { api, github, type Ticket } from "./lib.ts";
 import { identity } from "./publish.ts";
 
 // Runs as its own job after the watcher: deleting a branch takes write access to the target's
-// code, and the watcher opens preview pages in a browser, so it never holds any.
+// code, which the watcher never holds.
 const DONE = ["merged", "live", "closed"];
 
 type Compare = { commits: { parents: unknown[]; commit: { author: { email: string } | null } }[] };
@@ -26,23 +26,14 @@ export async function leftovers(targetId?: string) {
   return ids;
 }
 
-// Never anyone's own work: a waiting follow-up's side branch goes only while it holds just the
-// bot's commit, and the ticket's branch only if every commit on it is the bot's (a merge from the
-// base, like GitHub's Update branch, doesn't count). A branch someone else committed to stays.
+// Never anyone's own work: the ticket's branch goes only if every commit on it is the bot's (a
+// merge from the base, like GitHub's Update branch, doesn't count). A branch someone else
+// committed to stays.
 export async function cleanup(ticketId: string) {
   const t = await api<Ticket>(`/tickets/${ticketId}`);
   if (!t?.branch || !DONE.includes(t.state)) return;
   const target = getTarget(t.target);
   const git = `/repos/${target.repo}/git`;
-  const w = await api<{ side: string; commit: string }>(`/settings/push:${t.id}`);
-  if (w) {
-    const tip = await gone(github<{ object: { sha: string } }>(`${git}/ref/heads/${w.side}`));
-    if (tip?.object.sha === w.commit)
-      await github(`${git}/refs/heads/${w.side}`, { method: "DELETE" });
-    await api(`/settings/push:${t.id}`, { method: "DELETE" });
-  }
-  // The title and body Open the PR would have used, and a conflict nobody redid.
-  await api(`/settings/pr:${t.id}`, { method: "DELETE" });
   await api(`/settings/conflict:${t.id}`, { method: "DELETE" });
   const diff = await gone(
     github<Compare>(`/repos/${target.repo}/compare/${baseBranch(target)}...${t.branch}`),

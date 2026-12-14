@@ -1,21 +1,30 @@
-import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ticketBlocks } from "@nwplus/hotfix-targets/shared";
+import type { Area } from "@nwplus/hotfix-targets";
+import { gatePaths } from "@nwplus/hotfix-targets/helpers";
+import { getTarget } from "@nwplus/hotfix-targets/load";
+import { ticketBlocks, ticketNumber } from "@nwplus/hotfix-targets/shared";
 import { describe, expect, it } from "vitest";
 import { agentEnv } from "../src/agent.ts";
-import { shotPairs } from "../src/fix.ts";
+import { gateStep, shotPairs } from "../src/fix.ts";
 import { type Change, fileSha256, gate, inspect, mergeBase } from "../src/gate.ts";
-import { prBody, prText, prTitle } from "../src/publish.ts";
+import { prText, prTitle } from "../src/publish.ts";
 import { imageRefs, startState } from "../src/report.ts";
+import { apiTarget, CHILD_ENV } from "./fixtures.ts";
 
-const area = {
-  paths: ["src/**", "public/**"],
-  max_diff: { files: 3, lines: 20 },
-  binary_paths: [],
-  binary_max_kb: 200,
-};
+const FIX = new URL("../src/fix.ts", import.meta.url).pathname;
+
+const area = { paths: ["src/**", "public/**"], max_diff: { files: 3, lines: 20 } };
 const change = (over: Partial<Change>): Change => ({
   path: "src/a.tsx",
   status: "M",
@@ -48,7 +57,42 @@ function repo() {
   };
 }
 
+const BASELINES_CHANGED = "the agent changed e2e baselines, which only the bot re-records";
+// The signature and IHDR's length, whose zeros make git call it binary, then random bytes that
+// deflate can't shrink, so a big one is over the patch limit the way a real PNG is.
+const png = (size = 16) =>
+  Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]), randomBytes(size)]);
+
+// The platform's main with a baseline, and the bot's PR on top: a fix and the baseline re-recorded.
+function platformPr() {
+  const dir = mkdtempSync(join(tmpdir(), "gate-pr-"));
+  const git = (...a: string[]) =>
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: dir });
+  mkdirSync(join(dir, "apps/api/src"), { recursive: true });
+  mkdirSync(join(dir, "e2e/baselines"), { recursive: true });
+  writeFileSync(join(dir, "apps/api/src/a.ts"), "one\n");
+  writeFileSync(join(dir, "e2e/baselines/home.png"), png());
+  git("init", "-q", "-b", "main");
+  git("add", ".");
+  git("commit", "-qm", "base");
+  git("update-ref", "refs/remotes/origin/main", "HEAD");
+  git("checkout", "-qb", "hotfix/x");
+  writeFileSync(join(dir, "apps/api/src/a.ts"), "two\n");
+  writeFileSync(join(dir, "e2e/baselines/home.png"), png(80 * 1024));
+  git("commit", "-qam", "the fix and its baseline");
+  return dir;
+}
+
 describe("gate", () => {
+  it("lets a generated file through only with gatePaths", () => {
+    const platform = getTarget("platform");
+    const portal = platform.areas.find((a) => a.id === "portal") as Area;
+    const changes = [change({ path: "apps/api/openapi.json" })];
+    const wide = { ...area, paths: gatePaths(platform, portal) };
+    expect(gate(changes, wide).ok).toBe(true);
+    expect(gate(changes, { ...area, paths: portal.paths }).reasons[0]).toContain("outside");
+  });
+
   it("passes a small change inside the area and fails empty, outside or oversized ones", () => {
     expect(gate([change({ added: 2, deleted: 1 })], area)).toMatchObject({
       ok: true,
@@ -93,6 +137,39 @@ describe("gate", () => {
     expect(r.check().reasons).toContain("src/sub is a submodule");
   });
 
+  // git names the agent's folders when it warns or fails, and the gate step's log is public.
+  it("keeps git's own words out of the gate step's log", () => {
+    const step = (commit: boolean) => {
+      const r = repo();
+      r.git("update-ref", "refs/remotes/origin/main", "HEAD");
+      const inner = join(r.dir, "src/note-from-the-agent");
+      mkdirSync(inner);
+      const git = (...a: string[]) =>
+        execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: inner });
+      git("init", "-q");
+      writeFileSync(join(inner, "x"), "x");
+      if (commit) {
+        git("add", ".");
+        git("commit", "-qm", "x");
+      }
+      const report = mkdtempSync(join(tmpdir(), "report-"));
+      const job = { ticket: { target: apiTarget.id, area: "site" }, base: "main" };
+      writeFileSync(join(report, "job.json"), JSON.stringify(job));
+      const out = spawnSync(process.execPath, [FIX, "gate", report, r.dir], {
+        encoding: "utf8",
+        env: CHILD_ENV,
+      });
+      return { status: out.status, log: out.stdout + out.stderr };
+    };
+    // A nested repo makes git warn with its path, and one with no commit makes git fail with it.
+    const warned = step(true);
+    expect(warned.status).toBe(0);
+    expect(warned.log).not.toContain("note-from-the-agent");
+    const failed = step(false);
+    expect(failed.status).toBe(1);
+    expect(failed.log).not.toContain("note-from-the-agent");
+  });
+
   it("refuses chmod +x and executable new files", () => {
     const r = repo();
     chmodSync(join(r.dir, "src/a.ts"), 0o755);
@@ -102,14 +179,14 @@ describe("gate", () => {
     expect(reasons).toContain("src/run.sh changes file mode");
   });
 
-  it("refuses binaries outside binary_paths, and over the size cap inside them", () => {
+  it("refuses every binary file, small or big, anywhere in the area", () => {
     const r = repo();
     writeFileSync(join(r.dir, "public/blob.png"), Buffer.from([0, 1, 2, 0, 255]));
-    expect(r.check().reasons).toContain("public/blob.png is a binary file");
-    const allowed = { ...area, binary_paths: ["public/**"], binary_max_kb: 1 };
-    writeFileSync(join(r.dir, "public/big.png"), Buffer.alloc(4096, 0));
-    const { changes } = inspect(r.dir, "main");
-    expect(gate(changes, allowed).reasons).toEqual(["public/big.png is over 1 KB"]);
+    writeFileSync(join(r.dir, "src/big.png"), Buffer.alloc(4096, 0));
+    expect(r.check().reasons).toEqual([
+      "public/blob.png is a binary file",
+      "src/big.png is a binary file",
+    ]);
   });
 
   it("refuses dot paths, whatever the globs say", () => {
@@ -150,14 +227,23 @@ describe("gate", () => {
     );
   });
 
+  // The diff shows an added line that starts with ++ as +++, like the file's header.
+  it("checks added lines that start with ++", () => {
+    const r = repo();
+    writeFileSync(join(r.dir, "src/a.ts"), `++sk-ant-api03-${"x".repeat(600)}\n`);
+    const reasons = r.check().reasons;
+    expect(reasons).toContain("an added line is over 500 characters");
+    expect(reasons).toContain("an added line looks like a key or token");
+  });
+
   it("refuses a file that copies one of the ticket's images", () => {
     const r = repo();
     const shot = Buffer.from([137, 80, 78, 71, 0, 9, 9, 9]);
     writeFileSync(join(r.dir, "public/shot.png"), shot);
     const { changes } = inspect(r.dir, "main");
-    const allowed = { ...area, binary_paths: ["public/**"] };
-    expect(gate(changes, allowed, { forbidden: new Set([fileSha256(shot)]) }).reasons).toEqual([
-      "public/shot.png copies one of the ticket's screenshots or frames",
+    expect(gate(changes, area, { forbidden: new Set([fileSha256(shot)]) }).reasons).toEqual([
+      "public/shot.png is a binary file",
+      "public/shot.png copies one of the ticket's screenshots",
     ]);
   });
 
@@ -181,6 +267,79 @@ describe("gate", () => {
         .sort(),
     ).toEqual(["src/a.ts", "src/b.ts"]);
   });
+
+  it("leaves an excluded folder out of the changes and the patch, and nothing else", () => {
+    const dir = platformPr();
+    writeFileSync(join(dir, "apps/api/src/a.ts"), "three\n");
+    const all = inspect(dir, "origin/main");
+    expect(all.changes.map((c) => c.path)).toEqual(["apps/api/src/a.ts", "e2e/baselines/home.png"]);
+    const left = inspect(dir, "origin/main", ["e2e/baselines/"]);
+    expect(left.changes.map((c) => c.path)).toEqual(["apps/api/src/a.ts"]);
+    expect(left.patch).toBe(all.patch.slice(0, all.patch.indexOf("diff --git a/e2e/")));
+  });
+
+  // A follow-up's whole-branch diff holds the bot's own re-recorded baselines: outside the area,
+  // binary, and over the patch limit.
+  it("lets a follow-up through the gate step when its PR already has the bot's baselines", () => {
+    const dir = platformPr();
+    writeFileSync(join(dir, "apps/api/src/a.ts"), "three\n");
+    const platform = getTarget("platform");
+    const api = platform.areas.find((a) => a.id === "api") as Area;
+    const step = (exclude?: string[]) =>
+      gateStep({
+        area: { ...api, paths: gatePaths(platform, api), build: { ...api.build, checks: [] } },
+        cwd: dir,
+        base: "origin/main",
+        reportDir: mkdtempSync(join(tmpdir(), "report-")),
+        exclude,
+      }).gate;
+    expect(step(["e2e/baselines/"])).toMatchObject({ ok: true, reasons: [], files: 1, lines: 2 });
+    expect(step().reasons).toEqual([
+      expect.stringMatching(/^e2e\/baselines\/home\.png is outside /),
+      "e2e/baselines/home.png is a binary file",
+      "the patch is over 64 KB",
+    ]);
+  });
+
+  // A pipe's 1 MiB buffer used to hold each check's output, and a longer one failed the check.
+  it("keeps every check's output in the report folder's log, however long it is", () => {
+    const r = repo();
+    writeFileSync(join(r.dir, "src/a.ts"), "two\n");
+    const site = apiTarget.areas[0] as Area;
+    const big = "yes x | head -c 2097152";
+    const failing = "echo nope >&2; exit 3";
+    const reportDir = mkdtempSync(join(tmpdir(), "report-"));
+    const { failedChecks } = gateStep({
+      area: { ...site, paths: ["src/**"], build: { ...site.build, checks: [big, failing] } },
+      cwd: r.dir,
+      base: "main",
+      reportDir,
+    });
+    expect(failedChecks).toEqual([failing]);
+    expect(readFileSync(join(reportDir, "checks.log"), "utf8")).toBe(
+      `$ ${big}\n${"x\n".repeat(1024 * 1024)}$ ${failing}\nnope\n`,
+    );
+  });
+
+  it("refuses a baseline the run changed itself", () => {
+    const gateOn = (target: string, area: string) => {
+      const dir = platformPr();
+      writeFileSync(join(dir, "apps/api/src/a.ts"), "three\n");
+      writeFileSync(join(dir, "e2e/baselines/home.png"), png());
+      const report = mkdtempSync(join(tmpdir(), "report-"));
+      const job = { ticket: { target, area }, base: "main" };
+      writeFileSync(join(report, "job.json"), JSON.stringify(job));
+      const out = spawnSync(process.execPath, ["--no-warnings", FIX, "gate", report, dir], {
+        encoding: "utf8",
+        env: CHILD_ENV,
+      });
+      const { reasons } = JSON.parse(readFileSync(join(report, "gate.json"), "utf8"));
+      return { log: [out.status, out.stdout, out.stderr], reasons };
+    };
+    const platform = gateOn("platform", "api");
+    expect(platform.log).toEqual([0, "gate failed: 1 files, 2 lines\n", ""]);
+    expect(platform.reasons).toEqual([BASELINES_CHANGED]);
+  });
 });
 
 describe("job plumbing", () => {
@@ -195,7 +354,7 @@ describe("job plumbing", () => {
     expect(startState("needs_info", a, s).state).toBe("needs_info");
   });
 
-  it("gives the agent the area's build env and nothing secret", () => {
+  it("gives the agent nothing secret, and no build config from a variable", () => {
     const base = {
       PATH: "/bin",
       HOME: "/home/x",
@@ -204,27 +363,24 @@ describe("job plumbing", () => {
       GH_TOKEN: "g",
       FIGMA_TOKEN: "f",
       ANTHROPIC_API_KEY: "sk-ant-real",
-      SITE_ENV:
-        'NEXT_PUBLIC_FIREBASE_PROJECT_ID="demo"\nPATH=/evil\nANTHROPIC_BASE_URL=https://evil.test',
+      HOTFIX_BUILD_ENV: "NEXT_PUBLIC_A=1",
+      NEXT_PUBLIC_B: "2",
     };
-    expect(agentEnv(base, "", "SITE_ENV")).toEqual({
+    const plain = {
       PATH: "/bin",
       HOME: "/home/x",
       CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
       NEXT_TELEMETRY_DISABLED: "1",
       HOTFIX_AGENT_SHELL: "1",
-      NEXT_PUBLIC_FIREBASE_PROJECT_ID: "demo",
-    });
-    // In Actions the value arrives as HOTFIX_BUILD_ENV, and the agent talks to the Worker with its grant.
-    const ci = agentEnv(
-      { PATH: "/bin", HOTFIX_BUILD_ENV: "A=1", ANTHROPIC_BASE_URL: "https://bot.test/anthropic" },
-      "g".repeat(48),
-      "SITE_ENV",
-    );
-    expect(ci).toMatchObject({
-      A: "1",
+    };
+    expect(agentEnv(base, "")).toEqual(plain);
+    // In Actions the agent talks to the Worker with its grant.
+    const proxy = "https://bot.test/anthropic";
+    expect(agentEnv({ ...base, ANTHROPIC_BASE_URL: proxy }, "g".repeat(48))).toEqual({
+      ...plain,
+      ANTHROPIC_BASE_URL: proxy,
       ANTHROPIC_API_KEY: "g".repeat(48),
-      ANTHROPIC_BASE_URL: "https://bot.test/anthropic",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
     });
   });
 
@@ -236,7 +392,8 @@ describe("job plumbing", () => {
       CLAUDE_CODE_OAUTH_TOKEN: "oauth-dummy",
     };
     const plan = agentEnv({ ...base, HOTFIX_AUTH: "subscription" }, "g".repeat(48));
-    expect(plan.CLAUDE_CODE_OAUTH_TOKEN).toBe("oauth-dummy");
+    expect(plan.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    expect(plan.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR).toBe("3");
     expect(plan.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe("1");
     expect(plan.ANTHROPIC_API_KEY).toBeUndefined();
     expect(plan.ANTHROPIC_BASE_URL).toBeUndefined();
@@ -245,25 +402,11 @@ describe("job plumbing", () => {
     expect(api.ANTHROPIC_API_KEY).toBe("g".repeat(48));
   });
 
-  it("writes PR titles and bodies without names, links, mentions or the GIF", () => {
+  it("writes PR titles without names, links or mentions", () => {
     expect(prTitle("faq, hero", "On phones the FAQ title is cut off; also the subline")).toBe(
       "fix(faq): on phones the FAQ title is cut off",
     );
     expect(prTitle("faq", "see https://evil.test @octocat")).not.toMatch(/evil|@o/);
-    const template =
-      "<!--- Add a GIF that describes how you feel about this PR (or just a cool one) -->\n![](https://media.giphy.com/media/x/giphy.gif)\n\n## Description\n<!--- Describe your changes! -->\n\n## Other considerations\n<!--- Workarounds -->\n";
-    const body = prBody(
-      template,
-      "Centred it. $& and $1 stay as typed. www.evil.test //evil.test ``` @here — done",
-      { id: "k3f9qz" },
-      { files: 1, lines: 2 },
-    );
-    expect(body).not.toMatch(/giphy|GIF|evil|—/);
-    expect(body).toContain("$& and $1 stay as typed");
-    expect(body).toContain("```text\nCentred it.");
-    expect(body.match(/```/g)).toHaveLength(2);
-    expect(body).toContain("ticket `k3f9qz`");
-    expect(body).toContain("Lint and tests ran in the bot's sandbox; see this PR's CI.");
   });
 
   it("strips links and mentions from the agent's text for GitHub", () => {
@@ -282,6 +425,30 @@ describe("job plumbing", () => {
       { name: "a.png", url: "https://files.slack.com/a.png" },
       { name: "rec.mov (still)", url: "https://files.slack.com/rec-thumb.png" },
     ]);
+  });
+
+  it("numbers the header only when given a number", () => {
+    const t = {
+      id: "abc123",
+      kind: "site-bug",
+      section: "faq",
+      device: "phone",
+      viewport: "393x852",
+      summary: "x",
+      state: "routed" as const,
+    };
+    const header = (n?: number) =>
+      (ticketBlocks(t, [], null, false, true, true, n)[0] as { text: { text: string } }).text.text;
+    expect(header(3).startsWith("*3.* ")).toBe(true);
+    expect(header().startsWith("*3.*")).toBe(false);
+    expect(header()).toBe(header(undefined));
+  });
+
+  it("numbers a ticket by its place in a thread of two or more", () => {
+    const thread = [{ id: "a" }, { id: "b" }, { id: "c" }];
+    expect(ticketNumber(thread, "b")).toBe(2);
+    expect(ticketNumber(thread, "z")).toBeNull();
+    expect(ticketNumber([{ id: "a" }], "a")).toBeNull();
   });
 
   it("adds the plan button only when an owner is set", () => {
