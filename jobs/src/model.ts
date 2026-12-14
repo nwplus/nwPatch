@@ -121,6 +121,9 @@ export function runClaude(
           Object.assign(new Error(`claude exited ${code}: ${err.slice(0, 300)}`), { stdout: out }),
         );
     });
+    // If claude exits before reading all of this, the write fails with EPIPE. Its exit code above
+    // already says why, and without a listener the EPIPE would crash the whole job.
+    child.stdin.on("error", () => {});
     child.stdin.end(input);
   });
 }

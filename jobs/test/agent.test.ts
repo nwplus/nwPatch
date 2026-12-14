@@ -73,6 +73,15 @@ describe("the plan token", () => {
     expect(out).toBe("tok-123");
   });
 
+  it("hands back Claude Code's exit when it quits before reading the whole prompt", async () => {
+    const bin = fakeClaude("echo nope >&2; exit 1");
+    // Bigger than a pipe's buffer, so the write is still going when it exits.
+    const prompt = "x".repeat(1 << 20);
+    await expect(
+      runClaude([], prompt, { env: { PATH: `${bin}:${process.env.PATH}` } }),
+    ).rejects.toThrow("claude exited 1: nope");
+  });
+
   it("stops a plan run whose stdin isn't a pipe before Claude Code starts", () => {
     const dir = mkdtempSync(join(tmpdir(), "run-"));
     const mark = join(dir, "claude-ran");
