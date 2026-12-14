@@ -44,7 +44,7 @@ export async function revokeToken(token: string) {
     headers: {
       accept: "application/vnd.github+json",
       authorization: `Bearer ${token}`,
-      "user-agent": "nwplus-hotfix-bot",
+      "user-agent": "nwPatch",
       "x-github-api-version": "2022-11-28",
     },
   }).catch(() => null);

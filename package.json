@@ -1,5 +1,5 @@
 {
-  "name": "nwplus-hotfix-bot",
+  "name": "nwpatch",
   "private": true,
   "description": "Slack bot that turns QA feedback on nwPlus sites into draft PRs.",
   "packageManager": "pnpm@11.28.11",
