@@ -350,7 +350,9 @@ describe("prompt for each kind of target", () => {
         ticket: { ...ticket, kind, forced: true },
       });
       const why = p.split("# Why this one is running\n\n")[1] ?? "";
-      expect(why.startsWith(`A lead pressed Fix it anyway on a ${kind} ticket.`), kind).toBe(true);
+      expect(why.startsWith(`A lead asked to fix this ${kind} ticket anyway.`), kind).toBe(true);
+      // a private target has no Fix it anyway, only the plan button
+      expect(why, kind).not.toContain("Fix it anyway");
       const heading = why.split("\n").find((l) => l.startsWith("# "));
       expect(heading, kind).toBe(head);
       expect(p, kind).toContain("# Platform bug");
