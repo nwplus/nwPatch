@@ -1904,15 +1904,18 @@ describe("watch", () => {
     let main = "ahead";
     let staged: unknown = null;
     let pr: Record<string, unknown> = {};
+    // Tickets from the same message, sharing its thread, made before this one.
+    let before: unknown[] = [];
 
     beforeEach(() => {
       main = "ahead";
       prod = "behind";
+      before = [];
       pr = { state: "closed", merged: true, merge_commit_sha: merge, base: { ref: "main" } };
       staged = null;
       t = ticket({ target: "platform", area: "portal", state: "merged", pr_number: 7 });
       on("GET", /\/api\/tickets\/abc123$/, () => t);
-      on("GET", /\/api\/tickets\?message_id=/, () => [t]);
+      on("GET", /\/api\/tickets\?message_id=/, () => [...before, t]);
       on("GET", pf("/pulls/7$"), () => pr);
       on(
         "GET",
@@ -1924,7 +1927,9 @@ describe("watch", () => {
       on("GET", pf(`/compare/${merge}\\.\\.\\.${deployed}$`), () =>
         main === "404" ? new Response("Not Found", { status: 404 }) : { status: main },
       );
-      on("GET", pf(`/compare/${merge}\\.\\.\\.prod$`), () => ({ status: prod }));
+      on("GET", pf(`/compare/${merge}\\.\\.\\.prod$`), () =>
+        prod === "502" ? new Response("Bad Gateway", { status: 502 }) : { status: prod },
+      );
       on("GET", key, () => staged ?? new Response("none", { status: 404 }));
       on("PUT", key, (c) => {
         staged = c.body;
@@ -1984,6 +1989,29 @@ describe("watch", () => {
       await watch("abc123");
       expect(t).toMatchObject({ state: "live", error: null });
       expect(said()).toEqual(["Live on https://portal.nwplus.io"]);
+    });
+
+    it("still says on staging when the prod compare fails", async () => {
+      prod = "502";
+      await watch("abc123");
+      expect(said()).toEqual(["On staging: https://portal.seminus.io"]);
+      expect(t.state).toBe("merged");
+    });
+
+    // Nothing reads the note once the ticket is live, so a Slack error can't strand it.
+    it("clears the staged note before saying Live", async () => {
+      staged = { at: "2026-12-14T00:00:00.000Z" };
+      prod = "identical";
+      on("POST", /chat\.postMessage/, () => ({ ok: false, error: "channel_not_found" }));
+      await expect(watch("abc123")).rejects.toThrow("channel_not_found");
+      expect(t.state).toBe("live");
+      expect(staged).toBeNull();
+    });
+
+    it("starts its line with the ticket's number in a thread several tickets share", async () => {
+      before = [ticket({ id: "first1", target: "platform", state: "pr_open" })];
+      await watch("abc123");
+      expect(said()).toEqual(["*2.* On staging: https://portal.seminus.io"]);
     });
 
     it("leaves a pr_open ticket on an area without a preview alone", async () => {

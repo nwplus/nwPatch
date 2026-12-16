@@ -41,12 +41,12 @@ import {
   leadsOf,
   need,
   output,
-  post,
   readPlain,
   slack,
   slackDownload,
   slug,
   type Ticket,
+  threadPost,
   writeJson,
 } from "./lib.ts";
 import { loadMessage } from "./load.ts";
@@ -263,18 +263,16 @@ async function prepareRun(
     const pressed = mode === "fix" && ticket.state === "queued";
     if (pressed) await api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "routed" } });
     const text = "This repo is private, so its fixes only run on a lead's Claude plan.";
-    if (ticket.channel && ticket.thread_ts)
-      await post(
-        ticket.channel,
-        ticket.thread_ts,
-        text,
-        pressed
-          ? [
-              { type: "section", text: { type: "mrkdwn", text } },
-              { type: "actions", elements: [planButton(ticket.id)] },
-            ]
-          : undefined,
-      );
+    await threadPost(
+      ticket,
+      text,
+      pressed
+        ? [
+            { type: "section", text: { type: "mrkdwn", text } },
+            { type: "actions", elements: [planButton(ticket.id)] },
+          ]
+        : undefined,
+    );
     return null;
   }
   let planOwner: string | null = null;
@@ -294,18 +292,16 @@ async function prepareRun(
         await api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "routed" } });
       const text =
         "A run on a Claude plan was asked for without a connected lead's press, so it didn't start.";
-      if (ticket.channel && ticket.thread_ts)
-        await post(
-          ticket.channel,
-          ticket.thread_ts,
-          text,
-          pressed
-            ? [
-                { type: "section", text: { type: "mrkdwn", text } },
-                { type: "actions", elements: [planButton(ticket.id)] },
-              ]
-            : undefined,
-        );
+      await threadPost(
+        ticket,
+        text,
+        pressed
+          ? [
+              { type: "section", text: { type: "mrkdwn", text } },
+              { type: "actions", elements: [planButton(ticket.id)] },
+            ]
+          : undefined,
+      );
       return null;
     }
   }
@@ -333,12 +329,10 @@ async function prepareRun(
       // With plans connected, a ticket the API budget can't cover waits for someone's button.
       await api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "routed" } });
       const text = `Not starting on the API: ${blocked}.`;
-      if (ticket.channel && ticket.thread_ts) {
-        await post(ticket.channel, ticket.thread_ts, text, [
-          { type: "section", text: { type: "mrkdwn", text } },
-          { type: "actions", elements: [planButton(ticket.id)] },
-        ]);
-      }
+      await threadPost(ticket, text, [
+        { type: "section", text: { type: "mrkdwn", text } },
+        { type: "actions", elements: [planButton(ticket.id)] },
+      ]);
       return null;
     }
     if (blocked) {

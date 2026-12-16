@@ -134,6 +134,22 @@ export function ticketNumber(thread: { id: string }[], id: string) {
   return thread.length < 2 || i < 0 ? null : i + 1;
 }
 
+// A line about one ticket in a thread several share starts with its number, like the ticket's own
+// post, in the text and in the first section of its blocks.
+export function numbered(n: number | null, text: string, blocks?: unknown[]) {
+  if (!n) return { text, blocks };
+  const num = (s: string) => `*${n}.* ${s}`;
+  const first = blocks?.findIndex((b) => (b as { type?: string }).type === "section") ?? -1;
+  return {
+    text: num(text),
+    blocks: blocks?.map((b, i) => {
+      if (i !== first) return b;
+      const s = b as { text: { text: string } };
+      return { ...s, text: { ...s.text, text: num(s.text.text) } };
+    }),
+  };
+}
+
 // A ticket's post: made by triage, and redrawn by the Worker once the ticket is done (its state then
 // has no buttons). extra lines are the bot's own text (already escaped where they quote anything).
 // plan: add the button a lead with a connected Claude plan presses to run the fix on it.

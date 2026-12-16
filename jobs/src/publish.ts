@@ -25,7 +25,17 @@ import {
   mergeBase,
   touches,
 } from "./gate.ts";
-import { api, apiBytes, apiText, github, need, post, react, slack, type Ticket } from "./lib.ts";
+import {
+  api,
+  apiBytes,
+  apiText,
+  github,
+  need,
+  react,
+  slack,
+  type Ticket,
+  threadPost,
+} from "./lib.ts";
 import { sizeTable } from "./pr-size.ts";
 import { plansOn } from "./report.ts";
 
@@ -242,7 +252,7 @@ async function planLimit(
               ? [button("Fix it anyway", "fix_anyway", t.id)]
               : []),
           ];
-  await post(t.channel, t.thread_ts, text, [
+  await threadPost(t, text, [
     { type: "section", text: { type: "mrkdwn", text } },
     { type: "actions", elements: again },
   ]);
@@ -288,8 +298,7 @@ async function publishRun(ticketId: string, checkout: string) {
   const area = target.areas.find((a) => a.id === t.area) ?? (target.areas[0] as Area);
   const followup = inputs.mode === "followup";
   const redo = inputs.mode === "redo";
-  const thread = t.channel && t.thread_ts ? { channel: t.channel, ts: t.thread_ts } : null;
-  const say = (text: string) => (thread ? post(thread.channel, thread.ts, text) : null);
+  const say = (text: string) => threadPost(t, text);
 
   // A lead may have claimed or closed it while the agent ran.
   if (t.state !== "running")

@@ -1,7 +1,7 @@
 import type { Area } from "@nwplus/hotfix-targets";
 import { getTarget, loadTargets } from "@nwplus/hotfix-targets/load";
 import { redoButton } from "@nwplus/hotfix-targets/shared";
-import { api, github, post, react, type Ticket } from "./lib.ts";
+import { api, github, react, type Ticket, threadPost } from "./lib.ts";
 import { splitMessageId } from "./publish.ts";
 import { plansOn } from "./report.ts";
 
@@ -55,9 +55,8 @@ async function conflicted(t: Ticket, pr: Pr, repo: string) {
   const plans = (await plansOn()).on;
   const editor = `https://github.com/${repo}/pull/${t.pr_number}/conflicts`;
   const text = `This PR conflicts with ${pr.base.ref} now. Resolve it in <${editor}|GitHub's editor>${plans ? `, or press the button to have the bot redo the fix on the latest ${pr.base.ref}` : ""}.`;
-  await post(
-    t.channel,
-    t.thread_ts,
+  await threadPost(
+    t,
     text,
     plans
       ? [
@@ -75,8 +74,7 @@ export async function watch(ticketId: string, now = Date.now()) {
   const target = getTarget(t.target);
   const area = target.areas.find((a) => a.id === t.area) ?? (target.areas[0] as Area);
   const pr = await github<Pr>(`/repos/${target.repo}/pulls/${t.pr_number}`);
-  const say = (text: string) =>
-    t.channel && t.thread_ts ? post(t.channel, t.thread_ts, text) : null;
+  const say = (text: string) => threadPost(t, text);
 
   // A lead closed the ticket: close the bot's PR too, and say why on it. Once, so a PR a lead
   // reopens stays open.
@@ -123,13 +121,15 @@ export async function watch(ticketId: string, now = Date.now()) {
   if (state !== "merged" || !pr.merge_commit_sha || !area.deploy_workflow) return;
   const { merge_commit_sha: merge } = pr;
   const staged = `/settings/staged:${t.id}`;
-  // Prod first, so a staging lookup that throws never holds up Live. A fix that reaches prod
-  // before the watcher saw it on staging just goes live.
-  if (await contains(target.repo, merge, target.branches.prod)) {
+  // Prod first, so a staging lookup that throws never holds up Live, and a prod lookup that throws
+  // (tried again next run) doesn't hold up On staging. A fix that reaches prod before the watcher
+  // saw it on staging just goes live.
+  if (await contains(target.repo, merge, target.branches.prod).catch(() => false)) {
     if (!(await move(t, { state: "live", error: null }))) return;
+    // Nothing reads the note once it's live, so it goes before the post a Slack error could stop.
+    await api(staged, { method: "DELETE" }).catch(() => null);
     await say(`Live on ${area.urls.prod}`);
     await syncReactions(t.message_id);
-    await api(staged, { method: "DELETE" });
     return;
   }
   // Fixes land on staging first. A person promotes prod later, so there's no deploy-failed message.
