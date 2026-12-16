@@ -257,6 +257,14 @@ export async function drainQueue(d: Deps, target: Target) {
       await note(d, t, text, planBlocks(text, t.id, "fix"));
       continue;
     }
+    // Nothing could run it (a private target's prepare would only refuse), so it waits for a person.
+    if (!apiOn(d, target)) {
+      const text =
+        "Fixes only run on a lead's Claude plan right now, and no lead has one connected, so this waits for a person.";
+      await d.store.updateTicket(t.id, { state: "routed" });
+      await note(d, t, text);
+      continue;
+    }
     if (active >= MAX_RUNNING || branches >= MAX_BRANCHES) break;
     if (!t.force && (paused || over)) continue;
     await d.dispatch("fix", { ticket_id: t.id, target: target.id });

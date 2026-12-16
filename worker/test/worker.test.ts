@@ -2610,6 +2610,18 @@ describe("fixes on a lead's own Claude plan", () => {
     expect(waiting?.args.text).toContain("Fixes only run on a lead's Claude plan right now");
   });
 
+  // prepare would only refuse the run, so it's not dispatched at all.
+  it("holds a private ticket for a person when no lead has a plan connected", async () => {
+    const { s, t, deps, calls, dispatched } = await setup("queued", "api", "platform");
+    deps.planOwners = [];
+    await drainQueue(deps, privateTarget);
+    expect(dispatched).toEqual([]);
+    expect((await s.getTicket(t.id))?.state).toBe("routed");
+    expect(calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args.text)).toEqual([
+      "Fixes only run on a lead's Claude plan right now, and no lead has one connected, so this waits for a person.",
+    ]);
+  });
+
   it("leaves Retry off a stopped private ticket even with a key", async () => {
     const { t, app, deps, calls, settle } = await setup("running", "api", "platform");
     expect(deps.secrets.anthropic).not.toBe("");
