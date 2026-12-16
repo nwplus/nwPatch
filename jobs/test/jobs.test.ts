@@ -1585,6 +1585,10 @@ describe("publish", () => {
         [[one("e2e/baselines/text.png", text)], notPng],
         [[one("e2e/baselines/big.png", big)], notPng],
         [[one("e2e/baselines/home.png", text)], "a baseline changed after the fix job checked it"],
+        [
+          [one("e2e/baselines/home.png"), one("e2e/baselines/home.png")],
+          "a baseline was listed twice",
+        ],
       ];
       for (const [list, reason] of cases)
         expect(

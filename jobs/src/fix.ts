@@ -635,6 +635,7 @@ export async function sendBaselines(
     return noBaselines(
       `it changes ${paths.length} e2e baselines, more than the ${max} a bot PR may`,
     );
+  if (new Set(paths).size !== paths.length) return noBaselines("a baseline was listed twice");
   const files: { path: string; body: Buffer<ArrayBuffer> }[] = [];
   for (const path of paths) {
     const ok = typeof path === "string" && baselinePathOk(path, stack.e2e.baselines);
@@ -682,10 +683,16 @@ export function fixResult(dir: string, b?: BaselineResult) {
     gate_reasons: gate.reasons,
     ...(b ?? { baselines: [], baselines_ok: true, baselines_reason: null }),
   };
-  // The Worker takes up to 256 KB; a patch near that is far past the 64 KB gate anyway.
+  // The Worker takes up to 256 KB; a patch near that is far past the 64 KB gate anyway. A gate that
+  // already refused it (baseline PNGs the agent changed, say) keeps its own reasons.
   return JSON.stringify(result).length < 250_000
     ? result
-    : { ...result, patch: "", gate_ok: false, gate_reasons: ["the patch is too big"] };
+    : {
+        ...result,
+        patch: "",
+        gate_ok: false,
+        gate_reasons: gate.ok ? ["the patch is too big"] : gate.reasons,
+      };
 }
 
 if (import.meta.main) {

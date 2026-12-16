@@ -150,6 +150,8 @@ export async function addBaselines(o: {
     return `it changes ${o.list.length} e2e baselines, more than the ${max} a bot PR may`;
   if (o.list.some((b) => !baselinePathOk(b.path, o.e2e.baselines)))
     return "a baseline file wasn't a plain PNG";
+  if (new Set(o.list.map((b) => b.path)).size !== o.list.length)
+    return "a baseline was listed twice";
   for (const b of o.list) {
     let png: Buffer | null = null;
     for (let i = 0; i < tries && !png; i++) {
