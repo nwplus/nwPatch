@@ -993,6 +993,16 @@ describe("a thread with several tickets", () => {
     expect(dispatched).toEqual([]);
   });
 
+  // Like the tickets' own posts, a line about one of them says which.
+  it("starts a line about one ticket with its number", async () => {
+    const { s, reply, posts } = await setup();
+    await s.setSetting(`paused:${T}`, "1");
+    await reply("2 still broken");
+    expect(posts().map((p) => p.text)).toContain(
+      "*2.* The bot is paused, so this follow-up waits for `/hotfix resume`.",
+    );
+  });
+
   it("asks rather than guessing when the number is bigger than the thread", async () => {
     const { reply, posts } = await setup();
     await reply("12 things");

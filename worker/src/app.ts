@@ -9,6 +9,7 @@ import {
 import {
   canMove,
   isState,
+  numbered,
   OPEN_STATES,
   pingOwners,
   slackText,
@@ -182,14 +183,17 @@ async function intake(
   return fresh;
 }
 
-const note = (d: Deps, t: Ticket, text: string, blocks?: unknown[]) =>
-  t.channel && t.thread_ts
-    ? d.slack.call("chat.postMessage", {
-        channel: t.channel,
-        thread_ts: t.thread_ts,
-        ...pingOwners(text, blocks, d.planOwners),
-      })
-    : Promise.resolve();
+// A line in a ticket's thread, numbered when the thread holds several tickets.
+async function note(d: Deps, t: Ticket, text: string, blocks?: unknown[]) {
+  if (!t.channel || !t.thread_ts) return;
+  const n = ticketNumber(await d.store.ticketsInThread(t.channel, t.thread_ts), t.id);
+  const line = numbered(n, text, blocks);
+  await d.slack.call("chat.postMessage", {
+    channel: t.channel,
+    thread_ts: t.thread_ts,
+    ...pingOwners(line.text, line.blocks, d.planOwners),
+  });
+}
 
 const button = (text: string, action_id: string, value: string) => ({
   type: "button",
