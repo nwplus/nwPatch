@@ -105,14 +105,17 @@ export function templateBody(
       : "No e2e baselines changed.",
   };
   const filled = new Set<string>();
-  // One pass over the template alone, so a heading in the summary is never a place to fill.
-  let body = (template ?? "").replace(
-    /^## (Size|What|Evidence)[ \t]*\n(?:\s*<!--[\s\S]*?-->[ \t]*\n)?/gm,
-    (m, name: keyof typeof sections) => {
-      filled.add(name);
-      return `${m}\n${sections[name]}\n`;
-    },
-  );
+  // One pass over the template alone, so a heading in the summary is never a place to fill. Its
+  // headings end in \n, so a template saved with CRLF endings gets plain ones first.
+  let body = (template ?? "")
+    .replace(/\r\n/g, "\n")
+    .replace(
+      /^## (Size|What|Evidence)[ \t]*\n(?:\s*<!--[\s\S]*?-->[ \t]*\n)?/gm,
+      (m, name: keyof typeof sections) => {
+        filled.add(name);
+        return `${m}\n${sections[name]}\n`;
+      },
+    );
   for (const [name, text] of Object.entries(sections))
     if (!filled.has(name)) body = `${body.trimEnd()}\n\n## ${name}\n\n${text}\n`;
   return previewOff(body.trim());
