@@ -1,14 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { getTarget } from "@nwplus/hotfix-targets/load";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { usageLimit } from "../src/agent.ts";
 import { gitAuthEnv } from "../src/checkout.ts";
 import { cleanup, leftovers } from "../src/cleanup.ts";
-import { handOverReadToken, mergeForRedo, prepare } from "../src/fix.ts";
+import { baseBaselines, handOverReadToken, mergeForRedo, prepare } from "../src/fix.ts";
 import { leadsOf } from "../src/lib.ts";
 import { load } from "../src/load.ts";
 import { ask } from "../src/model.ts";
@@ -1647,6 +1647,47 @@ describe("redo", () => {
     const { co, git } = conflicted();
     git(co, "remote", "set-url", "origin", join(co, "missing"));
     expect(mergeForRedo(co, "hotfix/x-abc123", "nwhacks2027_dev", false)).toEqual(["src/a.ts"]);
+  });
+
+  // git leaves a baseline unmerged when the base deleted it and the PR re-recorded it.
+  it("puts back the base's baselines, even one the base deleted since", () => {
+    const d = mkdtempSync(join(tmpdir(), "redo-"));
+    const git = (cwd: string, ...a: string[]) =>
+      execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], {
+        cwd,
+        encoding: "utf8",
+      });
+    const seed = join(d, "seed");
+    const write = (path: string, text: string) => {
+      mkdirSync(dirname(join(seed, path)), { recursive: true });
+      writeFileSync(join(seed, path), text);
+    };
+    git(d, "init", "-q", "-b", "main", seed);
+    write("src/a.ts", "one\n");
+    write("e2e/baselines/gone.png", "base");
+    write("e2e/baselines/kept.png", "base");
+    git(seed, "add", ".");
+    git(seed, "commit", "-qm", "base");
+    git(seed, "checkout", "-qb", "hotfix/abc123");
+    write("src/a.ts", "two\n");
+    write("e2e/baselines/gone.png", "re-recorded");
+    write("e2e/baselines/kept.png", "re-recorded");
+    git(seed, "commit", "-qam", "fix and its baselines");
+    git(seed, "checkout", "-q", "main");
+    write("src/a.ts", "uno\n");
+    git(seed, "rm", "-q", "e2e/baselines/gone.png");
+    git(seed, "commit", "-qam", "someone else's change, and a flow went");
+    git(d, "init", "-q", "--bare", "remote.git");
+    git(seed, "push", "-q", join(d, "remote.git"), "main", "hotfix/abc123");
+    const co = join(d, "checkout");
+    git(d, "clone", "-q", "-b", "main", join(d, "remote.git"), co);
+
+    const conflicts = mergeForRedo(co, "hotfix/abc123", "main");
+    expect(conflicts.sort()).toEqual(["e2e/baselines/gone.png", "src/a.ts"]);
+    expect(baseBaselines(co, "e2e/baselines/", conflicts)).toEqual(["src/a.ts"]);
+    expect(existsSync(join(co, "e2e/baselines/gone.png"))).toBe(false);
+    expect(readFileSync(join(co, "e2e/baselines/kept.png"), "utf8")).toBe("base");
+    expect(git(co, "status", "--porcelain", "--", "e2e/baselines/")).toBe("");
   });
 });
 

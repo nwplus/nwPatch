@@ -463,6 +463,16 @@ export function mergeForRedo(cwd: string, branch: string, base: string, fetch = 
   return unmerged();
 }
 
+// The bot's baselines on the PR go back to the base's, so e2e records them again on the merged code,
+// and the agent only hears of conflicts it may resolve. Removed first, since restore won't touch a
+// baseline the base deleted and the PR re-recorded (git leaves it unmerged).
+export function baseBaselines(cwd: string, baselines: string, conflicts: string[]) {
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" });
+  git("rm", "-r", "-q", "-f", "--ignore-unmatch", "--", baselines);
+  git("restore", "--source=HEAD", "--staged", "--worktree", "--", baselines);
+  return conflicts.filter((p) => !p.startsWith(baselines));
+}
+
 const grantFile = () => join(need("RUNNER_TEMP"), "hotfix-grant");
 // The e2e step's results, where only the runner can write. Both e2e and send run as the runner.
 const e2eFolder = () => join(need("RUNNER_TEMP"), "hotfix-e2e");
@@ -754,16 +764,8 @@ if (import.meta.main) {
           const diff = inspect(cwd, mergeBase(cwd, `origin/${job.base}`), exclude).patch;
           followup = { thread: job.thread, diff };
         } else if (job.mode === "redo") {
-          let conflicts = mergeForRedo(cwd, job.branch, job.base, !target.private);
-          // The bot's baselines on the PR go back to the base's, so e2e records them again on the
-          // merged code, and the agent only hears of conflicts it may resolve.
-          const baselines = target.stack.e2e.baselines;
-          execFileSync(
-            "git",
-            ["restore", "--source=HEAD", "--staged", "--worktree", "--", baselines],
-            { cwd, stdio: "pipe" },
-          );
-          conflicts = conflicts.filter((p) => !p.startsWith(baselines));
+          const merged = mergeForRedo(cwd, job.branch, job.base, !target.private);
+          const conflicts = baseBaselines(cwd, target.stack.e2e.baselines, merged);
           redo = { base: job.base, conflicts };
         }
       } catch {
