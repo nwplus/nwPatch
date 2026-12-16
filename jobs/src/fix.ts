@@ -41,12 +41,12 @@ import {
   leadsOf,
   need,
   output,
-  post,
   readPlain,
   slack,
   slackDownload,
   slug,
   type Ticket,
+  threadPost,
   writeJson,
 } from "./lib.ts";
 import { loadMessage } from "./load.ts";
@@ -64,11 +64,10 @@ import { changedBaselines, PG_CONTAINER, postgresArgs, runE2e, startStack } from
 // A Slack user id, checked before it goes into an environment name.
 export const PLAN_OWNER_ID = /^U[A-Z0-9]{8,12}$/;
 
-// A private target's branch shows up in public logs, so its name leaves out the summary.
+// A private target's branch shows up in public logs, and a section or cause slug can describe the
+// bug, so its name is only the ticket's id.
 export const branchName = (section: string, summary: string, id: string, isPrivate = false) =>
-  isPrivate
-    ? `hotfix/${slug(section, 20)}-${id}`
-    : `hotfix/${slug(section, 20)}-${slug(summary, 28)}-${id}`;
+  isPrivate ? `hotfix/${id}` : `hotfix/${slug(section, 20)}-${slug(summary, 28)}-${id}`;
 
 export async function runAgentStep(o: {
   target: Target;
@@ -264,18 +263,16 @@ async function prepareRun(
     const pressed = mode === "fix" && ticket.state === "queued";
     if (pressed) await api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "routed" } });
     const text = "This repo is private, so its fixes only run on a lead's Claude plan.";
-    if (ticket.channel && ticket.thread_ts)
-      await post(
-        ticket.channel,
-        ticket.thread_ts,
-        text,
-        pressed
-          ? [
-              { type: "section", text: { type: "mrkdwn", text } },
-              { type: "actions", elements: [planButton(ticket.id)] },
-            ]
-          : undefined,
-      );
+    await threadPost(
+      ticket,
+      text,
+      pressed
+        ? [
+            { type: "section", text: { type: "mrkdwn", text } },
+            { type: "actions", elements: [planButton(ticket.id)] },
+          ]
+        : undefined,
+    );
     return null;
   }
   let planOwner: string | null = null;
@@ -295,18 +292,16 @@ async function prepareRun(
         await api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "routed" } });
       const text =
         "A run on a Claude plan was asked for without a connected lead's press, so it didn't start.";
-      if (ticket.channel && ticket.thread_ts)
-        await post(
-          ticket.channel,
-          ticket.thread_ts,
-          text,
-          pressed
-            ? [
-                { type: "section", text: { type: "mrkdwn", text } },
-                { type: "actions", elements: [planButton(ticket.id)] },
-              ]
-            : undefined,
-        );
+      await threadPost(
+        ticket,
+        text,
+        pressed
+          ? [
+              { type: "section", text: { type: "mrkdwn", text } },
+              { type: "actions", elements: [planButton(ticket.id)] },
+            ]
+          : undefined,
+      );
       return null;
     }
   }
@@ -334,12 +329,10 @@ async function prepareRun(
       // With plans connected, a ticket the API budget can't cover waits for someone's button.
       await api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "routed" } });
       const text = `Not starting on the API: ${blocked}.`;
-      if (ticket.channel && ticket.thread_ts) {
-        await post(ticket.channel, ticket.thread_ts, text, [
-          { type: "section", text: { type: "mrkdwn", text } },
-          { type: "actions", elements: [planButton(ticket.id)] },
-        ]);
-      }
+      await threadPost(ticket, text, [
+        { type: "section", text: { type: "mrkdwn", text } },
+        { type: "actions", elements: [planButton(ticket.id)] },
+      ]);
       return null;
     }
     if (blocked) {
@@ -464,6 +457,16 @@ export function mergeForRedo(cwd: string, branch: string, base: string, fetch = 
   return unmerged();
 }
 
+// The bot's baselines on the PR go back to the base's, so e2e records them again on the merged code,
+// and the agent only hears of conflicts it may resolve. Removed first, since restore won't touch a
+// baseline the base deleted and the PR re-recorded (git leaves it unmerged).
+export function baseBaselines(cwd: string, baselines: string, conflicts: string[]) {
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" });
+  git("rm", "-r", "-q", "-f", "--ignore-unmatch", "--", baselines);
+  git("restore", "--source=HEAD", "--staged", "--worktree", "--", baselines);
+  return conflicts.filter((p) => !p.startsWith(baselines));
+}
+
 const grantFile = () => join(need("RUNNER_TEMP"), "hotfix-grant");
 // The e2e step's results, where only the runner can write. Both e2e and send run as the runner.
 const e2eFolder = () => join(need("RUNNER_TEMP"), "hotfix-e2e");
@@ -495,24 +498,6 @@ export async function fetchInputs(ticketId: string, dir: string, checkout?: stri
   const { inputs } = (await (
     await fetch(`${worker}/grant/inputs`, { headers: grantAuth() })
   ).json()) as { inputs: Inputs };
-  if (inputs.private) {
-    if (!checkout) throw new Error("the private checkout needs a folder");
-    const res = await fetch(`${worker}/grant/read-token`, { headers: grantAuth() });
-    if (!res.ok) throw new Error("no read token");
-    const { token } = (await res.json()) as { token: string };
-    try {
-      clonePrivate({
-        remote: `https://github.com/${inputs.repo}.git`,
-        ref: inputs.mode === "followup" ? inputs.branch : inputs.base,
-        base: inputs.base,
-        branch: inputs.mode === "redo" ? inputs.branch : undefined,
-        dir: checkout,
-        token,
-      });
-    } finally {
-      await revokeToken(token);
-    }
-  }
   mkdirSync(join(dir, "images"), { recursive: true });
   const paths: string[] = [];
   for (const [n, f] of inputs.files.entries()) {
@@ -532,6 +517,31 @@ export async function fetchInputs(ticketId: string, dir: string, checkout?: stri
   };
   writeJson(join(dir, "job.json"), job);
   writeJson(jobCopy(), job);
+  // After the job's written: send runs even when this step fails, and with the job and this reason
+  // it hands publish a result saying so, rather than none.
+  if (inputs.private) {
+    if (!checkout) throw new Error("the private checkout needs a folder");
+    try {
+      const res = await fetch(`${worker}/grant/read-token`, { headers: grantAuth() });
+      if (!res.ok) throw new Error("no read token");
+      const { token } = (await res.json()) as { token: string };
+      try {
+        clonePrivate({
+          remote: `https://github.com/${inputs.repo}.git`,
+          ref: inputs.mode === "followup" ? inputs.branch : inputs.base,
+          base: inputs.base,
+          branch: inputs.mode === "redo" ? inputs.branch : undefined,
+          dir: checkout,
+          token,
+        });
+      } finally {
+        await revokeToken(token);
+      }
+    } catch (e) {
+      writeJson(join(dir, "agent.json"), { ok: false, error: "the target couldn't be cloned" });
+      throw e;
+    }
+  }
   return job;
 }
 
@@ -626,6 +636,7 @@ export async function sendBaselines(
     return noBaselines(
       `it changes ${paths.length} e2e baselines, more than the ${max} a bot PR may`,
     );
+  if (new Set(paths).size !== paths.length) return noBaselines("a baseline was listed twice");
   const files: { path: string; body: Buffer<ArrayBuffer> }[] = [];
   for (const path of paths) {
     const ok = typeof path === "string" && baselinePathOk(path, stack.e2e.baselines);
@@ -652,7 +663,6 @@ export async function sendBaselines(
 }
 
 // The hand-off to publish goes through the Worker (never a job output, which shows in public logs).
-// A target without a stack has no baselines, which is fine.
 export function fixResult(dir: string, b?: BaselineResult) {
   const agent = plainJson<{
     ok: boolean;
@@ -674,10 +684,16 @@ export function fixResult(dir: string, b?: BaselineResult) {
     gate_reasons: gate.reasons,
     ...(b ?? { baselines: [], baselines_ok: true, baselines_reason: null }),
   };
-  // The Worker takes up to 256 KB; a patch near that is far past the 64 KB gate anyway.
+  // The Worker takes up to 256 KB; a patch near that is far past the 64 KB gate anyway. A gate that
+  // already refused it (baseline PNGs the agent changed, say) keeps its own reasons.
   return JSON.stringify(result).length < 250_000
     ? result
-    : { ...result, patch: "", gate_ok: false, gate_reasons: ["the patch is too big"] };
+    : {
+        ...result,
+        patch: "",
+        gate_ok: false,
+        gate_reasons: gate.ok ? ["the patch is too big"] : gate.reasons,
+      };
 }
 
 if (import.meta.main) {
@@ -693,7 +709,6 @@ if (import.meta.main) {
       output("base", inputs.base);
       const t = getTarget(inputs.ticket.target);
       output("private", String(!!t.private));
-      output("stack", String(!!t.stack));
       output("auth", auth);
       // The only source of the plan environment's name: the presser, as the Worker confirmed.
       if (inputs.plan_owner && PLAN_OWNER_ID.test(inputs.plan_owner))
@@ -753,22 +768,12 @@ if (import.meta.main) {
       try {
         if (job.mode === "followup") {
           // The bot's baselines on the branch are binary noise that can push the code out of view.
-          const exclude = target.stack ? [target.stack.e2e.baselines] : [];
+          const exclude = [target.stack.e2e.baselines];
           const diff = inspect(cwd, mergeBase(cwd, `origin/${job.base}`), exclude).patch;
           followup = { thread: job.thread, diff };
         } else if (job.mode === "redo") {
-          let conflicts = mergeForRedo(cwd, job.branch, job.base, !target.private);
-          // The bot's baselines on the PR go back to the base's, so e2e records them again on the
-          // merged code, and the agent only hears of conflicts it may resolve.
-          const baselines = target.stack?.e2e.baselines;
-          if (baselines) {
-            execFileSync(
-              "git",
-              ["restore", "--source=HEAD", "--staged", "--worktree", "--", baselines],
-              { cwd, stdio: "pipe" },
-            );
-            conflicts = conflicts.filter((p) => !p.startsWith(baselines));
-          }
+          const merged = mergeForRedo(cwd, job.branch, job.base, !target.private);
+          const conflicts = baseBaselines(cwd, target.stack.e2e.baselines, merged);
           redo = { base: job.base, conflicts };
         }
       } catch {
@@ -797,7 +802,7 @@ if (import.meta.main) {
           cwd,
           base: `origin/${job.base}`,
           reportDir: dir,
-          exclude: target.stack ? [target.stack.e2e.baselines] : [],
+          exclude: [target.stack.e2e.baselines],
         });
         // Only this run's change; a follow-up's earlier commits are already on the branch.
         writeFileSync(
@@ -817,11 +822,9 @@ if (import.meta.main) {
       }
     } else if (cmd === "send") {
       await sendShots(dir, job).catch(() => null);
-      const baselines = target.stack
-        ? await sendBaselines(dir, target.stack, e2eFolder()).catch(() =>
-            noBaselines("the e2e run didn't finish"),
-          )
-        : undefined;
+      const baselines = await sendBaselines(dir, target.stack, e2eFolder()).catch(() =>
+        noBaselines("the e2e run didn't finish"),
+      );
       const res = await fetch(`${need("WORKER_URL")}/grant/result`, {
         method: "PUT",
         headers: { ...grantAuth(), "content-type": "application/json" },
@@ -833,7 +836,6 @@ if (import.meta.main) {
       // them but db, so these print fixed lines. The rest goes to the report folder, or for e2e
       // to the runner's own temp folder.
       const stack = target.stack;
-      if (!stack) throw new Error("this target has no stack");
       const checkout = b as string;
       if (cmd === "db") {
         // As the runner, which can use Docker. Nothing from the target runs here. Readiness is
@@ -877,6 +879,8 @@ if (import.meta.main) {
           outDir: e2eFolder(),
           uid: id("-u"),
           gid: id("-g"),
+          // Set by the workflow when the job starts, a few minutes short of its timeout.
+          deadline: Number(process.env.E2E_DEADLINE) * 1000 || undefined,
         });
       } else {
         // As the agent user, since git reads a checkout the agent wrote. Only plain files are

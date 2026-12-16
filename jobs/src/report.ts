@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { Area, Target } from "@nwplus/hotfix-targets";
 import { getTarget } from "@nwplus/hotfix-targets/load";
 import { slackText, ticketBlocks } from "@nwplus/hotfix-targets/shared";
-import { api, post, react, readJson, slack, type Ticket } from "./lib.ts";
+import { api, post, react, readJson, slack, type Ticket, threadPost } from "./lib.ts";
 import type { Loaded } from "./load.ts";
 import type { Item, OpenTicket } from "./triage.ts";
 
@@ -152,12 +152,10 @@ export async function report(dir: string) {
       if (alsoOf(dupe).some((a) => a.message_id === r.message_id)) continue;
       const also = [...alsoOf(dupe), { message_id: r.message_id, files: images }];
       await api(`/tickets/${dupe.id}`, { method: "PATCH", body: { also: JSON.stringify(also) } });
-      if (dupe.channel && dupe.thread_ts) {
-        const shots = images.length
-          ? ` with ${images.length === 1 ? "a screenshot" : `${images.length} screenshots`}`
-          : "";
-        await post(dupe.channel, dupe.thread_ts, `Reported again${shots}: <${link}|message>.`);
-      }
+      const shots = images.length
+        ? ` with ${images.length === 1 ? "a screenshot" : `${images.length} screenshots`}`
+        : "";
+      await threadPost(dupe, `Reported again${shots}: <${link}|message>.`);
       continue;
     }
     const area = target.areas.find((a) => a.id === it.area) ?? (target.areas[0] as Area);
@@ -201,9 +199,8 @@ export async function report(dir: string) {
       };
       const ticket = await api<Ticket>(`/tickets/${update.id}`, { method: "PATCH", body });
       if (update.channel && update.thread_ts) {
-        const p = await post(
-          update.channel,
-          update.thread_ts,
+        const p = await threadPost(
+          update,
           "Thanks, that's enough to go on.",
           ticketBlocks(
             ticket,
@@ -216,7 +213,7 @@ export async function report(dir: string) {
           PREVIEW,
         );
         // This post has the buttons now, so it's the one that changes when the ticket closes.
-        await api(`/tickets/${update.id}`, { method: "PATCH", body: { post_ts: p.ts } });
+        if (p) await api(`/tickets/${update.id}`, { method: "PATCH", body: { post_ts: p.ts } });
       }
       continue;
     }

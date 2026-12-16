@@ -95,6 +95,7 @@ export interface Store {
   getSetting(key: string): Promise<string | null>;
   setSetting(key: string, value: string): Promise<void>;
   deleteSetting(key: string): Promise<void>;
+  settingKeys(prefix: string): Promise<string[]>;
   lease(key: string, until: number, now: number): Promise<boolean>;
   setInputs(ticket: string, inputs: string): Promise<void>;
   putResult(ticket: string, body: string): Promise<void>;
@@ -408,6 +409,15 @@ export class D1Store implements Store {
 
   async deleteSetting(key: string) {
     await this.db.prepare("delete from settings where key = ?").bind(key).run();
+  }
+
+  // A plain prefix match, since LIKE would read the _ in a prefix as a wildcard.
+  async settingKeys(prefix: string) {
+    const r = await this.db
+      .prepare("select key from settings where substr(key, 1, ?) = ?")
+      .bind(prefix.length, prefix)
+      .all<{ key: string }>();
+    return r.results.map((x) => x.key);
   }
 
   // Taken if free or expired, in one statement, so two callers can't both win.

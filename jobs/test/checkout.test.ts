@@ -299,6 +299,21 @@ describe("fetch for a private target", () => {
     expect(readFileSync(join(checkout, ".git/config"), "utf8")).not.toContain(TOKEN);
   });
 
+  // send runs after a failed step too, and with the job and a reason it hands publish a result that
+  // says the clone failed, rather than none at all.
+  it("leaves the job and a fixed reason for send when the clone fails", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "report-"));
+    const checkout = join(mkdtempSync(join(tmpdir(), "co-")), "target");
+    await expect(fetchInputs("abc123", dir, checkout)).rejects.toThrow();
+    const read = (file: string) => JSON.parse(readFileSync(file, "utf8"));
+    expect(read(join(dir, "job.json")).ticket.id).toBe("abc123");
+    expect(read(join(String(process.env.RUNNER_TEMP), "hotfix-job.json")).ticket.id).toBe("abc123");
+    expect(read(join(dir, "agent.json"))).toEqual({
+      ok: false,
+      error: "the target couldn't be cloned",
+    });
+  });
+
   it("stops with a fixed line without a folder to clone into, or without a token", async () => {
     const dir = mkdtempSync(join(tmpdir(), "report-"));
     await expect(fetchInputs("abc123", dir)).rejects.toThrow(

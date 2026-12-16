@@ -25,7 +25,17 @@ import {
   mergeBase,
   touches,
 } from "./gate.ts";
-import { api, apiBytes, apiText, github, need, post, react, slack, type Ticket } from "./lib.ts";
+import {
+  api,
+  apiBytes,
+  apiText,
+  github,
+  need,
+  react,
+  slack,
+  type Ticket,
+  threadPost,
+} from "./lib.ts";
 import { sizeTable } from "./pr-size.ts";
 import { plansOn } from "./report.ts";
 
@@ -105,14 +115,17 @@ export function templateBody(
       : "No e2e baselines changed.",
   };
   const filled = new Set<string>();
-  // One pass over the template alone, so a heading in the summary is never a place to fill.
-  let body = (template ?? "").replace(
-    /^## (Size|What|Evidence)[ \t]*\n(?:\s*<!--[\s\S]*?-->[ \t]*\n)?/gm,
-    (m, name: keyof typeof sections) => {
-      filled.add(name);
-      return `${m}\n${sections[name]}\n`;
-    },
-  );
+  // One pass over the template alone, so a heading in the summary is never a place to fill. Its
+  // headings end in \n, so a template saved with CRLF endings gets plain ones first.
+  let body = (template ?? "")
+    .replace(/\r\n/g, "\n")
+    .replace(
+      /^## (Size|What|Evidence)[ \t]*\n(?:\s*<!--[\s\S]*?-->[ \t]*\n)?/gm,
+      (m, name: keyof typeof sections) => {
+        filled.add(name);
+        return `${m}\n${sections[name]}\n`;
+      },
+    );
   for (const [name, text] of Object.entries(sections))
     if (!filled.has(name)) body = `${body.trimEnd()}\n\n## ${name}\n\n${text}\n`;
   return previewOff(body.trim());
@@ -150,6 +163,8 @@ export async function addBaselines(o: {
     return `it changes ${o.list.length} e2e baselines, more than the ${max} a bot PR may`;
   if (o.list.some((b) => !baselinePathOk(b.path, o.e2e.baselines)))
     return "a baseline file wasn't a plain PNG";
+  if (new Set(o.list.map((b) => b.path)).size !== o.list.length)
+    return "a baseline was listed twice";
   for (const b of o.list) {
     let png: Buffer | null = null;
     for (let i = 0; i < tries && !png; i++) {
@@ -237,7 +252,7 @@ async function planLimit(
               ? [button("Fix it anyway", "fix_anyway", t.id)]
               : []),
           ];
-  await post(t.channel, t.thread_ts, text, [
+  await threadPost(t, text, [
     { type: "section", text: { type: "mrkdwn", text } },
     { type: "actions", elements: again },
   ]);
@@ -283,8 +298,7 @@ async function publishRun(ticketId: string, checkout: string) {
   const area = target.areas.find((a) => a.id === t.area) ?? (target.areas[0] as Area);
   const followup = inputs.mode === "followup";
   const redo = inputs.mode === "redo";
-  const thread = t.channel && t.thread_ts ? { channel: t.channel, ts: t.thread_ts } : null;
-  const say = (text: string) => (thread ? post(thread.channel, thread.ts, text) : null);
+  const say = (text: string) => threadPost(t, text);
 
   // A lead may have claimed or closed it while the agent ran.
   if (t.state !== "running")
@@ -333,7 +347,7 @@ async function publishRun(ticketId: string, checkout: string) {
   }
   // A follow-up's branch may hold the bot's own baselines, which stay out of the gate, and the
   // patch may not touch them.
-  const exclude = target.stack ? [target.stack.e2e.baselines] : [];
+  const exclude = [target.stack.e2e.baselines];
   if (touches(checkout, exclude)) return fail(BASELINES_CHANGED, found);
   const { changes, patch } = inspect(
     checkout,
@@ -346,19 +360,17 @@ async function publishRun(ticketId: string, checkout: string) {
     { patch, forbidden: new Set(inputs.hashes ?? []) },
   );
   if (!again.ok) return fail(again.reasons.join("; "), found);
-  if (target.stack) {
-    const why = result.baselines_ok
-      ? await addBaselines({
-          ticket: t.id,
-          run: need("GITHUB_RUN_ID"),
-          list: result.baselines,
-          e2e: target.stack.e2e,
-          checkout,
-        })
-      : (result.baselines_reason ?? "the e2e run didn't finish");
-    if (why) return fail(why, found);
-  }
-  const baselines = target.stack ? result.baselines.map((b) => b.path) : [];
+  const why = result.baselines_ok
+    ? await addBaselines({
+        ticket: t.id,
+        run: need("GITHUB_RUN_ID"),
+        list: result.baselines,
+        e2e: target.stack.e2e,
+        checkout,
+      })
+    : (result.baselines_reason ?? "the e2e run didn't finish");
+  if (why) return fail(why, found);
+  const baselines = result.baselines.map((b) => b.path);
 
   const owner = target.repo.split("/")[0];
   const existing = await github<{ number: number; html_url: string }[]>(
@@ -406,10 +418,9 @@ async function publishRun(ticketId: string, checkout: string) {
       `HEAD:refs/heads/${t.branch}`,
     );
   }
-  if (target.stack)
-    await api(`/tickets/${t.id}/baselines?run=${need("GITHUB_RUN_ID")}`, {
-      method: "DELETE",
-    }).catch(() => null);
+  await api(`/tickets/${t.id}/baselines?run=${need("GITHUB_RUN_ID")}`, {
+    method: "DELETE",
+  }).catch(() => null);
 
   const summary = found || "Fixed.";
   const n = baselines.length;

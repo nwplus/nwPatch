@@ -90,6 +90,11 @@ describe("templateBody", () => {
     oneUnticked(body);
   });
 
+  it("fills a template saved with CRLF line endings the same way", () => {
+    const args = { ...o, baselines: ["e2e/baselines/a.png"] };
+    expect(templateBody(TEMPLATE.replace(/\n/g, "\r\n"), args)).toBe(templateBody(TEMPLATE, args));
+  });
+
   it("builds the four sections itself without a template, Preview last", () => {
     const body = templateBody(null, { ...o, baselines: [] });
     expect(body.match(/^## .+$/gm)).toEqual(["## Size", "## What", "## Evidence", "## Preview"]);

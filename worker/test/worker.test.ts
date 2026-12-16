@@ -993,6 +993,26 @@ describe("a thread with several tickets", () => {
     expect(dispatched).toEqual([]);
   });
 
+  // Like the tickets' own posts, a line about one of them says which.
+  it("starts a line about one ticket with its number", async () => {
+    const { s, reply, posts } = await setup();
+    await s.setSetting(`paused:${T}`, "1");
+    await reply("2 still broken");
+    expect(posts().map((p) => p.text)).toContain(
+      "*2.* The bot is paused, so this follow-up waits for `/hotfix resume`.",
+    );
+  });
+
+  it("forgets a reply nobody picked a ticket for within a week", async () => {
+    const { s, reply, deps } = await setup();
+    const fresh = (Date.now() / 1000 - 3600).toFixed(6);
+    await reply("still broken", "301.000");
+    await reply("still broken", fresh);
+    await tick(deps);
+    expect(await s.getSetting(`pick:${HOTFIX}:301.000`)).toBeNull();
+    expect(await s.getSetting(`pick:${HOTFIX}:${fresh}`)).not.toBeNull();
+  });
+
   it("asks rather than guessing when the number is bigger than the thread", async () => {
     const { reply, posts } = await setup();
     await reply("12 things");
@@ -2600,6 +2620,18 @@ describe("fixes on a lead's own Claude plan", () => {
     expect(waiting?.args.text).toContain("Fixes only run on a lead's Claude plan right now");
   });
 
+  // prepare would only refuse the run, so it's not dispatched at all.
+  it("holds a private ticket for a person when no lead has a plan connected", async () => {
+    const { s, t, deps, calls, dispatched } = await setup("queued", "api", "platform");
+    deps.planOwners = [];
+    await drainQueue(deps, privateTarget);
+    expect(dispatched).toEqual([]);
+    expect((await s.getTicket(t.id))?.state).toBe("routed");
+    expect(calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args.text)).toEqual([
+      "Fixes only run on a lead's Claude plan right now, and no lead has one connected, so this waits for a person.",
+    ]);
+  });
+
   it("leaves Retry off a stopped private ticket even with a key", async () => {
     const { t, app, deps, calls, settle } = await setup("running", "api", "platform");
     expect(deps.secrets.anthropic).not.toBe("");
@@ -2897,6 +2929,16 @@ describe("the read token and baselines", () => {
       );
     return { s, t, app, made, send, putBaseline, putToken, token };
   }
+
+  // Its fix job died before taking it, so nothing else will.
+  it("drops a read token nobody took once the run is over", async () => {
+    const { s, t, app, putToken, made } = await setup();
+    expect((await putToken(TOKEN)).status).toBe(204);
+    const body = JSON.stringify({ state: "failed", error: "the job ran past its time limit" });
+    await app.fetch(api(`/tickets/${t.id}`, { method: "PATCH", body }));
+    await made.settle();
+    expect(await s.getSetting(`read_token:${t.id}`)).toBeNull();
+  });
 
   it("hands the read token over once, only for a running private ticket", async () => {
     const { t, send, putToken, app } = await setup();

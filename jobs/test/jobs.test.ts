@@ -1,15 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { Stack } from "@nwplus/hotfix-targets";
+import { dirname, join } from "node:path";
 import { getTarget } from "@nwplus/hotfix-targets/load";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { usageLimit } from "../src/agent.ts";
 import { gitAuthEnv } from "../src/checkout.ts";
 import { cleanup, leftovers } from "../src/cleanup.ts";
-import { handOverReadToken, mergeForRedo, prepare } from "../src/fix.ts";
+import { baseBaselines, handOverReadToken, mergeForRedo, prepare } from "../src/fix.ts";
 import { leadsOf } from "../src/lib.ts";
 import { load } from "../src/load.ts";
 import { ask } from "../src/model.ts";
@@ -808,10 +807,11 @@ describe("prepare on a private target", () => {
     const r = await prepare("abc123", undefined, "subscription");
     delete process.env.GITHUB_RUN_ID;
     expect(r?.private).toBe(true);
-    // The branch shows in public logs (publish's checkout of a follow-up), so no summary in it.
-    expect(r?.branch).toBe("hotfix/faq-abc123");
+    // The branch shows in public logs (publish's checkout of a follow-up), so nothing about the
+    // bug in it, not even its section.
+    expect(r?.branch).toBe("hotfix/abc123");
     expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toContainEqual({
-      branch: "hotfix/faq-abc123",
+      branch: "hotfix/abc123",
     });
   });
 
@@ -1296,7 +1296,7 @@ describe("publish", () => {
     const change = (from: string, to: string) =>
       `diff --git a/apps/api/src/a.ts b/apps/api/src/a.ts\n--- a/apps/api/src/a.ts\n+++ b/apps/api/src/a.ts\n@@ -1 +1 @@\n-${from}\n+${to}\n`;
     const home = { path: "e2e/baselines/home.png", sha256: sha(PNG) };
-    const e2e = getTarget("platform").stack?.e2e as Stack["e2e"];
+    const e2e = getTarget("platform").stack.e2e;
 
     // main with the template and, for a follow-up or redo, the PR's branch, with main moved on
     // since. The PR holds a baseline the bot re-recorded on its first run, as big as a real one.
@@ -1585,6 +1585,10 @@ describe("publish", () => {
         [[one("e2e/baselines/text.png", text)], notPng],
         [[one("e2e/baselines/big.png", big)], notPng],
         [[one("e2e/baselines/home.png", text)], "a baseline changed after the fix job checked it"],
+        [
+          [one("e2e/baselines/home.png"), one("e2e/baselines/home.png")],
+          "a baseline was listed twice",
+        ],
       ];
       for (const [list, reason] of cases)
         expect(
@@ -1647,6 +1651,47 @@ describe("redo", () => {
     const { co, git } = conflicted();
     git(co, "remote", "set-url", "origin", join(co, "missing"));
     expect(mergeForRedo(co, "hotfix/x-abc123", "nwhacks2027_dev", false)).toEqual(["src/a.ts"]);
+  });
+
+  // git leaves a baseline unmerged when the base deleted it and the PR re-recorded it.
+  it("puts back the base's baselines, even one the base deleted since", () => {
+    const d = mkdtempSync(join(tmpdir(), "redo-"));
+    const git = (cwd: string, ...a: string[]) =>
+      execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], {
+        cwd,
+        encoding: "utf8",
+      });
+    const seed = join(d, "seed");
+    const write = (path: string, text: string) => {
+      mkdirSync(dirname(join(seed, path)), { recursive: true });
+      writeFileSync(join(seed, path), text);
+    };
+    git(d, "init", "-q", "-b", "main", seed);
+    write("src/a.ts", "one\n");
+    write("e2e/baselines/gone.png", "base");
+    write("e2e/baselines/kept.png", "base");
+    git(seed, "add", ".");
+    git(seed, "commit", "-qm", "base");
+    git(seed, "checkout", "-qb", "hotfix/abc123");
+    write("src/a.ts", "two\n");
+    write("e2e/baselines/gone.png", "re-recorded");
+    write("e2e/baselines/kept.png", "re-recorded");
+    git(seed, "commit", "-qam", "fix and its baselines");
+    git(seed, "checkout", "-q", "main");
+    write("src/a.ts", "uno\n");
+    git(seed, "rm", "-q", "e2e/baselines/gone.png");
+    git(seed, "commit", "-qam", "someone else's change, and a flow went");
+    git(d, "init", "-q", "--bare", "remote.git");
+    git(seed, "push", "-q", join(d, "remote.git"), "main", "hotfix/abc123");
+    const co = join(d, "checkout");
+    git(d, "clone", "-q", "-b", "main", join(d, "remote.git"), co);
+
+    const conflicts = mergeForRedo(co, "hotfix/abc123", "main");
+    expect(conflicts.sort()).toEqual(["e2e/baselines/gone.png", "src/a.ts"]);
+    expect(baseBaselines(co, "e2e/baselines/", conflicts)).toEqual(["src/a.ts"]);
+    expect(existsSync(join(co, "e2e/baselines/gone.png"))).toBe(false);
+    expect(readFileSync(join(co, "e2e/baselines/kept.png"), "utf8")).toBe("base");
+    expect(git(co, "status", "--porcelain", "--", "e2e/baselines/")).toBe("");
   });
 });
 
@@ -1859,15 +1904,18 @@ describe("watch", () => {
     let main = "ahead";
     let staged: unknown = null;
     let pr: Record<string, unknown> = {};
+    // Tickets from the same message, sharing its thread, made before this one.
+    let before: unknown[] = [];
 
     beforeEach(() => {
       main = "ahead";
       prod = "behind";
+      before = [];
       pr = { state: "closed", merged: true, merge_commit_sha: merge, base: { ref: "main" } };
       staged = null;
       t = ticket({ target: "platform", area: "portal", state: "merged", pr_number: 7 });
       on("GET", /\/api\/tickets\/abc123$/, () => t);
-      on("GET", /\/api\/tickets\?message_id=/, () => [t]);
+      on("GET", /\/api\/tickets\?message_id=/, () => [...before, t]);
       on("GET", pf("/pulls/7$"), () => pr);
       on(
         "GET",
@@ -1879,7 +1927,9 @@ describe("watch", () => {
       on("GET", pf(`/compare/${merge}\\.\\.\\.${deployed}$`), () =>
         main === "404" ? new Response("Not Found", { status: 404 }) : { status: main },
       );
-      on("GET", pf(`/compare/${merge}\\.\\.\\.prod$`), () => ({ status: prod }));
+      on("GET", pf(`/compare/${merge}\\.\\.\\.prod$`), () =>
+        prod === "502" ? new Response("Bad Gateway", { status: 502 }) : { status: prod },
+      );
       on("GET", key, () => staged ?? new Response("none", { status: 404 }));
       on("PUT", key, (c) => {
         staged = c.body;
@@ -1939,6 +1989,29 @@ describe("watch", () => {
       await watch("abc123");
       expect(t).toMatchObject({ state: "live", error: null });
       expect(said()).toEqual(["Live on https://portal.nwplus.io"]);
+    });
+
+    it("still says on staging when the prod compare fails", async () => {
+      prod = "502";
+      await watch("abc123");
+      expect(said()).toEqual(["On staging: https://portal.seminus.io"]);
+      expect(t.state).toBe("merged");
+    });
+
+    // Nothing reads the note once the ticket is live, so a Slack error can't strand it.
+    it("clears the staged note before saying Live", async () => {
+      staged = { at: "2026-12-14T00:00:00.000Z" };
+      prod = "identical";
+      on("POST", /chat\.postMessage/, () => ({ ok: false, error: "channel_not_found" }));
+      await expect(watch("abc123")).rejects.toThrow("channel_not_found");
+      expect(t.state).toBe("live");
+      expect(staged).toBeNull();
+    });
+
+    it("starts its line with the ticket's number in a thread several tickets share", async () => {
+      before = [ticket({ id: "first1", target: "platform", state: "pr_open" })];
+      await watch("abc123");
+      expect(said()).toEqual(["*2.* On staging: https://portal.seminus.io"]);
     });
 
     it("leaves a pr_open ticket on an area without a preview alone", async () => {

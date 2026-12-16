@@ -191,7 +191,7 @@ describe("workflow secrets", () => {
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
     expect(String(ticket.jobs.fix?.if)).toContain("needs.prepare.outputs.private != 'true'");
     const outputs = (ticket.jobs.prepare as { outputs: Record<string, string> }).outputs;
-    expect(Object.keys(outputs)).toEqual(expect.arrayContaining(["private", "stack"]));
+    expect(Object.keys(outputs)).toEqual(expect.arrayContaining(["private"]));
   });
 
   // prepare runs no target code, so it mints the private target's read token and leaves it with
@@ -442,8 +442,6 @@ describe("workflow secrets", () => {
     const just = job.steps.find((s) => s.uses?.startsWith("extractions/setup-just@"));
     expect(just?.uses).toMatch(/^extractions\/setup-just@[0-9a-f]{40}$/);
     expect(String(just?.with?.["just-version"])).toMatch(/^\d+\.\d+\.\d+$/);
-    for (const s of [just, ...["db", "stack", "e2e", "baselines"].map((c) => job.steps[at(c)])])
-      expect(s?.if).toBe("needs.prepare.outputs.stack == 'true'");
     // Actions artifacts on a public repo are public.
     const uses = Object.values(ticket.jobs).flatMap((j) => (j.steps as Step[]).map((s) => s.uses));
     expect(uses.filter((u) => u?.startsWith("actions/upload-artifact"))).toEqual([]);

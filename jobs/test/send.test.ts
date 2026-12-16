@@ -9,7 +9,8 @@ import type { Stack } from "@nwplus/hotfix-targets";
 import { getTarget } from "@nwplus/hotfix-targets/load";
 import { BASELINE_MAX_BYTES } from "@nwplus/hotfix-targets/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { collect, sendBaselines, sendShots } from "../src/fix.ts";
+import { collect, fixResult, sendBaselines, sendShots } from "../src/fix.ts";
+import { BASELINES_CHANGED } from "../src/gate.ts";
 
 const FIX = new URL("../src/fix.ts", import.meta.url).pathname;
 
@@ -60,6 +61,21 @@ it("skips a FIFO or a symlink in the report folder instead of reading it", () =>
   const temp = mkdtempSync(join(tmpdir(), "temp-"));
   execFileSync("mkfifo", [join(temp, "hotfix-job.json")]);
   expect(node([FIX, "send", report().dir], { RUNNER_TEMP: temp }).status).toBe(1);
+});
+
+// Baseline PNGs the agent changed make a patch far past what the Worker takes, and the lead still
+// hears why the gate refused it rather than that it was big.
+it("keeps the gate's reasons when a refused patch is too big to hand over", () => {
+  const { dir } = report();
+  writeFileSync(
+    join(dir, "gate.json"),
+    JSON.stringify({ ok: false, reasons: [BASELINES_CHANGED] }),
+  );
+  writeFileSync(join(dir, "change.patch"), "x".repeat(300_000));
+  const r = fixResult(dir);
+  expect(r.patch).toBe("");
+  expect(r.gate_ok).toBe(false);
+  expect(r.gate_reasons).toEqual([BASELINES_CHANGED]);
 });
 
 // The commands run as the agent user still read the report folder's job.json.
@@ -162,6 +178,14 @@ describe("sendBaselines", () => {
         body: png(i),
       })),
     );
+  });
+
+  // The list comes from the agent's report folder, so a path can show up twice.
+  it("refuses a baseline listed twice, uploading nothing", async () => {
+    const s = setup(["e2e/baselines/a.png", "e2e/baselines/a.png"]);
+    s.add("e2e/baselines/a.png", png(1));
+    expect(await send(s)).toEqual({ ...refused, baselines_reason: "a baseline was listed twice" });
+    expect(s.puts).toEqual([]);
   });
 
   it("refuses a link in place of a baseline, uploading nothing", async () => {

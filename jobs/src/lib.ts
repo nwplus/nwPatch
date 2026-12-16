@@ -8,7 +8,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import type { Target } from "@nwplus/hotfix-targets";
-import { hasPlanButton, pingOwners } from "@nwplus/hotfix-targets/shared";
+import {
+  hasPlanButton,
+  numbered,
+  pingOwners,
+  type Ticket,
+  ticketNumber,
+} from "@nwplus/hotfix-targets/shared";
 
 export function need(name: string) {
   const v = process.env[name];
@@ -160,6 +166,23 @@ export async function post(
     ...pingOwners(text, blocks, owners),
     ...extra,
   });
+}
+
+// A post in a ticket's thread, numbered when the thread holds several tickets. A failed lookup only
+// costs the number, never the post.
+export async function threadPost(
+  t: Ticket,
+  text: string,
+  blocks?: unknown[],
+  extra: Record<string, unknown> = {},
+) {
+  if (!t.channel || !t.thread_ts) return null;
+  const all = await api<Ticket[]>(`/tickets?message_id=${encodeURIComponent(t.message_id)}`).catch(
+    () => null,
+  );
+  const thread = (all ?? []).filter((x) => x.channel === t.channel && x.thread_ts === t.thread_ts);
+  const line = numbered(ticketNumber(thread, t.id), text, blocks);
+  return post(t.channel, t.thread_ts, line.text, line.blocks, extra);
 }
 
 export async function react(channel: string, ts: string, name: string, on = true) {
