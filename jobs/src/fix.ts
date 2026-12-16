@@ -498,24 +498,6 @@ export async function fetchInputs(ticketId: string, dir: string, checkout?: stri
   const { inputs } = (await (
     await fetch(`${worker}/grant/inputs`, { headers: grantAuth() })
   ).json()) as { inputs: Inputs };
-  if (inputs.private) {
-    if (!checkout) throw new Error("the private checkout needs a folder");
-    const res = await fetch(`${worker}/grant/read-token`, { headers: grantAuth() });
-    if (!res.ok) throw new Error("no read token");
-    const { token } = (await res.json()) as { token: string };
-    try {
-      clonePrivate({
-        remote: `https://github.com/${inputs.repo}.git`,
-        ref: inputs.mode === "followup" ? inputs.branch : inputs.base,
-        base: inputs.base,
-        branch: inputs.mode === "redo" ? inputs.branch : undefined,
-        dir: checkout,
-        token,
-      });
-    } finally {
-      await revokeToken(token);
-    }
-  }
   mkdirSync(join(dir, "images"), { recursive: true });
   const paths: string[] = [];
   for (const [n, f] of inputs.files.entries()) {
@@ -535,6 +517,31 @@ export async function fetchInputs(ticketId: string, dir: string, checkout?: stri
   };
   writeJson(join(dir, "job.json"), job);
   writeJson(jobCopy(), job);
+  // After the job's written: send runs even when this step fails, and with the job and this reason
+  // it hands publish a result saying so, rather than none.
+  if (inputs.private) {
+    if (!checkout) throw new Error("the private checkout needs a folder");
+    try {
+      const res = await fetch(`${worker}/grant/read-token`, { headers: grantAuth() });
+      if (!res.ok) throw new Error("no read token");
+      const { token } = (await res.json()) as { token: string };
+      try {
+        clonePrivate({
+          remote: `https://github.com/${inputs.repo}.git`,
+          ref: inputs.mode === "followup" ? inputs.branch : inputs.base,
+          base: inputs.base,
+          branch: inputs.mode === "redo" ? inputs.branch : undefined,
+          dir: checkout,
+          token,
+        });
+      } finally {
+        await revokeToken(token);
+      }
+    } catch (e) {
+      writeJson(join(dir, "agent.json"), { ok: false, error: "the target couldn't be cloned" });
+      throw e;
+    }
+  }
   return job;
 }
 
