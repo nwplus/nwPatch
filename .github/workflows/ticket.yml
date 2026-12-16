@@ -87,7 +87,6 @@ jobs:
       ref: ${{ steps.prepare.outputs.ref }}
       base: ${{ steps.prepare.outputs.base }}
       private: ${{ steps.prepare.outputs.private }}
-      stack: ${{ steps.prepare.outputs.stack }}
       auth: ${{ steps.prepare.outputs.auth }}
       plan_owner: ${{ steps.prepare.outputs.plan_owner }}
     env:
@@ -226,8 +225,7 @@ jobs:
           node-version-file: .node-version
       - run: pnpm install --frozen-lockfile --filter @nwplus/hotfix-jobs...
       # A stack's setup and e2e run through just, which GitHub's runners don't have.
-      - if: needs.prepare.outputs.stack == 'true'
-        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
         with:
           just-version: 1.59.0
       # bubblewrap and socat: Claude Code's sandbox for the agent's shell, which keeps the plan token
@@ -276,7 +274,6 @@ jobs:
       # The runner starts it, since the agent user can't use Docker. It's a public image with the
       # target file's settings, so no file from the target runs here.
       - name: Postgres for the stack
-        if: needs.prepare.outputs.stack == 'true'
         run: node jobs/src/fix.ts db "$REPORT"
       # Outside Claude Code's sandbox, where the agent's home is read-only and pnpm can't install.
       # Same user and egress list as the agent, and no token in this step.
@@ -286,7 +283,6 @@ jobs:
             RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts install "$REPORT" "$GITHUB_WORKSPACE/target"
       # Migrated, seeded and left running for the agent, which sees its edits live.
       - name: The stack, as the agent user
-        if: needs.prepare.outputs.stack == 'true'
         run: |
           sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI,PLAYWRIGHT_BROWSERS_PATH \
             RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts stack "$REPORT" "$GITHUB_WORKSPACE/target"
@@ -314,11 +310,9 @@ jobs:
       # The runner runs Docker, but the image runs as the agent's uid on the host network: its
       # traffic stays on the agent's allowlist, and it writes only what the agent could.
       - name: e2e baselines in the Playwright image
-        if: needs.prepare.outputs.stack == 'true'
         run: node jobs/src/fix.ts e2e "$REPORT" "$GITHUB_WORKSPACE/target"
       # git reads a checkout the agent wrote, so this runs as the agent user too.
       - name: The changed baselines, as the agent user
-        if: needs.prepare.outputs.stack == 'true'
         run: |
           sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI \
             RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts baselines "$REPORT" "$GITHUB_WORKSPACE/target"

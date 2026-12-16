@@ -652,7 +652,6 @@ export async function sendBaselines(
 }
 
 // The hand-off to publish goes through the Worker (never a job output, which shows in public logs).
-// A target without a stack has no baselines, which is fine.
 export function fixResult(dir: string, b?: BaselineResult) {
   const agent = plainJson<{
     ok: boolean;
@@ -693,7 +692,6 @@ if (import.meta.main) {
       output("base", inputs.base);
       const t = getTarget(inputs.ticket.target);
       output("private", String(!!t.private));
-      output("stack", String(!!t.stack));
       output("auth", auth);
       // The only source of the plan environment's name: the presser, as the Worker confirmed.
       if (inputs.plan_owner && PLAN_OWNER_ID.test(inputs.plan_owner))
@@ -753,22 +751,20 @@ if (import.meta.main) {
       try {
         if (job.mode === "followup") {
           // The bot's baselines on the branch are binary noise that can push the code out of view.
-          const exclude = target.stack ? [target.stack.e2e.baselines] : [];
+          const exclude = [target.stack.e2e.baselines];
           const diff = inspect(cwd, mergeBase(cwd, `origin/${job.base}`), exclude).patch;
           followup = { thread: job.thread, diff };
         } else if (job.mode === "redo") {
           let conflicts = mergeForRedo(cwd, job.branch, job.base, !target.private);
           // The bot's baselines on the PR go back to the base's, so e2e records them again on the
           // merged code, and the agent only hears of conflicts it may resolve.
-          const baselines = target.stack?.e2e.baselines;
-          if (baselines) {
-            execFileSync(
-              "git",
-              ["restore", "--source=HEAD", "--staged", "--worktree", "--", baselines],
-              { cwd, stdio: "pipe" },
-            );
-            conflicts = conflicts.filter((p) => !p.startsWith(baselines));
-          }
+          const baselines = target.stack.e2e.baselines;
+          execFileSync(
+            "git",
+            ["restore", "--source=HEAD", "--staged", "--worktree", "--", baselines],
+            { cwd, stdio: "pipe" },
+          );
+          conflicts = conflicts.filter((p) => !p.startsWith(baselines));
           redo = { base: job.base, conflicts };
         }
       } catch {
@@ -797,7 +793,7 @@ if (import.meta.main) {
           cwd,
           base: `origin/${job.base}`,
           reportDir: dir,
-          exclude: target.stack ? [target.stack.e2e.baselines] : [],
+          exclude: [target.stack.e2e.baselines],
         });
         // Only this run's change; a follow-up's earlier commits are already on the branch.
         writeFileSync(
@@ -817,11 +813,9 @@ if (import.meta.main) {
       }
     } else if (cmd === "send") {
       await sendShots(dir, job).catch(() => null);
-      const baselines = target.stack
-        ? await sendBaselines(dir, target.stack, e2eFolder()).catch(() =>
-            noBaselines("the e2e run didn't finish"),
-          )
-        : undefined;
+      const baselines = await sendBaselines(dir, target.stack, e2eFolder()).catch(() =>
+        noBaselines("the e2e run didn't finish"),
+      );
       const res = await fetch(`${need("WORKER_URL")}/grant/result`, {
         method: "PUT",
         headers: { ...grantAuth(), "content-type": "application/json" },
@@ -833,7 +827,6 @@ if (import.meta.main) {
       // them but db, so these print fixed lines. The rest goes to the report folder, or for e2e
       // to the runner's own temp folder.
       const stack = target.stack;
-      if (!stack) throw new Error("this target has no stack");
       const checkout = b as string;
       if (cmd === "db") {
         // As the runner, which can use Docker. Nothing from the target runs here. Readiness is

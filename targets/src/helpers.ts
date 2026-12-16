@@ -18,4 +18,4 @@ export const leadChannel = (targets: Target[], user: string) => {
 export const fixesOff = (t: Target, area: string | null) =>
   (t.areas.find((a) => a.id === area) ?? t.areas[0])?.risk === "never";
 // What the gate lets through: the area's paths plus files the stack's generators write.
-export const gatePaths = (t: Target, a: Area) => [...a.paths, ...(t.stack?.generated ?? [])];
+export const gatePaths = (t: Target, a: Area) => [...a.paths, ...t.stack.generated];

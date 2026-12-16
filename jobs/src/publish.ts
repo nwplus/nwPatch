@@ -333,7 +333,7 @@ async function publishRun(ticketId: string, checkout: string) {
   }
   // A follow-up's branch may hold the bot's own baselines, which stay out of the gate, and the
   // patch may not touch them.
-  const exclude = target.stack ? [target.stack.e2e.baselines] : [];
+  const exclude = [target.stack.e2e.baselines];
   if (touches(checkout, exclude)) return fail(BASELINES_CHANGED, found);
   const { changes, patch } = inspect(
     checkout,
@@ -346,19 +346,17 @@ async function publishRun(ticketId: string, checkout: string) {
     { patch, forbidden: new Set(inputs.hashes ?? []) },
   );
   if (!again.ok) return fail(again.reasons.join("; "), found);
-  if (target.stack) {
-    const why = result.baselines_ok
-      ? await addBaselines({
-          ticket: t.id,
-          run: need("GITHUB_RUN_ID"),
-          list: result.baselines,
-          e2e: target.stack.e2e,
-          checkout,
-        })
-      : (result.baselines_reason ?? "the e2e run didn't finish");
-    if (why) return fail(why, found);
-  }
-  const baselines = target.stack ? result.baselines.map((b) => b.path) : [];
+  const why = result.baselines_ok
+    ? await addBaselines({
+        ticket: t.id,
+        run: need("GITHUB_RUN_ID"),
+        list: result.baselines,
+        e2e: target.stack.e2e,
+        checkout,
+      })
+    : (result.baselines_reason ?? "the e2e run didn't finish");
+  if (why) return fail(why, found);
+  const baselines = result.baselines.map((b) => b.path);
 
   const owner = target.repo.split("/")[0];
   const existing = await github<{ number: number; html_url: string }[]>(
@@ -406,10 +404,9 @@ async function publishRun(ticketId: string, checkout: string) {
       `HEAD:refs/heads/${t.branch}`,
     );
   }
-  if (target.stack)
-    await api(`/tickets/${t.id}/baselines?run=${need("GITHUB_RUN_ID")}`, {
-      method: "DELETE",
-    }).catch(() => null);
+  await api(`/tickets/${t.id}/baselines?run=${need("GITHUB_RUN_ID")}`, {
+    method: "DELETE",
+  }).catch(() => null);
 
   const summary = found || "Fixed.";
   const n = baselines.length;

@@ -164,8 +164,8 @@ describe("the platform target", () => {
       branches: { staging: "main", prod: "prod" },
     });
     expect(t.slack.channels).toEqual(["C0CRWNBB2M8"]);
-    expect(t.stack?.e2e.max_baselines).toBe(10);
-    expect(t.stack?.ready.api).toBe("http://localhost:4000/ready");
+    expect(t.stack.e2e.max_baselines).toBe(10);
+    expect(t.stack.ready.api).toBe("http://localhost:4000/ready");
     for (const a of t.areas)
       for (const k of ["deployed_screenshots", "verify", "binary_paths", "sections"])
         expect(a, `${a.id} ${k}`).not.toHaveProperty(k);

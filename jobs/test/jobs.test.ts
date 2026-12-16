@@ -3,7 +3,6 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Stack } from "@nwplus/hotfix-targets";
 import { getTarget } from "@nwplus/hotfix-targets/load";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { usageLimit } from "../src/agent.ts";
@@ -1296,7 +1295,7 @@ describe("publish", () => {
     const change = (from: string, to: string) =>
       `diff --git a/apps/api/src/a.ts b/apps/api/src/a.ts\n--- a/apps/api/src/a.ts\n+++ b/apps/api/src/a.ts\n@@ -1 +1 @@\n-${from}\n+${to}\n`;
     const home = { path: "e2e/baselines/home.png", sha256: sha(PNG) };
-    const e2e = getTarget("platform").stack?.e2e as Stack["e2e"];
+    const e2e = getTarget("platform").stack.e2e;
 
     // main with the template and, for a follow-up or redo, the PR's branch, with main moved on
     // since. The PR holds a baseline the bot re-recorded on its first run, as big as a real one.

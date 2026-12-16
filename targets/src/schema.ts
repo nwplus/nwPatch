@@ -104,7 +104,7 @@ export const targetSchema = z.strictObject({
 });
 
 export type Target = z.infer<typeof targetSchema>;
-export type Stack = NonNullable<Target["stack"]>;
+export type Stack = Target["stack"];
 export type Area = Target["areas"][number];
 export type Kind = (typeof KINDS)[number];
 
