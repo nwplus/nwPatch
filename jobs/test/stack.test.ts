@@ -256,18 +256,26 @@ describe("runE2e", () => {
   });
 
   // A report folder whose gate.json says this, a folder of the runner's own for the results (not
-  // made yet), and a docker that logs what the platform would print, failing the run named.
-  function setup(gate: unknown, fail?: "update" | "verify") {
+  // made yet), and a docker that logs what the platform would print, failing the run named (the
+  // first `times` times it's called).
+  function setup(
+    gate: unknown,
+    fail?: "update" | "verify",
+    { times = Number.POSITIVE_INFINITY, deadline }: { times?: number; deadline?: number } = {},
+  ) {
     const reportDir = folder("report");
     if (gate !== undefined) writeFileSync(join(reportDir, "gate.json"), JSON.stringify(gate));
     const outDir = join(folder("temp"), "hotfix-e2e");
     const calls: { args: string[]; log: string }[] = [];
+    let failed = 0;
     const docker = (args: string[], log: string) => {
       calls.push({ args, log });
       appendFileSync(log, "PLATFORM OUTPUT\n");
-      return !(fail && args.at(-1) === stack.e2e[fail]);
+      const fails = fail !== undefined && args.at(-1) === stack.e2e[fail] && failed < times;
+      if (fails) failed++;
+      return !fails;
     };
-    const o = { stack, checkout: "/w/target", reportDir, outDir, uid: 1001, gid: 1002 };
+    const o = { stack, checkout: "/w/target", reportDir, outDir, uid: 1001, gid: 1002, deadline };
     const run = () => runE2e(o, docker);
     const e2e = () => JSON.parse(readFileSync(join(outDir, "e2e.json"), "utf8"));
     return { reportDir, outDir, calls, run, e2e };
@@ -318,20 +326,58 @@ describe("runE2e", () => {
     expect(log.mock.calls.flat()).toEqual(["e2e update passed", "e2e verify passed"]);
   });
 
-  it("fails with the update's reason, or the settle reason when only the second run fails", () => {
+  it("tries once more, then fails with the update's reason or the settle reason", () => {
     const log = printed();
     const update = setup({ ok: true }, "update");
     expect(update.run()).toEqual({ ok: false, reason: "the e2e flows failed with the fix" });
-    expect(update.calls).toHaveLength(2);
+    expect(update.calls).toHaveLength(4);
     const verify = setup({ ok: true }, "verify");
     const settle = "the e2e baselines didn't settle: the second run failed";
     expect(verify.run()).toEqual({ ok: false, reason: settle });
     expect(verify.e2e()).toEqual({ ok: false, reason: settle });
-    expect(verify.calls).toHaveLength(4);
+    expect(verify.calls).toHaveLength(8);
+    const again = "e2e again: the first try failed";
     expect(log.mock.calls.flat()).toEqual([
+      "e2e update failed",
+      again,
       "e2e update failed",
       "e2e update passed",
       "e2e verify failed",
+      again,
+      "e2e update passed",
+      "e2e verify failed",
+    ]);
+  });
+
+  it("passes when the second try settles, updating again on a new database", () => {
+    const log = printed();
+    const s = setup({ ok: true }, "verify", { times: 1 });
+    expect(s.run()).toEqual({ ok: true, reason: null });
+    expect(s.e2e()).toEqual({ ok: true, reason: null });
+    const pair = ["recreate", stack.e2e.update, "recreate", stack.e2e.verify];
+    expect(s.calls.map((c) => (c.args[0] === "exec" ? "recreate" : c.args.at(-1)))).toEqual([
+      ...pair,
+      ...pair,
+    ]);
+    expect(log.mock.calls.flat()).toEqual([
+      "e2e update passed",
+      "e2e verify failed",
+      "e2e again: the first try failed",
+      "e2e update passed",
+      "e2e verify passed",
+    ]);
+  });
+
+  it("doesn't try again when the second try would end past the deadline", () => {
+    const log = printed();
+    const s = setup({ ok: true }, "verify", { times: 1, deadline: Date.now() });
+    const settle = "the e2e baselines didn't settle: the second run failed";
+    expect(s.run()).toEqual({ ok: false, reason: settle });
+    expect(s.calls).toHaveLength(4);
+    expect(log.mock.calls.flat()).toEqual([
+      "e2e update passed",
+      "e2e verify failed",
+      "e2e not tried again: the job is near its time limit",
     ]);
   });
 });

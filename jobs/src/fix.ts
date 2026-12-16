@@ -879,6 +879,8 @@ if (import.meta.main) {
           outDir: e2eFolder(),
           uid: id("-u"),
           gid: id("-g"),
+          // Set by the workflow when the job starts, a few minutes short of its timeout.
+          deadline: Number(process.env.E2E_DEADLINE) * 1000 || undefined,
         });
       } else {
         // As the agent user, since git reads a checkout the agent wrote. Only plain files are

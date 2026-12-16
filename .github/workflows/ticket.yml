@@ -216,6 +216,9 @@ jobs:
       AGENT_USER: hotfix-agent
       PLAYWRIGHT_BROWSERS_PATH: /opt/ms-playwright
     steps:
+      # The e2e step only tries a second time if it should finish by this: 85 of timeout-minutes'
+      # 90, so the steps after it still run.
+      - run: echo "E2E_DEADLINE=$(( $(date +%s) + 85 * 60 ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
