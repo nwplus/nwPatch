@@ -64,11 +64,10 @@ import { changedBaselines, PG_CONTAINER, postgresArgs, runE2e, startStack } from
 // A Slack user id, checked before it goes into an environment name.
 export const PLAN_OWNER_ID = /^U[A-Z0-9]{8,12}$/;
 
-// A private target's branch shows up in public logs, so its name leaves out the summary.
+// A private target's branch shows up in public logs, and a section or cause slug can describe the
+// bug, so its name is only the ticket's id.
 export const branchName = (section: string, summary: string, id: string, isPrivate = false) =>
-  isPrivate
-    ? `hotfix/${slug(section, 20)}-${id}`
-    : `hotfix/${slug(section, 20)}-${slug(summary, 28)}-${id}`;
+  isPrivate ? `hotfix/${id}` : `hotfix/${slug(section, 20)}-${slug(summary, 28)}-${id}`;
 
 export async function runAgentStep(o: {
   target: Target;

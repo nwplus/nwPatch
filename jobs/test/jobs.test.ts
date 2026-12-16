@@ -807,10 +807,11 @@ describe("prepare on a private target", () => {
     const r = await prepare("abc123", undefined, "subscription");
     delete process.env.GITHUB_RUN_ID;
     expect(r?.private).toBe(true);
-    // The branch shows in public logs (publish's checkout of a follow-up), so no summary in it.
-    expect(r?.branch).toBe("hotfix/faq-abc123");
+    // The branch shows in public logs (publish's checkout of a follow-up), so nothing about the
+    // bug in it, not even its section.
+    expect(r?.branch).toBe("hotfix/abc123");
     expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toContainEqual({
-      branch: "hotfix/faq-abc123",
+      branch: "hotfix/abc123",
     });
   });
 
