@@ -334,6 +334,8 @@ async function settlePost(d: Deps, t: Ticket, outcome: string) {
 // outcome: how a ticket that's leaving the open states ended, for its post ("Closed by @x").
 export async function afterChange(d: Deps, before: Ticket, after: Ticket, outcome?: string) {
   if (before.state === after.state) return;
+  // A read token the fix job never took (it stopped first) is no use once the run is over.
+  if (before.state === "running") await d.store.deleteSetting(`read_token:${after.id}`);
   const target = targetOf(d, after);
   // A needs_info ticket's post is the bot's question, so it stays as it was.
   const done = OPEN_STATES.includes(before.state) && !OPEN_STATES.includes(after.state);
@@ -1002,6 +1004,10 @@ export async function tick(d: Deps, now = new Date()) {
     if (open.some((t) => t.state === "pr_open" || t.state === "merged"))
       await d.dispatch("watch", { target: target.id });
   }
+  // A reply nobody picked a ticket for in a week won't be picked now. Its key ends in the reply's ts.
+  const week = now.getTime() / 1000 - 7 * 86_400;
+  for (const key of await d.store.settingKeys("pick:"))
+    if (Number(key.split(":")[2]) < week) await d.store.deleteSetting(key);
   const day = now.toISOString().slice(0, 10);
   if (now.getUTCHours() === 17 && (await d.store.getSetting("daily_at")) !== day) {
     await d.store.setSetting("daily_at", day);
