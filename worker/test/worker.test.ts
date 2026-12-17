@@ -563,6 +563,28 @@ describe("follow-ups", () => {
     await settle();
     expect(dispatched.map((x) => x.type)).toEqual(["followup"]);
   });
+
+  it("says why a follow-up stopped once it's back on its PR, unless a plan ran out", async () => {
+    const { s, t, deps, calls, settle } = await setup(MEMBER);
+    const app = createApp(deps);
+    const back = async (error: string | null) => {
+      await s.updateTicket(t.id, { state: "running" });
+      await app.fetch(
+        api(`/tickets/${t.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ state: "pr_open", error }),
+        }),
+      );
+      await settle();
+    };
+    await back("the job crashed; its run is in the ticket workflow");
+    // publish posts that one itself, with the buttons to press again.
+    await back("usage limit");
+    await back(null);
+    expect(calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args.text)).toEqual([
+      "No new commit: the job crashed; its run is in the ticket workflow.",
+    ]);
+  });
 });
 
 describe("controls", () => {
@@ -1417,6 +1439,21 @@ describe("queue and cron", () => {
     expect(digest?.text).toContain("Design calls for leads");
     expect(digest?.text).toContain("lights behind the shelf");
     expect(digest?.digested).toEqual([op.id, design.id]);
+  });
+
+  it("lists every open ticket, the routed ones waiting for a press too, and a design call once", async () => {
+    const s = store();
+    const bug = await newTicket(s, { ...base, message_id: "a", state: "routed", summary: "typo" });
+    const op = await newTicket(s, {
+      ...base,
+      kind: "opinion",
+      message_id: "b",
+      state: "routed",
+      summary: "sticky navbar",
+    });
+    const text = digestText(target, [bug, op], true)?.text ?? "";
+    expect(text).toContain(`\`${bug.id}\` routed`);
+    expect(text.split("sticky navbar")).toHaveLength(2);
   });
 });
 
@@ -2575,6 +2612,33 @@ describe("fixes on a lead's own Claude plan", () => {
     expect(asks()).toHaveLength(1);
     expect(JSON.stringify(asks()[0]?.args.blocks)).toContain(`"${t.id}|701.000"`);
     expect(dispatched.filter((x) => x.type === "followup")).toEqual([]);
+  });
+
+  it("asks once for a plan follow-up however many replies come in, and again after a press", async () => {
+    const { s, t, app, click, calls, settle } = await setup("queued", "subscription");
+    await s.updateTicket(t.id, { state: "running" });
+    await s.updateTicket(t.id, { state: "pr_open" });
+    const reply = async (ts: string) => {
+      const e = { type: "message", channel: HOTFIX, ts, thread_ts: "700.000", user: MEMBER };
+      await app.fetch(await slackRequest("/slack/events", event({ ...e, text: "still off" })));
+      await settle();
+    };
+    const asks = () =>
+      calls.filter((c) => JSON.stringify(c.args.blocks ?? "").includes("followup_subscription"));
+    await reply("701.000");
+    await reply("702.000");
+    expect(asks()).toHaveLength(1);
+    await click(OWNER, "followup_subscription", `${t.id}|701.000`);
+    await reply("703.000");
+    expect(asks()).toHaveLength(2);
+  });
+
+  it("starts nothing on a plan press while the bot is paused", async () => {
+    const { s, click, replies, dispatched } = await setup();
+    await s.setSetting(`paused:${T}`, "1");
+    await click(OWNER, "fix_subscription");
+    expect(replies).toEqual(["The bot is paused, so nothing starts until `/hotfix resume`."]);
+    expect(dispatched).toEqual([]);
   });
 
   it("redoes a conflicting PR on a connected lead's press, once the watcher saw the conflict", async () => {

@@ -618,7 +618,7 @@ describe("prepare", () => {
           ? {
               ok: true,
               messages: [
-                { user: "U0LEAD0001", text: "like this", files: [png("lead.png")] },
+                { ts: "200.000", user: "U0LEAD0001", text: "like this", files: [png("lead.png")] },
                 {
                   user: "U0MEMBER01",
                   text: "and this",
@@ -635,14 +635,26 @@ describe("prepare", () => {
       return sent("PUT", /\/inputs$/)[0]?.body as Record<string, unknown>;
     }
 
-    it("ignores them on a fix run", async () => {
+    // The lead's post is this ticket's report here, so it's already the ticket's text and images.
+    it("gives a fix run what people replied under its ticket, without the report or the bot's posts", async () => {
+      const put = await run(ticket({ message_id: "C0HOTFIX-200.000" }));
+      expect(put.files).toEqual(
+        ["a.png", "member.png"].map((name) => ({
+          name,
+          source: "slack",
+          url: `https://files.slack.com/${name}`,
+        })),
+      );
+      expect(put.images).toEqual([0, 1]);
+      expect(put.thread).toEqual([{ author: "member", text: "and this" }]);
+      expect(put).not.toHaveProperty("frame");
+    });
+
+    it("runs a fix on the report alone when its thread can't be read", async () => {
+      on("POST", /conversations\.replies/, () => ({ ok: false, error: "thread_not_found" }));
       const put = await run(ticket());
-      expect(put.files).toEqual([
-        { name: "a.png", source: "slack", url: "https://files.slack.com/a.png" },
-      ]);
       expect(put.images).toEqual([0]);
       expect(put.thread).toEqual([]);
-      expect(put).not.toHaveProperty("frame");
     });
 
     it("gives every member's PNG to a follow-up as an image, the lead's too", async () => {
@@ -920,9 +932,8 @@ describe("publish", () => {
     expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([
       { state: "pr_open", error: "the PR isn't open anymore" },
     ]);
-    expect(sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text)).toEqual([
-      "No new commit: the PR isn't open anymore.",
-    ]);
+    // The Worker posts why, from the error.
+    expect(sent("POST", /chat\.postMessage/)).toEqual([]);
     expect(tip("hotfix/x-abc123")).toBe(before);
   });
 
@@ -942,9 +953,8 @@ describe("publish", () => {
     expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([
       { state: "pr_open", error: "the PR isn't open anymore" },
     ]);
-    expect(sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text)).toEqual([
-      "No new commit: the PR isn't open anymore.",
-    ]);
+    // The Worker posts why, from the error.
+    expect(sent("POST", /chat\.postMessage/)).toEqual([]);
     expect(tip("hotfix/x-abc123")).toBe(before);
   });
 
@@ -1054,8 +1064,9 @@ describe("publish", () => {
     );
     on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
     await publish("abc123", checkout());
-    expect(sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text)).toEqual([
-      "No new commit: src/b.ts is outside src/**.",
+    expect(sent("POST", /chat\.postMessage/)).toEqual([]);
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([
+      { state: "pr_open", error: "src/b.ts is outside src/**" },
     ]);
   });
 
@@ -1502,7 +1513,7 @@ describe("publish", () => {
       expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([
         { state: "pr_open", error: "the PR isn't open anymore" },
       ]);
-      expect(texts()).toEqual(["No new commit: the PR isn't open anymore."]);
+      expect(texts()).toEqual([]);
       expect(tip("hotfix/x-abc123")).toBe(head);
     });
 

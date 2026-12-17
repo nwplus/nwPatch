@@ -2,7 +2,7 @@
 
 ## Pause and resume
 
-`/hotfix pause` in the hotfix channel (leads only). Triage keeps running and tickets still get posted, but no fix job starts until `/hotfix resume`. Fix it anyway still works while paused. To stop everything, disable the `ticket` workflow in the repo's Actions tab.
+`/hotfix pause` in the hotfix channel (leads only). Triage keeps running and tickets still get posted, but no fix job starts until `/hotfix resume`. Fix it anyway still works while paused, but the plan buttons don't: they say the bot is paused, so press them again after resuming. To stop everything, disable the `ticket` workflow in the repo's Actions tab.
 
 ## Rotate keys
 
@@ -66,6 +66,7 @@ One trigger, every 5 minutes: it fails jobs past their time limit (and revokes t
 - A fix job that says `exchange 409`: another run already holds that ticket, or the run already took one. Press Retry; prepare clears the old claim.
 - A ticket stuck in `running`: the job crashed. Its run is in Actions under `ticket`. Patch it back with the API (`PATCH /api/tickets/<id>` with `{"state":"failed"}`) and press Retry.
 - The model or GitHub returns 429s: wait, then Retry. The Anthropic console shows the workspace's spend and limits.
+- A button or a reply that did nothing: Slack got its answer before the Worker did the work, so an error there only shows in the Worker's logs (Workers and Pages, `hotfix-bot`, Logs in the Cloudflare dashboard). The free plan keeps a few days of them.
 - A fix job that stops with "this job's budget is used up": the proxy reserves each call's worst case (max_tokens plus the request's size) before forwarding, so a long session can stop short of $3 in real spend. Press Fix it anyway or Retry for a fresh grant, or raise `per_job_usd`.
 
 ## Accepted risk: the fix VM
