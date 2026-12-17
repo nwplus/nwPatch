@@ -289,6 +289,12 @@ describe("triage JSON", () => {
     expect(p).toContain("abc123 [site-bug, pr_open] faq: overflow");
     expect(p).not.toContain("Section ids");
   });
+
+  it("lists each area's urls, so a link in the report picks the area", () => {
+    expect(triagePrompt(target, report(), [])).toContain(
+      "Areas: site at https://dev.api-site.example and https://api-site.example (src/**, public/**).",
+    );
+  });
 });
 
 describe("prompt for each kind of target", () => {

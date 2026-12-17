@@ -147,7 +147,7 @@ For each item:
 - state: "hover", "expanded" or "open" when it is about that state of something, else null.
 - images: indexes of the attached images that show this item.
 - summary: one plain line a developer can act on, no names, no em dashes.
-- area: null unless the target lists several areas.
+- area: null unless the target lists several areas. Otherwise the area of the URL in the message or screenshot, or of the app the reporter names ("the portal's judge page" is portal). Go by what the page is about only when neither is there.
 
 actions: only when the author is a lead. "it's done", "fixed", a check on a specific item: close that open ticket. "I'll take this", "on it": claim it. "we are keeping X": close the matching ticket. Leave ticket null if no open ticket matches.
 status_question: true only when the message asks when fixes go up or how things are going.`;
@@ -169,7 +169,7 @@ export const fence = (s: string) => s.replace(/</g, "\u2039").replace(/>/g, "\u2
 
 export function triagePrompt(target: Target, r: Report, open: OpenTicket[]) {
   const lines = [
-    `Target: ${target.name} (${target.id}), ${target.phase}. Areas: ${target.areas.map((a) => `${a.id} (${a.paths.join(", ")})`).join("; ")}.`,
+    `Target: ${target.name} (${target.id}), ${target.phase}. Areas: ${target.areas.map((a) => `${a.id} at ${a.urls.staging} and ${a.urls.prod} (${a.paths.join(", ")})`).join("; ")}.`,
     "",
     "Open tickets:",
     "<open_tickets>",
