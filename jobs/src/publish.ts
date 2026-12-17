@@ -305,15 +305,14 @@ async function publishRun(ticketId: string, checkout: string) {
     return void (await say(`Not publishing: the ticket is ${t.state} now.`));
   if (!t.branch) throw new Error("ticket has no branch");
 
-  // The Worker posts a failure with a Retry button. A follow-up or redo goes back to its open PR.
-  // note: what the agent found, posted first so it reads before the failure.
+  // The Worker posts why: a failure with a Retry button, or a follow-up or redo back on its open
+  // PR with No new commit. note: what the agent found, posted first so it reads before that.
   const fail = async (why: string, note = "") => {
     if (note) await say(note);
     await api(`/tickets/${t.id}`, {
       method: "PATCH",
       body: { state: followup || redo ? "pr_open" : "failed", error: why.slice(0, 300) },
     });
-    if (followup || redo) await say(`No new commit: ${slackText(why)}.`);
   };
 
   const raw = await apiText(`/tickets/${t.id}/result`);

@@ -23,9 +23,8 @@ export function digestText(target: Target, tickets: Ticket[], api: boolean) {
   const opinions = fresh.filter(
     (t) => (t.kind === "opinion" || t.kind === "design") && t.state === "routed",
   );
-  const open = tickets.filter((t) =>
-    ["queued", "running", "pr_open", "merged", "failed", "needs_info"].includes(t.state),
-  );
+  // Every open ticket but the design calls above, so a backlog waiting for plan presses shows up.
+  const open = tickets.filter((t) => !opinions.includes(t));
   if (!opinions.length && !open.length) return null;
 
   const parts = [`*${slackText(target.name)} digest*`];

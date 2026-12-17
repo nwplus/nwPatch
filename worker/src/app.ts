@@ -302,14 +302,20 @@ async function tryFollowup(d: Deps, t: Ticket) {
   return "started";
 }
 
-// The waiting reply on a plan-made fix gets the button a connected lead presses to run it.
+// The waiting reply on a plan-made fix gets the button a connected lead presses to run it. Once
+// until someone presses it: later replies ride along, since the follow-up reads the whole thread.
 async function askForPlan(d: Deps, t: Ticket) {
   const ts = await d.store.getSetting(`followup_pending:${t.id}`);
   if (!ts || !d.planOwners.length) return;
+  if (await d.store.getSetting(`plan_asked:${t.id}`)) return;
   const text =
     "This fix ran on a Claude plan, so its follow-ups only start when someone with a connected plan presses this.";
   await note(d, t, text, planBlocks(text, `${t.id}|${ts}`, "followup"));
+  await d.store.setSetting(`plan_asked:${t.id}`, ts);
 }
+
+// What publish leaves for a plan out of usage, which it posts itself with the buttons to press again.
+const PLAN_STOPS = ["usage limit", "plan token refused"];
 
 // Everything that should happen when a ticket changes state, wherever the change came from.
 // A done ticket's post keeps its summary and source link, loses its buttons, and says how it ended.
@@ -380,8 +386,12 @@ export async function afterChange(d: Deps, before: Ticket, after: Ticket, outcom
     await d.dispatch("watch", { target: after.target });
   if (target && (after.state === "queued" || before.state === "running"))
     await drainQueue(d, target);
-  // Asked only when a run ends: the cron and resume try follow-ups too, and would ask every time.
   if (before.state === "running" && after.state === "pr_open") {
+    // A follow-up or redo that stopped: from publish, or a crash (prepare, the failed job, the time
+    // limit), which only leaves the error.
+    if (after.error && !PLAN_STOPS.includes(after.error))
+      await note(d, after, `No new commit: ${slackText(after.error)}.`);
+    // Asked when a run ends or a reply comes in, not by the cron or resume.
     if ((await tryFollowup(d, after)) === "plan") await askForPlan(d, after);
   }
 }
@@ -621,6 +631,9 @@ async function onPlanButton(
   if (!t || !target) return reply("That ticket is gone.");
   if (!OPEN_STATES.includes(t.state)) return reply(alreadyDone(t));
   if (fixesOff(target, t.area)) return reply(FIXES_OFF);
+  // Unlike Fix it anyway: on a target with no key, like a private one, plan runs are all there is.
+  if ((await d.store.getSetting(`paused:${target.id}`)) === "1")
+    return reply("The bot is paused, so nothing starts until `/hotfix resume`.");
   if (!d.planOwners.length) {
     return reply("Nobody has connected a Claude plan yet. A lead can run `/hotfix connect`.");
   }
@@ -660,6 +673,7 @@ async function onPlanButton(
     if (!sent) return refused("follow-up");
     await d.store.setSetting(`followup_at:${t.id}`, String(Date.now()));
     await d.store.deleteSetting(`followup_pending:${t.id}`);
+    await d.store.deleteSetting(`plan_asked:${t.id}`);
     return note(d, t, `<@${p.user.id}> started the follow-up on their Claude plan.`);
   }
   // The watcher saw the PR conflict and kept its head, which the redo builds on.

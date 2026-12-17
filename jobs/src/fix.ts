@@ -79,6 +79,7 @@ export async function runAgentStep(o: {
   images: string[];
   followup?: Followup;
   redo?: Redo;
+  replies?: Followup["thread"];
   transcript: string;
 }) {
   mkdirSync(join(o.reportDir, "shots"), { recursive: true });
@@ -206,6 +207,7 @@ export type Inputs = {
 };
 
 type ThreadMessage = {
+  ts?: string;
   user?: string;
   bot_id?: string;
   text?: string;
@@ -363,15 +365,22 @@ async function prepareRun(
   const images = [...(item.image_files ?? []), ...also].slice(0, 8).map((f) => add(f.name, f.url));
 
   const thread: Job["thread"] = [];
-  // Only a follow-up reads the thread: its text, and every member's PNG in it as an image.
-  if (mode === "followup" && ticket.channel && ticket.thread_ts) {
+  // A follow-up reads the whole thread: its text, and every member's PNG in it as an image. A fix
+  // reads what people added under the ticket while it waited (a platform ticket waits for a press),
+  // so the report itself and the bot's posts stay out, and it still runs if the thread is gone.
+  if (mode !== "redo" && ticket.channel && ticket.thread_ts) {
     const r = await slack<{ messages: ThreadMessage[] }>("conversations.replies", {
       channel: ticket.channel,
       ts: ticket.thread_ts,
       limit: 200,
+    }).catch((e: unknown) => {
+      if (mode === "fix") return { messages: [] };
+      throw e;
     });
     const leads = await leadsOf(target);
     for (const m of r.messages) {
+      if (mode === "fix" && (m.bot_id || `${ticket.channel}-${m.ts}` === ticket.message_id))
+        continue;
       const author = m.bot_id ? "the bot" : leads.includes(m.user ?? "") ? "lead" : "member";
       thread.push({ author, text: slackDecode(m.text ?? "") });
       for (const f of m.files ?? []) {
@@ -789,6 +798,7 @@ if (import.meta.main) {
         images: job.images,
         followup,
         redo,
+        replies: job.mode === "fix" ? job.thread : undefined,
         transcript: transcriptPath(dir),
       });
       writeJson(join(dir, "agent.json"), run);

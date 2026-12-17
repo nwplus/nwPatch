@@ -16,6 +16,10 @@ OIDC_AUDIENCE = "hotfix-bot"
 PROXY_MODELS = "claude-opus-5-5,claude-haiku-5-5"
 PROXY_MAX_TOKENS = "32000"
 
+# Keeps what the Worker logs, like a button press or a note that failed after Slack got its 200.
+[observability]
+enabled = true
+
 [[d1_databases]]
 binding = "DB"
 database_name = "hotfix-bot"
