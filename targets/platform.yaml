@@ -60,7 +60,7 @@ areas:
         - just gen-client-check
         - pnpm --filter @nwplus/portal build && git diff --exit-code -- apps/portal/src/route-tree.gen.ts
     max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count
-    egress: &egress [nodejs.org, cdn.sheetjs.com, raw.githubusercontent.com, fonts.googleapis.com, fonts.gstatic.com]   # the lockfile's pinned Node, sheetjs tarball, apps/www's image binaries, baseline fonts
+    egress: &egress [nodejs.org, cdn.sheetjs.com, raw.githubusercontent.com, fonts.googleapis.com, fonts.gstatic.com, fastly.jsdelivr.net]   # the lockfile's pinned Node, sheetjs tarball, apps/www's image binaries, baseline fonts, the scanner's QR decoder in the e2e flows
   - id: auth
     paths: [apps/auth/src/**, e2e/flows/**]
     risk: ask
