@@ -2881,7 +2881,7 @@ describe("connecting a Claude plan", () => {
 
 describe("the read token and baselines", () => {
   const PNG = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]);
-  const TOKEN = `ghs_${"a".repeat(36)}`;
+  const TOKEN = `ghs_12345678_${"a".repeat(36)}.${"b-c_".repeat(100)}.${"d".repeat(86)}`;
   const PATH = "e2e/baselines/a/b.png";
 
   async function setup(running = true, on = "platform") {
