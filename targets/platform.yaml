@@ -110,7 +110,7 @@ areas:
     paths: [apps/mcp/src/**, e2e/flows/**]
     risk: ask
     kinds: [site-bug, design, content, opinion, small-change]
-    urls: { staging: https://api.seminus.io, prod: https://api.nwplus.io }
+    urls: { staging: https://mcp.seminus.io, prod: https://mcp.nwplus.io }
     deploy_workflow: deploy.yml
     build: *build
     max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count
@@ -119,7 +119,7 @@ areas:
     paths: [apps/www/components/**, apps/www/pages/**, apps/www/styles/**, apps/www/utilities/**, apps/www/utils/**, e2e/flows/**]
     risk: ask
     kinds: [site-bug, design, content, opinion, small-change]
-    urls: { staging: https://www.seminus.io, prod: https://nwplus.io }
+    urls: { staging: https://seminus.io, prod: https://nwplus.io }
     deploy_workflow: deploy.yml
     build: *build
     max_diff: { files: 10, lines: 300 }   # room for a fix plus its flow; generated files count
