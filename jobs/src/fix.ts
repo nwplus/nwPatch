@@ -40,6 +40,7 @@ import {
   api,
   leadsOf,
   need,
+  oidcToken,
   output,
   readPlain,
   slack,
@@ -138,7 +139,7 @@ export function gateStep(o: {
 }
 
 // Not JSON reads as missing too: the parse error would quote the file into this public log.
-function plainJson<T>(dir: string, name: string) {
+export function plainJson<T>(dir: string, name: string) {
   try {
     const raw = readPlain(join(dir, name));
     return raw ? (JSON.parse(String(raw)) as T) : null;
@@ -412,10 +413,11 @@ async function prepareRun(
   return { ...inputs, plan_owner: planOwner };
 }
 
-// prepare's read token for a private target, for the fix job to take once. Not through api(),
-// which reads a 404 as nothing there: here that would mean the token went nowhere.
-export async function handOverReadToken(ticketId: string, token: string) {
-  const res = await fetch(`${need("WORKER_URL")}/api/tickets/${ticketId}/read-token`, {
+// prepare's read token for a private target, for the fix job to take once (or the canary's, at
+// /canary/<run>). Not through api(), which reads a 404 as nothing there: here that would mean the
+// token went nowhere.
+export async function handOverReadToken(path: string, token: string) {
+  const res = await fetch(`${need("WORKER_URL")}/api${path}/read-token`, {
     method: "PUT",
     headers: {
       authorization: `Bearer ${need("HOTFIX_API_SECRET")}`,
@@ -469,11 +471,11 @@ export function baseBaselines(cwd: string, baselines: string, conflicts: string[
 
 const grantFile = () => join(need("RUNNER_TEMP"), "hotfix-grant");
 // The e2e step's results, where only the runner can write. Both e2e and send run as the runner.
-const e2eFolder = () => join(need("RUNNER_TEMP"), "hotfix-e2e");
+export const e2eFolder = () => join(need("RUNNER_TEMP"), "hotfix-e2e");
 // fetch's copy of the job for the commands run as the runner (db, e2e, send), out of the agent
 // user's reach: it owns the report folder's job.json, and the target named there decides whether
 // send checks the e2e result at all.
-const jobCopy = () => join(need("RUNNER_TEMP"), "hotfix-job.json");
+export const jobCopy = () => join(need("RUNNER_TEMP"), "hotfix-job.json");
 const grantAuth = () => ({ authorization: `Bearer ${readFileSync(grantFile(), "utf8").trim()}` });
 
 // The fix job, which holds no secrets: trade the run's OIDC token for this ticket's grant, then
@@ -481,14 +483,9 @@ const grantAuth = () => ({ authorization: `Bearer ${readFileSync(grantFile(), "u
 // token taken once from the Worker and revoked straight after.
 export async function fetchInputs(ticketId: string, dir: string, checkout?: string) {
   const worker = need("WORKER_URL");
-  const oidc = await fetch(`${need("ACTIONS_ID_TOKEN_REQUEST_URL")}&audience=hotfix-bot`, {
-    headers: { authorization: `Bearer ${need("ACTIONS_ID_TOKEN_REQUEST_TOKEN")}` },
-  });
-  if (!oidc.ok) throw new Error(`oidc ${oidc.status}`);
-  const { value } = (await oidc.json()) as { value: string };
   const ex = await fetch(`${worker}/oidc/exchange`, {
     method: "POST",
-    headers: { authorization: `Bearer ${value}`, "content-type": "application/json" },
+    headers: { authorization: `Bearer ${await oidcToken()}`, "content-type": "application/json" },
     body: JSON.stringify({ ticket_id: ticketId }),
   });
   if (!ex.ok) throw new Error(`exchange ${ex.status}`);
@@ -715,7 +712,7 @@ if (import.meta.main) {
         output("plan_owner", inputs.plan_owner);
     }
   } else if (cmd === "read-token" && a) {
-    await handOverReadToken(a, need("READ_TOKEN"));
+    await handOverReadToken(`/tickets/${a}`, need("READ_TOKEN"));
     console.log("read token handed over");
   } else if (cmd === "fetch" && a && b) {
     const job = await fetchInputs(a, b, c);
@@ -746,19 +743,22 @@ if (import.meta.main) {
       // public target's tail makes it into this public log.
       const log = join(dir, "install.log");
       const fd = openSync(log, "w");
+      let ok = true;
       try {
         execFileSync("sh", ["-c", area.build.install], {
           cwd: b as string,
           stdio: ["ignore", fd, fd],
           timeout: 15 * 60_000,
         });
-        console.log("installed");
       } catch {
-        const tail = target.private ? "" : `: ${String(readPlain(log) ?? "").slice(-400)}`;
-        console.log(`install failed${tail}`);
+        ok = false;
       } finally {
         closeSync(fd);
       }
+      // The canary's report reads this.
+      writeJson(join(dir, "install.json"), { ok });
+      const tail = ok || target.private ? "" : `: ${String(readPlain(log) ?? "").slice(-400)}`;
+      console.log(ok ? "installed" : `install failed${tail}`);
     } else if (cmd === "agent") {
       const cwd = b as string;
       let followup: Followup | undefined;

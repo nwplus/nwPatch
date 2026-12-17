@@ -18,8 +18,15 @@ import {
 } from "@nwplus/hotfix-targets/shared";
 import { Hono } from "hono";
 import { type Blobs, baselineKey } from "./blobs.ts";
+import { canaryRoutes } from "./canary.ts";
 import { daily } from "./digest.ts";
-import { type Dispatch, type EnvironmentState, GithubError, type GithubReads } from "./github.ts";
+import {
+  type Dispatch,
+  type EnvironmentState,
+  GithubError,
+  type GithubReads,
+  INSTALLATION_TOKEN,
+} from "./github.ts";
 import { grantRoutes, type OidcConfig, type ProxyConfig } from "./grants.ts";
 import { isMember, type Slack, safeEqual, verifyGithub, verifySlack } from "./slack.ts";
 import {
@@ -1184,8 +1191,7 @@ export function createApp(d: Deps) {
     const t = await d.store.getTicket(c.req.param("id"));
     if (!t) return c.notFound();
     const { token } = await c.req.json<{ token?: string }>().catch(() => ({ token: undefined }));
-    // GitHub's installation tokens are JWTs now (about 520 characters, with dots and dashes).
-    if (typeof token !== "string" || !/^ghs_[A-Za-z0-9_.-]{20,4096}$/.test(token))
+    if (typeof token !== "string" || !INSTALLATION_TOKEN.test(token))
       return c.text("not an installation token", 400);
     if (t.state !== "running" || !d.targets.find((x) => x.id === t.target)?.private)
       return c.text("no read token for this ticket", 409);
@@ -1265,6 +1271,7 @@ export function createApp(d: Deps) {
   });
 
   grantRoutes(app, d, fetcher);
+  canaryRoutes(app, api, d);
   app.route("/api", api);
   return app;
 }

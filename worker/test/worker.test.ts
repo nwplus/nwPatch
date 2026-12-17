@@ -3063,3 +3063,85 @@ describe("the read token and baselines", () => {
     expect(BASELINE_TTL_S).toBe(7 * 86_400);
   });
 });
+
+describe("the canary", () => {
+  const CANARY = "nwplus/nwPatch/.github/workflows/canary.yml@refs/heads/main";
+  const TOKEN = `ghs_12345678_${"a".repeat(36)}.${"b-c_".repeat(100)}.${"d".repeat(86)}`;
+  async function setup() {
+    const kit = await oidcKit();
+    const made = makeDeps(store());
+    made.deps.fetcher = async (input) =>
+      String(input) === "https://jwks.test/keys" ? Response.json(kit.jwks) : new Response("ok");
+    const app = createApp(made.deps);
+    const sign = (over: Record<string, unknown> = {}) =>
+      kit.sign({ workflow_ref: CANARY, job_workflow_ref: CANARY, event_name: "schedule", ...over });
+    const call = async (path: string, jwt: string, body: unknown = {}) =>
+      app.fetch(
+        new Request(`https://bot.test${path}`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${jwt}` },
+          body: JSON.stringify(body),
+        }),
+      );
+    const handOver = (run: string, token: unknown, secret?: string) =>
+      app.fetch(
+        api(
+          `/canary/${run}/read-token`,
+          { method: "PUT", body: JSON.stringify({ token }) },
+          secret,
+        ),
+      );
+    return { ...made, app, sign, call, handOver, kit };
+  }
+
+  it("keeps the token job's read token for its run, and needs the API secret for that", async () => {
+    const { handOver } = await setup();
+    expect((await handOver("1001", TOKEN, "wrong")).status).toBe(401);
+    expect((await handOver("not-a-run", TOKEN)).status).toBe(400);
+    expect((await handOver("1001", "gho_user_token_not_an_app_one")).status).toBe(400);
+    expect((await handOver("1001", TOKEN)).status).toBe(204);
+  });
+
+  it("gives the read token once, only to canary.yml's run on main, on a schedule or by hand", async () => {
+    const { handOver, sign, call, kit } = await setup();
+    await handOver("1001", TOKEN);
+    for (const jwt of [
+      await kit.sign(),
+      await sign({ event_name: "repository_dispatch" }),
+      await sign({ event_name: "pull_request" }),
+      await sign({ ref: "refs/heads/canary" }),
+      await sign({ repository: "someone/fork" }),
+    ]) {
+      expect((await call("/canary/token", jwt)).status).toBe(401);
+      expect((await call("/canary/report", jwt, { target: T, text: "x" })).status).toBe(401);
+    }
+    expect((await call("/canary/token", await sign({ run_id: "2002" }))).status).toBe(404);
+    const res = await call("/canary/token", await sign());
+    expect(await res.json()).toEqual({ token: TOKEN });
+    expect((await call("/canary/token", await sign())).status).toBe(404);
+    await handOver("3003", TOKEN);
+    const manual = await sign({ event_name: "workflow_dispatch", run_id: "3003" });
+    expect((await call("/canary/token", manual)).status).toBe(200);
+  });
+
+  it("posts the report once, escaped, to the target's channel with a link to the run", async () => {
+    const { sign, call, calls } = await setup();
+    const jwt = await sign();
+    expect((await call("/canary/report", jwt, { target: "gone", text: "x" })).status).toBe(404);
+    expect(
+      (await call("/canary/report", jwt, { target: T, text: "<!channel> 1 & 2" })).status,
+    ).toBe(204);
+    expect((await call("/canary/report", jwt, { target: T, text: "again" })).status).toBe(429);
+    expect(calls).toEqual([
+      {
+        method: "chat.postMessage",
+        args: {
+          channel: HOTFIX,
+          text: "&lt;!channel&gt; 1 &amp; 2\n<https://github.com/nwplus/nwPatch/actions/runs/1001|The run>",
+          unfurl_links: false,
+          unfurl_media: false,
+        },
+      },
+    ]);
+  });
+});

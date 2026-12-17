@@ -20,6 +20,8 @@ export type OidcConfig = {
   ref: string;
   workflow: string;
   jwksUrl?: string;
+  // The ticket workflow's dispatches when unset. The canary also runs on a schedule.
+  events?: string[];
 };
 
 export type ProxyConfig = { models: string[]; maxTokens: number };
@@ -117,7 +119,7 @@ export async function verifyOidc(d: Deps, jwt: string, cfg: OidcConfig, now = Da
     claims.ref === cfg.ref,
     claims.workflow_ref === workflow,
     (claims.job_workflow_ref ?? workflow) === workflow,
-    ["repository_dispatch", "workflow_dispatch"].includes(claims.event_name),
+    (cfg.events ?? ["repository_dispatch", "workflow_dispatch"]).includes(claims.event_name),
     !!claims.run_id,
     (claims.runner_environment ?? "github-hosted") === "github-hosted",
   ];

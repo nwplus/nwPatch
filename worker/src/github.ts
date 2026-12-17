@@ -12,6 +12,10 @@ export type Dispatch = (
   payload: Record<string, unknown>,
 ) => Promise<void>;
 
+// An installation token as prepare and the canary hand it over. They're JWTs now (about 520
+// characters, with dots and dashes).
+export const INSTALLATION_TOKEN = /^ghs_[A-Za-z0-9_.-]{20,4096}$/;
+
 const b64url = (data: Uint8Array | string) =>
   btoa(typeof data === "string" ? data : String.fromCharCode(...data))
     .replace(/=+$/, "")

@@ -24,6 +24,15 @@ export function need(name: string) {
 
 export const readJson = <T>(path: string) => JSON.parse(readFileSync(path, "utf8")) as T;
 
+// This run's GitHub OIDC token, which the Worker trades for what a job with no secrets may have.
+export async function oidcToken() {
+  const res = await fetch(`${need("ACTIONS_ID_TOKEN_REQUEST_URL")}&audience=hotfix-bot`, {
+    headers: { authorization: `Bearer ${need("ACTIONS_ID_TOKEN_REQUEST_TOKEN")}` },
+  });
+  if (!res.ok) throw new Error(`oidc ${res.status}`);
+  return ((await res.json()) as { value: string }).value;
+}
+
 // On a plan run the agent user owns the report folder and send reads it as the runner, so no
 // following links and no waiting on a pipe: anything but a plain file reads as missing.
 export function readPlain(path: string) {

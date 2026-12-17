@@ -1,0 +1,145 @@
+name: canary
+
+# The plan job's steps on the target's base branch, with no ticket and no agent: the agent user and
+# its egress allowlist, install, the stack, the checks and the e2e flows twice. A host missing from
+# egress, a flaky flow or a baseline that drifts turns up here before a ticket runs into it. Split
+# like ticket.yml: the token job holds the secrets and runs no target code, and the canary job holds
+# none. Its OIDC token takes the read token from the Worker and has it post what broke in the
+# target's channel, since this log is public. The Worker only takes canary.yml on main.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 15 * * 1" # Monday mornings in Vancouver
+
+permissions: {}
+
+concurrency:
+  group: canary
+  cancel-in-progress: false
+
+env:
+  # Not a repo variable, as in ticket.yml.
+  WORKER_URL: https://hotfix-bot.dymackenzie.workers.dev
+  REPORT: ${{ github.workspace }}/../report
+  TARGET: platform
+
+jobs:
+  # Like prepare: a read token for the target's repo, minted with the jobs App and left in the Worker
+  # for this run. The canary job revokes it after its clone.
+  token:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+      - run: pnpm install --frozen-lockfile --ignore-scripts --filter @nwplus/hotfix-jobs...
+      - name: The target's repo
+        id: repo
+        run: |
+          node --input-type=module -e 'import { getTarget } from "./targets/src/load.ts"; console.log("name=" + getTarget(process.env.TARGET).repo.split("/")[1])' >> "$GITHUB_OUTPUT"
+      - name: Read token
+        id: read
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.HOTFIX_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOTFIX_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.repo.outputs.name }}
+          permission-contents: read
+          skip-token-revoke: true
+      - name: Hand the read token to the Worker
+        env:
+          READ_TOKEN: ${{ steps.read.outputs.token }}
+          HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
+        run: node jobs/src/canary.ts hand-over
+
+  canary:
+    needs: token
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AGENT_USER: hotfix-agent
+      PLAYWRIGHT_BROWSERS_PATH: /opt/ms-playwright
+    steps:
+      # As in the plan job: a second e2e try only starts if it should end by this.
+      - run: echo "E2E_DEADLINE=$(( $(date +%s) + 85 * 60 ))" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+      - run: pnpm install --frozen-lockfile --filter @nwplus/hotfix-jobs...
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: 1.59.0
+      # The plan job's tools, less Claude Code and its sandbox.
+      - name: Tools the agent user can reach
+        run: |
+          sudo mkdir -p "$PLAYWRIGHT_BROWSERS_PATH" && sudo chown "$USER" "$PLAYWRIGHT_BROWSERS_PATH"
+          sudo sysctl -w kernel.yama.ptrace_scope=1
+          pnpm --filter @nwplus/hotfix-jobs exec playwright install --with-deps chromium webkit
+          sudo apt-get install -y --no-install-recommends dnsmasq-base ipset acl > /dev/null
+          npm install -g "pnpm@11.28.11" > /dev/null
+          chmod o+x "$HOME" "$HOME/work" "$GITHUB_WORKSPACE/.."
+      # Before any target code runs, and the token's revoked straight after.
+      - name: The target's base branch, cloned with the token job's read token
+        run: node jobs/src/canary.ts start "$TARGET" "$REPORT" "$GITHUB_WORKSPACE/target"
+      - name: The agent user and its egress allowlist
+        env:
+          DNS_LOG: /var/log/hotfix-dns.log
+        run: |
+          node jobs/src/egress.ts "$REPORT" > "$RUNNER_TEMP/egress-hosts"
+          scripts/agent-sandbox.sh "$AGENT_USER" "$RUNNER_TEMP/egress-hosts"
+          for t in iptables ip6tables; do
+            for proto in udp tcp; do
+              sudo "$t" -I OUTPUT -m owner --uid-owner 70 -p "$proto" --dport 53 -j REJECT
+            done
+            sudo "$t" -I OUTPUT -m owner --uid-owner 70 ! -o lo -j REJECT
+          done
+          sudo mkdir -p /tmp/hotfix-agent-tmp
+          sudo chown -R "$AGENT_USER" target "$REPORT" /tmp/hotfix-agent-tmp
+      - name: Postgres for the stack
+        run: node jobs/src/fix.ts db "$REPORT"
+      - name: The target's packages, as the agent user
+        run: |
+          sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI \
+            RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts install "$REPORT" "$GITHUB_WORKSPACE/target"
+      - name: The stack, as the agent user
+        run: |
+          sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI,PLAYWRIGHT_BROWSERS_PATH \
+            RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts stack "$REPORT" "$GITHUB_WORKSPACE/target"
+      - name: The checks, as the agent user
+        run: |
+          sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI,PLAYWRIGHT_BROWSERS_PATH \
+            RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/canary.ts checks "$TARGET" "$REPORT" "$GITHUB_WORKSPACE/target"
+      - name: Stop the agent user
+        if: always()
+        run: sudo pkill -KILL -u "$AGENT_USER" || true
+      - name: e2e baselines in the Playwright image
+        run: node jobs/src/fix.ts e2e "$REPORT" "$GITHUB_WORKSPACE/target"
+      - name: The changed baselines, as the agent user
+        run: |
+          sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI \
+            RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts baselines "$REPORT" "$GITHUB_WORKSPACE/target"
+      - name: Stop the agent user and move the target out
+        if: always()
+        run: |
+          sudo pkill -KILL -u "$AGENT_USER" || true
+          [ ! -e target ] || sudo mv target "$RUNNER_TEMP/target-done"
+      - name: What broke, to the target's channel through the Worker
+        if: always()
+        run: |
+          sudo cat /var/log/hotfix-dns.log > "$RUNNER_TEMP/dns.log" 2>/dev/null || true
+          node jobs/src/canary.ts report "$TARGET" "$REPORT" "$RUNNER_TEMP/dns.log"
