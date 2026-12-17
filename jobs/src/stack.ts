@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { closeSync, mkdirSync, openSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Stack } from "@nwplus/hotfix-targets";
 import { readPlain, writeJson } from "./lib.ts";
@@ -232,9 +232,16 @@ export function runE2e(
     console.log(`e2e ${name} ${ok ? "passed" : "failed"}`);
     return ok;
   };
+  // The thread gets the failing flows, cut to the 300 characters publish takes for a reason.
+  const failed = (name: "update" | "verify", reason: string) => {
+    const flows = failedFlows(readFileSync(join(o.outDir, `e2e-${name}.log`), "utf8"));
+    const named = flows.length ? `${reason}: ${flows.join("; ")}` : reason;
+    return named.length > 300 ? `${named.slice(0, 299)}…` : named;
+  };
   const tryOnce = () => {
-    if (!run("update")) return "the e2e flows failed with the fix";
-    if (!run("verify")) return "the e2e baselines didn't settle: the second run failed";
+    if (!run("update")) return failed("update", "the e2e flows failed with the fix");
+    if (!run("verify"))
+      return failed("verify", "the e2e baselines didn't settle: the second run failed");
     return null;
   };
   // A flaky frame or a slow page here throws away the whole agent run, so a failed try gets one
@@ -251,6 +258,19 @@ export function runE2e(
     console.log("e2e not tried again: the job is near its time limit");
   }
   return done(!reason, reason);
+}
+
+// What Playwright's summary lists under "N failed", from the last run in the log.
+export function failedFlows(log: string) {
+  const lines = log.split("\n");
+  const start = lines.findLastIndex((l) => /^\s+\d+ failed\s*$/.test(l));
+  const flows: string[] = [];
+  for (const l of start < 0 ? [] : lines.slice(start + 1)) {
+    const m = /^\s+(?:\[[^\]]+\] › )?(\S+\.spec\.[jt]s):(\d+):\d+ › (.+?)[\s─]*$/.exec(l);
+    if (!m) break;
+    flows.push(`${m[1]}:${m[2]} › ${m[3]}`);
+  }
+  return flows;
 }
 
 // The PNGs under the baselines folder that the e2e update changed or added (deletions aren't sent).
