@@ -1184,7 +1184,8 @@ export function createApp(d: Deps) {
     const t = await d.store.getTicket(c.req.param("id"));
     if (!t) return c.notFound();
     const { token } = await c.req.json<{ token?: string }>().catch(() => ({ token: undefined }));
-    if (typeof token !== "string" || !/^ghs_[A-Za-z0-9_]{20,255}$/.test(token))
+    // GitHub's installation tokens are JWTs now (about 520 characters, with dots and dashes).
+    if (typeof token !== "string" || !/^ghs_[A-Za-z0-9_.-]{20,4096}$/.test(token))
       return c.text("not an installation token", 400);
     if (t.state !== "running" || !d.targets.find((x) => x.id === t.target)?.private)
       return c.text("no read token for this ticket", 409);
