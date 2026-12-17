@@ -18,6 +18,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   changedBaselines,
   e2eArgs,
+  failedFlows,
   postgresArgs,
   recreateDbArgs,
   runE2e,
@@ -261,7 +262,11 @@ describe("runE2e", () => {
   function setup(
     gate: unknown,
     fail?: "update" | "verify",
-    { times = Number.POSITIVE_INFINITY, deadline }: { times?: number; deadline?: number } = {},
+    {
+      times = Number.POSITIVE_INFINITY,
+      deadline,
+      output = "PLATFORM OUTPUT\n",
+    }: { times?: number; deadline?: number; output?: string } = {},
   ) {
     const reportDir = folder("report");
     if (gate !== undefined) writeFileSync(join(reportDir, "gate.json"), JSON.stringify(gate));
@@ -270,7 +275,7 @@ describe("runE2e", () => {
     let failed = 0;
     const docker = (args: string[], log: string) => {
       calls.push({ args, log });
-      appendFileSync(log, "PLATFORM OUTPUT\n");
+      appendFileSync(log, output);
       const fails = fail !== undefined && args.at(-1) === stack.e2e[fail] && failed < times;
       if (fails) failed++;
       return !fails;
@@ -379,5 +384,37 @@ describe("runE2e", () => {
       "e2e verify failed",
       "e2e not tried again: the job is near its time limit",
     ]);
+  });
+
+  // The flows go to the thread through the result, never to this public log.
+  it("names the flows that failed, in the 300 characters a reason may hold", () => {
+    const log = printed();
+    const summary = (n: number) =>
+      `  ${n} failed\n${Array.from({ length: n }, (_, i) => `    flows/f${i}.spec.ts:${i + 1}:1 › flow ${i} ───\n`).join("")}  40 passed (7.3m)\n`;
+    const one = setup({ ok: true }, "update", { output: summary(1) });
+    expect(one.run().reason).toBe("the e2e flows failed with the fix: flows/f0.spec.ts:1 › flow 0");
+    const many = setup({ ok: true }, "verify", { output: summary(30) });
+    const reason = many.run().reason ?? "";
+    expect(reason).toMatch(/^the e2e baselines didn't settle: the second run failed: flows\/f0/);
+    expect(reason).toHaveLength(300);
+    expect(reason.endsWith("…")).toBe(true);
+    expect(log.mock.calls.flat().join("\n")).not.toContain("flows/");
+  });
+});
+
+describe("failedFlows", () => {
+  it("lists the last run's failed flows, without the column or the padding", () => {
+    const run = (title: string) =>
+      [
+        `  ✘   1 flows/a.spec.ts:62:1 › ${title} (9.6s)`,
+        "  1 failed",
+        `    flows/a.spec.ts:62:1 › ${title} ───────────`,
+        "  6 did not run",
+        "  42 passed (7.3m)",
+      ].join("\n");
+    expect(failedFlows(`${run("first try")}\n${run("a hacker applies")}\n`)).toEqual([
+      "flows/a.spec.ts:62 › a hacker applies",
+    ]);
+    expect(failedFlows("  42 passed (7.3m)\n")).toEqual([]);
   });
 });
