@@ -49,6 +49,10 @@ A run can stop on two things, and neither opens a PR:
 
 A baseline the Worker refused (not a PNG, a path outside `e2e/baselines/`, over 10 MiB, or changed between the upload and publish) fails the run with its own line, and a lead should look at the ticket's thread before pressing again.
 
+## The canary
+
+The canary workflow runs the plan job's steps on the platform's `main` with no ticket and no agent: the agent user and its egress list, install, the stack, the checks and the e2e flows twice. It runs on Monday mornings, and from Actions (canary, Run workflow) after the platform adds an outside host or changes its stack. When something breaks, it posts in the platform's channel with the failed step, check or flow by name, any screenshot that changed with no change to the code, and every host the sandbox blocked. A run started by hand posts even when nothing broke. A blocked host that a flow needs goes in the area's `egress` list, and a changed screenshot is usually one of those hosts. Its token job mints the read token with the jobs App and leaves it in the Worker, and the canary job takes it once with its OIDC token, so the job that runs platform code holds no secrets.
+
 ## Launch day
 
 Nothing to do on the bot's side. The platform's target is on `promote`: fixes always go into staging, the thread says "on staging" once the deploy workflow succeeds and "live" once prod has the merge, and the bot never promotes. There are no sync PRs and no branches waiting for a lead to open a PR.

@@ -26,6 +26,8 @@ upstream="$(awk '/^nameserver/ { print $2; exit }' /etc/resolv.conf)"
   echo "no-hosts"
   echo "filter-AAAA"
   echo "address=/#/"
+  # The canary sets this: every name turned away is logged as "config <name> is NXDOMAIN".
+  if [[ -n "${DNS_LOG:-}" ]]; then printf 'log-queries\nlog-facility=%s\n' "$DNS_LOG"; fi
   while read -r host; do
     [[ -z "$host" ]] && continue
     echo "server=/$host/$upstream"

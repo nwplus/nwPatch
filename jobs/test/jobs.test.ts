@@ -822,12 +822,12 @@ describe("prepare on a private target", () => {
     on("PUT", /\/api\/tickets\/abc123\/read-token$/, () =>
       status === 204 ? new Response(null, { status }) : new Response(`no ${token}`, { status }),
     );
-    await handOverReadToken("abc123", token);
+    await handOverReadToken("/tickets/abc123", token);
     const put = sent("PUT", /read-token$/).map((c) => [c.headers.get("authorization"), c.body]);
     expect(put).toEqual([["Bearer api", { token }]]);
     for (const code of [400, 404, 409]) {
       status = code;
-      const error = await handOverReadToken("abc123", token).then(
+      const error = await handOverReadToken("/tickets/abc123", token).then(
         () => null,
         (e: Error) => e,
       );
