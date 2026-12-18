@@ -11,6 +11,7 @@ import { BASELINE_MAX_BYTES } from "@nwplus/hotfix-targets/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { collect, fixResult, sendBaselines, sendShots } from "../src/fix.ts";
 import { BASELINES_CHANGED } from "../src/gate.ts";
+import { resultSchema } from "../src/publish.ts";
 
 const FIX = new URL("../src/fix.ts", import.meta.url).pathname;
 
@@ -76,6 +77,18 @@ it("keeps the gate's reasons when a refused patch is too big to hand over", () =
   expect(r.patch).toBe("");
   expect(r.gate_ok).toBe(false);
   expect(r.gate_reasons).toEqual([BASELINES_CHANGED]);
+});
+
+it("fits many refused files and a long path into what publish takes", () => {
+  const { dir } = report();
+  const long = `apps/www/${"x".repeat(400)}.ts is outside the area`;
+  const reasons = [long, ...Array.from({ length: 39 }, (_, i) => `src/${i}.ts is outside src/**`)];
+  writeFileSync(join(dir, "gate.json"), JSON.stringify({ ok: false, reasons }));
+  const r = fixResult(dir);
+  expect(resultSchema.safeParse(r).success).toBe(true);
+  expect(r.gate_reasons).toHaveLength(30);
+  expect(r.gate_reasons[0]).toBe(long.slice(0, 300));
+  expect(r.gate_reasons.at(-1)).toBe("and 11 more");
 });
 
 // The commands run as the agent user still read the report folder's job.json.

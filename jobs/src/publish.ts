@@ -41,7 +41,7 @@ import { plansOn } from "./report.ts";
 
 // What the fix job hands over through the Worker. It comes from the VM the agent ran on, so it's
 // untrusted: validated here, gated again below, and its text filtered before it goes anywhere.
-const resultSchema = z.object({
+export const resultSchema = z.object({
   patch: z.string().max(256 * 1024),
   summary: z.string().max(1500),
   agent_ok: z.boolean(),

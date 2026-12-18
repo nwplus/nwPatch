@@ -593,6 +593,40 @@ describe("prepare", () => {
     expect(put).not.toHaveProperty("site_url");
   });
 
+  it("leaves out a screenshot deleted from Slack since, instead of failing every run", async () => {
+    const item = JSON.stringify({
+      image_files: ["gone.png", "a.png"].map((name) => ({
+        name,
+        url: `https://files.slack.com/${name}`,
+      })),
+    });
+    on("GET", /\/api\/tickets\/abc123$/, () => ticket({ item }));
+    on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 0, per_day_usd: 40 }));
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket({ state: "running" }));
+    on("GET", /\/api\/messages\//, () => ({
+      channel: "C0QA",
+      ts: "100.000",
+      thread_ts: null,
+      user: "U1",
+      target: apiTarget.id,
+      ticket: null,
+    }));
+    on("POST", /conversations\.history/, () => ({ ok: true, messages: [{ ts: "100.000" }] }));
+    on("GET", /files\.slack\.com\/gone\.png/, () => new Response("gone", { status: 404 }));
+    on("GET", /files\.slack\.com\/a\.png/, () => new Response(new Uint8Array([1, 2, 3])));
+    on("POST", /conversations\.replies/, () => ({ ok: true, messages: [] }));
+    on("PUT", /\/inputs$/, () => new Response(null, { status: 204 }));
+    await prepare("abc123");
+    const put = sent("PUT", /\/inputs$/)[0]?.body as {
+      files: { name: string }[];
+      images: number[];
+      hashes: string[];
+    };
+    expect(put.files.map((f) => f.name)).toEqual(["a.png"]);
+    expect(put.images).toEqual([0]);
+    expect(put.hashes).toHaveLength(1);
+  });
+
   describe("the ticket thread's PNGs", () => {
     const png = (name: string, mimetype = "image/png") => ({
       name,

@@ -357,12 +357,21 @@ async function prepareRun(
     same_cause?: string | null;
   };
   const files: Inputs["files"] = [];
-  const add = (name: string, url: string) => files.push({ name, source: "slack", url }) - 1;
+  const images: number[] = [];
+  const hashes: string[] = [];
+  // Each is fetched once for its hash. One deleted from Slack since is left out, rather than
+  // failing every run of the ticket.
+  const add = async (name: string, url: string) => {
+    const body = await slackDownload(url).catch(() => null);
+    if (!body) return;
+    hashes.push(fileSha256(body));
+    images.push(files.push({ name, source: "slack", url }) - 1);
+  };
   // The ticket's own screenshots, then any from reports folded into it as duplicates.
   const also = (
     JSON.parse(ticket.also || "[]") as { files: { name: string; url: string }[] }[]
   ).flatMap((a) => a.files);
-  const images = [...(item.image_files ?? []), ...also].slice(0, 8).map((f) => add(f.name, f.url));
+  for (const f of [...(item.image_files ?? []), ...also].slice(0, 8)) await add(f.name, f.url);
 
   const thread: Job["thread"] = [];
   // A follow-up reads the whole thread: its text, and every member's PNG in it as an image. A fix
@@ -385,13 +394,10 @@ async function prepareRun(
       thread.push({ author, text: slackDecode(m.text ?? "") });
       for (const f of m.files ?? []) {
         if (m.bot_id || f.mimetype !== "image/png" || !f.url_private_download) continue;
-        images.push(add(slackDecode(f.name ?? "image.png"), f.url_private_download));
+        await add(slackDecode(f.name ?? "image.png"), f.url_private_download);
       }
     }
   }
-
-  const hashes: string[] = [];
-  for (const f of files) hashes.push(fileSha256(await slackDownload(f.url)));
 
   const branch =
     ticket.branch ??
@@ -680,6 +686,12 @@ export function fixResult(dir: string, b?: BaselineResult) {
     reasons: ["the gate didn't run"],
   };
   const patch = String(readPlain(join(dir, "change.patch")) ?? "");
+  // publish takes 30 reasons of up to 300 characters, so many refused files or one long path
+  // can't sink the whole result.
+  const n = gate.reasons.length;
+  const reasons = (
+    n > 30 ? [...gate.reasons.slice(0, 29), `and ${n - 29} more`] : gate.reasons
+  ).map((r) => r.slice(0, 300));
   const result = {
     patch,
     summary: collect(dir).summary.slice(0, 1500),
@@ -687,7 +699,7 @@ export function fixResult(dir: string, b?: BaselineResult) {
     agent_error: agent.error,
     agent_limit: agent.limit ?? null,
     gate_ok: gate.ok,
-    gate_reasons: gate.reasons,
+    gate_reasons: reasons,
     ...(b ?? { baselines: [], baselines_ok: true, baselines_reason: null }),
   };
   // The Worker takes up to 256 KB; a patch near that is far past the 64 KB gate anyway. A gate that
@@ -698,7 +710,7 @@ export function fixResult(dir: string, b?: BaselineResult) {
         ...result,
         patch: "",
         gate_ok: false,
-        gate_reasons: gate.ok ? ["the patch is too big"] : gate.reasons,
+        gate_reasons: gate.ok ? ["the patch is too big"] : reasons,
       };
 }
 
