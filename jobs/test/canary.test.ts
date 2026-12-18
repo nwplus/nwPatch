@@ -63,12 +63,14 @@ describe("the canary", () => {
     expect(e2eRuns("", "x")).toEqual([]);
   });
 
-  it("lists the names the sandbox's DNS turned away, without its own self-check", () => {
+  it("lists the names the sandbox's DNS turned away, without its own self-check or the search-domain copies", () => {
     const log = [
       "Dec 17 20:02:14 dnsmasq[417]: query[A] fastly.jsdelivr.net from 127.0.0.1",
       "Dec 17 20:02:14 dnsmasq[417]: config fastly.jsdelivr.net is NXDOMAIN",
       "Dec 17 20:02:14 dnsmasq[417]: config example.com is NXDOMAIN",
+      "Dec 17 20:02:14 dnsmasq[417]: config example.com.abc.ex.internal.cloudapp.net is NXDOMAIN",
       "Dec 17 20:02:14 dnsmasq[417]: config cmd-f.nwplus.io is NXDOMAIN",
+      "Dec 17 20:02:14 dnsmasq[417]: config cmd-f.nwplus.io.abc.ex.internal.cloudapp.net is NXDOMAIN",
       "Dec 17 20:02:14 dnsmasq[417]: config registry.npmjs.org is NODATA-IPv6",
       "Dec 17 20:02:15 dnsmasq[417]: config fastly.jsdelivr.net is NXDOMAIN",
     ].join("\n");
