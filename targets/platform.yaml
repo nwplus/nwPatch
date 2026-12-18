@@ -26,7 +26,7 @@ stack:
     password: seplus
     db: seplus
   setup: [cp -n .env.example .env, just migrate, just seed]
-  serve: pnpm turbo dev --filter=@nwplus/api --filter=@nwplus/auth --filter=@nwplus/mcp --filter=@nwplus/portal --filter=@nwplus/admin --filter=@nwplus/judging --filter=@nwplus/bio
+  serve: pnpm turbo dev --filter=@nwplus/api --filter=@nwplus/auth --filter=@nwplus/mcp --filter=@nwplus/portal --filter=@nwplus/admin --filter=@nwplus/judging --filter=@nwplus/bio --filter=@nwplus/www --filter=@nwplus/site-nwhacks-2027
   ready:
     api: http://localhost:4000/ready
     auth: http://localhost:4001
@@ -34,6 +34,8 @@ stack:
     admin: http://localhost:5174
     judging: http://localhost:5175
     bio: http://localhost:5177
+    www: http://localhost:5176
+    nwhacks-2027: http://localhost:5179   # the platform's yearly sites dev on 5179
   generated: [apps/api/openapi.json, packages/api-client/src/**, apps/portal/src/route-tree.gen.ts]
   e2e:
     image: "mcr.microsoft.com/playwright:v1.65.0-noble@sha256:9beb546099e11f52d62e505537914870e01a67e0e6b00ae41da4775324e73dbe"
