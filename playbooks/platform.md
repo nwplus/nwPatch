@@ -10,7 +10,7 @@ Something in the platform is broken: a page, a form, an endpoint, a layout at so
 
 ## 1. The stack
 
-The stack is already running with seeded fake data, with hot reload: {{STACK_URLS}}. www and the yearly sites aren't in it. Start one in the background with pnpm only if the report is about it.
+The stack is already running with seeded fake data, with hot reload: {{STACK_URLS}}.
 
 ## 2. Reproduce first
 
