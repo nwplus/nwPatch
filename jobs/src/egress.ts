@@ -10,16 +10,16 @@ const ALWAYS = [
   "objects.githubusercontent.com",
 ];
 
-// Every host the agent user may reach on a run on a lead's own plan.
+// Every host the agent user may reach on a run on a lead's own plan, subdomains included. The area's
+// own sites are "=host", that name alone: www's is the apex nwplus.io, and its subdomains include
+// prod's API.
 export function egressHosts(area: Area, workerUrl: string) {
-  const hosts = [
-    ...ALWAYS,
-    new URL(workerUrl).hostname,
-    new URL(area.urls.staging).hostname,
-    new URL(area.urls.prod).hostname,
-    ...area.egress,
-  ];
-  return [...new Set(hosts)].filter((h) => /^[a-z0-9.-]+$/.test(h));
+  const hosts = [...ALWAYS, new URL(workerUrl).hostname, ...area.egress];
+  const sites = [area.urls.staging, area.urls.prod]
+    .map((u) => new URL(u).hostname)
+    .filter((h) => !hosts.includes(h))
+    .map((h) => `=${h}`);
+  return [...new Set([...hosts, ...sites])].filter((h) => /^=?[a-z0-9.-]+$/.test(h));
 }
 
 // egress.ts <report dir>: one host a line, for scripts/agent-sandbox.sh.

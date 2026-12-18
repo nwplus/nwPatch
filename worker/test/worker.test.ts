@@ -161,6 +161,24 @@ describe("intake", () => {
     expect((await s.getMessage(`${QA}-101.000`))?.dispatched_at).toBeTruthy();
   }, 15_000);
 
+  it("drops Slack's retry after a timeout, and takes one after an error on our side", async () => {
+    const { deps, dispatched, settle } = makeDeps(store());
+    const app = createApp(deps);
+    const retry = async (ts: string, reason: string) => {
+      const req = await slackRequest(
+        "/slack/events",
+        event({ type: "message", channel: HOTFIX, ts, user: MEMBER, text: "the faq is cut off" }),
+      );
+      req.headers.set("x-slack-retry-num", "1");
+      req.headers.set("x-slack-retry-reason", reason);
+      expect((await app.fetch(req)).status).toBe(200);
+      await settle();
+    };
+    await retry("801.000", "http_timeout");
+    await retry("802.000", "http_error");
+    expect(dispatched).toEqual([{ type: "triage", payload: { message_id: `${HOTFIX}-802.000` } }]);
+  });
+
   it("stores QA thread replies and top-level hotfix posts, ignoring the rest", async () => {
     const s = store();
     await s.addQaThread({ channel: QA, ts: "100.000", target: T, registered_by: LEAD });
@@ -2631,6 +2649,18 @@ describe("fixes on a lead's own Claude plan", () => {
     await click(OWNER, "followup_subscription", `${t.id}|701.000`);
     await reply("703.000");
     expect(asks()).toHaveLength(2);
+  });
+
+  it("puts a plan run GitHub never started back on its button after 30 minutes", async () => {
+    const { s, t, deps, click, calls, dispatched } = await setup();
+    await click(OWNER, "fix_subscription");
+    const at = new Date(Date.now() - 31 * 60_000).toISOString();
+    await s.updateTicket(t.id, { dispatched_at: at });
+    await tick(deps);
+    expect((await s.getTicket(t.id))?.state).toBe("routed");
+    const back = calls.find((c) => String(c.args.text).includes("GitHub never started that run"));
+    expect(JSON.stringify(back?.args.blocks)).toContain("fix_subscription");
+    expect(dispatched.map((x) => x.type)).toEqual(["fix"]);
   });
 
   it("starts nothing on a plan press while the bot is paused", async () => {

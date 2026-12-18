@@ -1012,10 +1012,17 @@ export async function tick(d: Deps, now = new Date()) {
   }
   for (const target of d.targets.filter((t) => t.phase !== "frozen")) {
     const open = await d.store.listTickets({ target: target.id, open: true });
-    // Dispatched but never started (GitHub dropped it): send it again.
+    // Dispatched but never started (GitHub dropped it): send it again. A plan run only starts from
+    // a press, so it goes back to its button instead.
     for (const t of open) {
       if (t.state === "queued" && t.dispatched_at && t.dispatched_at < ago(30 * 60_000)) {
-        await d.store.updateTicket(t.id, { dispatched_at: null });
+        if (t.auth !== "subscription") {
+          await d.store.updateTicket(t.id, { dispatched_at: null });
+          continue;
+        }
+        await d.store.updateTicket(t.id, { state: "routed", dispatched_at: null });
+        const text = "GitHub never started that run, so this waits for another press.";
+        await note(d, t, text, planBlocks(text, t.id, "fix"));
       }
     }
     await drainQueue(d, target);
@@ -1078,8 +1085,9 @@ export function createApp(d: Deps) {
       event?: { type: string };
     };
     if (p.type === "url_verification") return c.json({ challenge: p.challenge });
-    // We ack fast, so a retry means a duplicate; the first delivery already ran.
-    if (c.req.header("x-slack-retry-num")) return c.body(null, 200);
+    // We ack fast, so a retry after a timeout is a duplicate of a delivery that still ran. Any other
+    // retry (an error on our side) is the only copy that gets in.
+    if (c.req.header("x-slack-retry-reason") === "http_timeout") return c.body(null, 200);
     const e = p.event;
     if (e?.type === "message") d.defer(onMessage(d, e as MessageEvent, p.team_id));
     if (e?.type === "reaction_added") d.defer(onReaction(d, e as ReactionEvent));

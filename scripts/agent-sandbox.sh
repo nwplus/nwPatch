@@ -16,8 +16,10 @@ uid="$(id -u "$user")"
 
 # dnsmasq answers the user's DNS, and puts the IPs of every listed host (and its subdomains) into
 # an ipset as it answers, so hosts whose IPs rotate stay reachable. Everything else is NXDOMAIN.
+# A host listed as "=name" is that name alone, with the addresses it has now.
 conf="$(mktemp)"
 upstream="$(awk '/^nameserver/ { print $2; exit }' /etc/resolv.conf)"
+sudo ipset create hotfix-agent hash:ip family inet -exist
 {
   echo "listen-address=127.0.0.2"
   echo "port=53"
@@ -30,11 +32,20 @@ upstream="$(awk '/^nameserver/ { print $2; exit }' /etc/resolv.conf)"
   if [[ -n "${DNS_LOG:-}" ]]; then printf 'log-queries\nlog-facility=%s\n' "$DNS_LOG"; fi
   while read -r host; do
     [[ -z "$host" ]] && continue
+    if [[ "$host" == =* ]]; then
+      # Local only, so its subdomains get no answer, unless a listed host is more specific.
+      host="${host#=}"
+      echo "local=/$host/"
+      for ip in $(getent ahostsv4 "$host" | awk '{ print $1 }' | sort -u); do
+        echo "host-record=$host,$ip"
+        sudo ipset add hotfix-agent "$ip" -exist >/dev/null
+      done
+      continue
+    fi
     echo "server=/$host/$upstream"
     echo "ipset=/$host/hotfix-agent"
   done < "$hosts"
 } > "$conf"
-sudo ipset create hotfix-agent hash:ip family inet -exist
 sudo dnsmasq --conf-file="$conf" --pid-file=/tmp/hotfix-dnsmasq.pid >/dev/null 2>"$conf.err" || { cat "$conf.err" >&2; exit 1; }
 
 # Its DNS goes to dnsmasq, whatever resolver it asks. Inserted so rules already on the runner
