@@ -98,10 +98,13 @@ export function e2eRuns(log: string, label: string): Run[] {
   });
 }
 
-// What the sandbox's DNS turned away, less its own self-check (scripts/agent-sandbox.sh).
+// What the sandbox's DNS turned away, less its own self-check (scripts/agent-sandbox.sh). The runner
+// retries a name it couldn't find with its search domain on the end, so those copies go too.
 export function blockedHosts(log: string) {
   const names = [...log.matchAll(/ config (\S+) is NXDOMAIN$/gm)].map((m) => m[1] as string);
-  return [...new Set(names)].filter((n) => n !== "example.com").sort();
+  return [...new Set(names)]
+    .filter((n) => n !== "example.com" && !names.some((m) => n.startsWith(`${m}.`)))
+    .sort();
 }
 
 export type Facts = {
