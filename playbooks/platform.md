@@ -16,6 +16,8 @@ The stack is already running with seeded fake data, with hot reload: {{STACK_URL
 
 Use the browser at {{VIEWPORT}} and get to the state the report describes. Take before shots at each of {{VIEWPORTS}} and compare them with the reporter's images: {{IMAGES}}. Save them as `{{REPORT_DIR}}/shots/before-<W>x<H>.png`.
 
+Pages behind a sign-in take a magic link. Sign in through the app's sign-in page in the browser as a seeded user with the role the report needs (`e2e/helpers/env.ts` and the flows in `e2e/flows/` show which emails). The stack writes every mail it sends as a JSON file in `e2e/.tmp/outbox/`, the way `e2e/helpers/outbox.ts` reads them. The folder is gitignored, so list it with node. Open the link from the newest mail to that email. A link lasts 15 minutes.
+
 If it doesn't reproduce on `main`, change nothing. Say in the summary that the fix is already on `main` and goes out with the next promote. Trying {{SITE_URL}} once is fine.
 
 ## 3. Rules for a small fix

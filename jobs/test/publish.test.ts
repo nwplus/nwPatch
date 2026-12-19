@@ -73,6 +73,7 @@ describe("templateBody", () => {
     summary: "Centred the title. $& stays as typed.",
     ticket: { id: "k3f9qz" },
     size: "| Area | Files | + | − |",
+    shots: 2,
   };
 
   it("fills Size, What and Evidence under each heading's comment, with the preview off", () => {
@@ -103,6 +104,19 @@ describe("templateBody", () => {
     expect(templateBody(null, { ...o, baselines: ["e2e/baselines/a.png"] })).toContain(
       "1 e2e baseline re-recorded in the Playwright image and checked with a second run: `e2e/baselines/a.png`.",
     );
+  });
+
+  it("only points at the Slack thread when shots were posted", () => {
+    const body = (shots: number, baselines: string[]) =>
+      templateBody(null, { ...o, shots, baselines });
+    expect(body(2, [])).toContain(
+      "`k3f9qz`. Before and after shots are in the ticket's Slack thread.\n",
+    );
+    expect(body(0, ["e2e/baselines/a.png"])).toContain(
+      "`k3f9qz`. No before and after shots were posted, so the changed e2e frames under Files changed are the before and after.\n",
+    );
+    expect(body(0, [])).toContain("`k3f9qz`. No before and after shots were posted.\n");
+    expect(body(0, [])).not.toContain("Slack");
   });
 
   // Extra stars around it would come back as **Preview** once one pair went.
