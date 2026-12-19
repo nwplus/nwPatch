@@ -594,8 +594,8 @@ export async function sendShots(dir: string, job: Job) {
     if (res.ok)
       files.push({ id: ((await res.json()) as { file_id: string }).file_id, title: f.title });
   }
-  if (!files.length) return;
-  await fetch(`${url}/grant/upload/complete`, {
+  if (!files.length) return 0;
+  const res = await fetch(`${url}/grant/upload/complete`, {
     method: "POST",
     headers: { ...grantAuth(), "content-type": "application/json" },
     body: JSON.stringify({
@@ -603,6 +603,7 @@ export async function sendShots(dir: string, job: Job) {
       comment: `Before / After at ${main?.size ?? "the report's size"}`,
     }),
   });
+  return res.ok ? files.length : 0;
 }
 
 type BaselineResult = {
@@ -675,7 +676,7 @@ export async function sendBaselines(
 }
 
 // The hand-off to publish goes through the Worker (never a job output, which shows in public logs).
-export function fixResult(dir: string, b?: BaselineResult) {
+export function fixResult(dir: string, b?: BaselineResult, shots = 0) {
   const agent = plainJson<{
     ok: boolean;
     error: string | null;
@@ -700,6 +701,7 @@ export function fixResult(dir: string, b?: BaselineResult) {
     agent_limit: agent.limit ?? null,
     gate_ok: gate.ok,
     gate_reasons: reasons,
+    shots,
     ...(b ?? { baselines: [], baselines_ok: true, baselines_reason: null }),
   };
   // The Worker takes up to 256 KB; a patch near that is far past the 64 KB gate anyway. A gate that
@@ -843,14 +845,15 @@ if (import.meta.main) {
         process.exit(1);
       }
     } else if (cmd === "send") {
-      await sendShots(dir, job).catch(() => null);
+      // So the PR only says the shots are in the thread when some got there.
+      const shots = await sendShots(dir, job).catch(() => 0);
       const baselines = await sendBaselines(dir, target.stack, e2eFolder()).catch(() =>
         noBaselines("the e2e run didn't finish"),
       );
       const res = await fetch(`${need("WORKER_URL")}/grant/result`, {
         method: "PUT",
         headers: { ...grantAuth(), "content-type": "application/json" },
-        body: JSON.stringify(fixResult(dir, baselines)),
+        body: JSON.stringify(fixResult(dir, baselines, shots)),
       });
       if (!res.ok) throw new Error(`result ${res.status}`);
     } else {

@@ -26,7 +26,8 @@ stack:
     password: seplus
     db: seplus
   setup: [cp -n .env.example .env, just migrate, just seed]
-  serve: pnpm turbo dev --filter=@nwplus/api --filter=@nwplus/auth --filter=@nwplus/mcp --filter=@nwplus/portal --filter=@nwplus/admin --filter=@nwplus/judging --filter=@nwplus/bio --filter=@nwplus/www --filter=@nwplus/site-nwhacks-2027
+  # Mail goes to e2e/.tmp/outbox (gitignored) too, so the agent can sign in with a magic link.
+  serve: MAIL_OUTBOX_DIR="$PWD/e2e/.tmp/outbox" pnpm turbo dev --filter=@nwplus/api --filter=@nwplus/auth --filter=@nwplus/mcp --filter=@nwplus/portal --filter=@nwplus/admin --filter=@nwplus/judging --filter=@nwplus/bio --filter=@nwplus/www --filter=@nwplus/site-nwhacks-2027
   ready:
     api: http://localhost:4000/ready
     auth: http://localhost:4001

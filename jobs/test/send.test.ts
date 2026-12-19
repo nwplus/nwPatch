@@ -54,6 +54,7 @@ it("skips a FIFO or a symlink in the report folder instead of reading it", () =>
     agent_limit: null,
     gate_ok: false,
     gate_reasons: ["the gate didn't run"],
+    shots: 0,
     baselines: [],
     baselines_ok: true,
     baselines_reason: null,
@@ -123,7 +124,7 @@ it("uploads the plain shots and no Design shot, never a file a link or job.json 
   });
   // A job.json from before frames went still names one.
   const job = { ticket: { viewport: "393x852" }, frame: { path: runner, width: 393, label: "x" } };
-  await sendShots(dir, job as never);
+  expect(await sendShots(dir, job as never)).toBe(1);
   expect(sent).toEqual(["after"]);
   expect(comment).toBe("Before / After at 393x852");
   // A shots folder that's a link lists nothing.

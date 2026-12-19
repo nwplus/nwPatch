@@ -52,6 +52,7 @@ export const resultSchema = z.object({
     .optional(),
   gate_ok: z.boolean(),
   gate_reasons: z.array(z.string().max(300)).max(30),
+  shots: z.number().int().min(0).max(2).default(0),
   baselines: z
     .array(z.object({ path: z.string().max(300), sha256: z.string().regex(/^[0-9a-f]{64}$/) }))
     .max(BASELINE_MAX_FILES)
@@ -96,9 +97,18 @@ export function previewOff(body: string) {
 // A heading it lacks goes at the end, so with no template it's the four sections, Preview last.
 export function templateBody(
   template: string | null,
-  o: { summary: string; ticket: Pick<Ticket, "id">; size: string; baselines: string[] },
+  o: {
+    summary: string;
+    ticket: Pick<Ticket, "id">;
+    size: string;
+    baselines: string[];
+    shots: number;
+  },
 ) {
   const n = o.baselines.length;
+  const shots = o.shots
+    ? "Before and after shots are in the ticket's Slack thread."
+    : `No before and after shots were posted${n ? ", so the changed e2e frames under Files changed are the before and after" : ""}.`;
   // A bold Preview in the agent's text could pass for the real line, so it goes plain, however
   // many stars wrap it. Again until nothing changes, so taking some out never leaves a pair.
   let summary = prText(o.summary);
@@ -109,7 +119,7 @@ export function templateBody(
   } while (summary !== last);
   const sections = {
     Size: o.size,
-    What: `\`\`\`text\n${summary}\n\`\`\`\n\nFrom ticket \`${o.ticket.id}\`. Before and after shots are in the ticket's Slack thread.`,
+    What: `\`\`\`text\n${summary}\n\`\`\`\n\nFrom ticket \`${o.ticket.id}\`. ${shots}`,
     Evidence: n
       ? `${n} e2e baseline${n === 1 ? "" : "s"} re-recorded in the Playwright image and checked with a second run: ${o.baselines.map((p) => `\`${p}\``).join(", ")}.`
       : "No e2e baselines changed.",
@@ -438,6 +448,7 @@ async function publishRun(ticketId: string, checkout: string) {
           ticket: t,
           size: sizeTable(git("diff", "--numstat", "-M", `origin/${inputs.base}...HEAD`)),
           baselines,
+          shots: result.shots,
         }),
       },
     });
