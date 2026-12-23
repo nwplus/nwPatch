@@ -65,7 +65,6 @@ export type Ticket = {
   pr_opened_at: string | null;
   cost_usd: number;
   error: string | null;
-  digested_at: string | null;
   also: string;
   inputs: string | null;
   run_id: string | null;

@@ -1,5 +1,12 @@
 import type { Target } from "@nwplus/hotfix-targets";
-import { fixesOff, isLead, targetForChannel } from "@nwplus/hotfix-targets/helpers";
+import {
+  devChannel,
+  fixesOff,
+  isLead,
+  reporterThread,
+  takesReports,
+  targetForChannel,
+} from "@nwplus/hotfix-targets/helpers";
 import {
   canMove,
   isState,
@@ -13,7 +20,6 @@ import {
 import { Hono } from "hono";
 import { type Blobs, baselineKey } from "./blobs.ts";
 import { canaryRoutes } from "./canary.ts";
-import { daily } from "./digest.ts";
 import { type Dispatch, INSTALLATION_TOKEN } from "./github.ts";
 import { grantRoutes, type OidcConfig, type ProxyConfig } from "./grants.ts";
 import { isMember, type Slack, safeEqual, verifyGithub, verifySlack } from "./slack.ts";
@@ -122,6 +128,8 @@ const filesJson = (files: SlackFile[] = []) =>
   );
 
 const targetOf = (d: Deps, t: Pick<Ticket, "target">) => d.targets.find((x) => x.id === t.target);
+const areaOf = (target: Target | undefined, t: Pick<Ticket, "area">) =>
+  target?.areas.find((a) => a.id === t.area) ?? target?.areas[0];
 
 // The channel's own target, or the only live one when a QA thread sits in a general channel.
 function pickTarget(d: Deps, channel: string) {
@@ -132,6 +140,22 @@ function pickTarget(d: Deps, channel: string) {
 }
 
 const notInChannel = (e: unknown) => /not_in_channel|channel_not_found/.test(String(e));
+
+// Eyes as soon as it's read, so nobody thinks they're ignored. Nothing waits on it or stops if it fails.
+const eyes = (d: Deps, channel: string, timestamp: string) =>
+  d.defer(d.slack.call("reactions.add", { channel, timestamp, name: "eyes" }).catch(() => {}));
+
+const permalink = (d: Deps, channel: string, ts: string) =>
+  d.slack.call<{ permalink?: string }>("chat.getPermalink", { channel, message_ts: ts }).then(
+    (r) => r.permalink ?? null,
+    () => null,
+  );
+
+// The message a ticket came from, as its id has it: channel-ts.
+function sourceOf(t: Ticket) {
+  const i = t.message_id.indexOf("-");
+  return { channel: t.message_id.slice(0, i), ts: t.message_id.slice(i + 1) };
+}
 
 async function intake(
   d: Deps,
@@ -155,11 +179,7 @@ async function intake(
     source,
     ticket,
   });
-  // Eyes as soon as it's read, so nobody thinks they're ignored. Triage goes ahead if it fails.
-  if (fresh)
-    d.defer(
-      d.slack.call("reactions.add", { channel, timestamp: m.ts, name: "eyes" }).catch(() => {}),
-    );
+  if (fresh) eyes(d, channel, m.ts);
   // A failed dispatch leaves dispatched_at empty, and the cron sends it again. So does a hold: a
   // screenshot right after its text waits for that triage, so it joins the ticket instead of
   // making another. Other people's replies never wait.
@@ -172,7 +192,13 @@ async function intake(
 }
 
 // A line in a ticket's thread, numbered when the thread holds several tickets.
-async function note(d: Deps, t: Ticket, text: string, blocks?: unknown[]) {
+async function note(
+  d: Deps,
+  t: Ticket,
+  text: string,
+  blocks?: unknown[],
+  extra: Record<string, unknown> = {},
+) {
   if (!t.channel || !t.thread_ts) return;
   const n = ticketNumber(await d.store.ticketsInThread(t.channel, t.thread_ts), t.id);
   const line = numbered(n, text, blocks);
@@ -180,7 +206,40 @@ async function note(d: Deps, t: Ticket, text: string, blocks?: unknown[]) {
     channel: t.channel,
     thread_ts: t.thread_ts,
     ...pingOwner(line.text, line.blocks, d.planOwner),
+    ...extra,
   });
+}
+
+// Everyone who reported this in a public channel (a duplicate's reporter too) hears how it's going in
+// the thread of their own post. The card, its buttons and the talk about the fix stay with the devs.
+async function tellReporters(d: Deps, t: Ticket, text: string) {
+  const target = targetOf(d, t);
+  if (!target) return;
+  const also = JSON.parse(t.also || "[]") as { message_id: string }[];
+  const threads = new Map<string, { channel: string; thread_ts: string }>();
+  for (const id of [t.message_id, ...also.map((a) => a.message_id)]) {
+    const m = await d.store.getMessage(id);
+    const thread_ts = m && reporterThread(target, m);
+    if (thread_ts) threads.set(`${m.channel}-${thread_ts}`, { channel: m.channel, thread_ts });
+  }
+  // A post can make several tickets, so each line says which one it's about.
+  const what = t.summary.length > 80 ? `${t.summary.slice(0, 79).trimEnd()}…` : t.summary;
+  for (const thread of threads.values())
+    await d.slack
+      .call("chat.postMessage", { ...thread, text: `"${slackText(what)}": ${text}` })
+      .catch((e: unknown) => console.error("reporter:", e instanceof Error ? e.message : "error"));
+}
+
+// The report's own reactions follow every ticket it made: a hammer while a fix is up for one (its PR
+// stays up through a follow-up), a check once they're all done.
+async function syncReactions(d: Deps, t: Ticket) {
+  const all = await d.store.listTickets({ message_id: t.message_id });
+  const { channel, ts } = sourceOf(t);
+  const react = (method: "add" | "remove", name: string) =>
+    d.slack.call(`reactions.${method}`, { channel, timestamp: ts, name }).catch(() => {});
+  const up = all.some((x) => x.state === "pr_open" || (x.state === "running" && x.pr_number));
+  await react(up ? "add" : "remove", "hammer_and_wrench");
+  if (all.every((x) => !OPEN_STATES.includes(x.state))) await react("add", "white_check_mark");
 }
 
 const button = (text: string, action_id: string, value: string) => ({
@@ -299,18 +358,9 @@ const PLAN_STOPS = ["usage limit", "plan token refused"];
 // A done ticket's post keeps its summary and source link, loses its buttons, and says how it ended.
 async function settlePost(d: Deps, t: Ticket, outcome: string) {
   if (!t.channel || !t.post_ts) return;
-  const i = t.message_id.indexOf("-");
-  const [channel, ts] = [t.message_id.slice(0, i), t.message_id.slice(i + 1)];
+  const { channel, ts } = sourceOf(t);
   // A post in its source's own thread never had a link to it.
-  const link =
-    t.channel === channel && t.thread_ts === ts
-      ? null
-      : await d.slack
-          .call<{ permalink?: string }>("chat.getPermalink", { channel, message_ts: ts })
-          .then(
-            (r) => r.permalink ?? null,
-            () => null,
-          );
+  const link = t.channel === channel && t.thread_ts === ts ? null : await permalink(d, channel, ts);
   // Like the post itself, so the preview card stays (and no attachments, which would replace it).
   const n = ticketNumber(await d.store.ticketsInThread(t.channel, t.thread_ts ?? ""), t.id);
   await d.slack.call("chat.update", {
@@ -334,6 +384,16 @@ export async function afterChange(d: Deps, before: Ticket, after: Ticket, outcom
     await settlePost(d, after, outcome ?? (after.state === "live" ? "Live" : "Closed")).catch(
       () => null,
     );
+  if (done || before.state === "pr_open" || after.state === "pr_open")
+    await syncReactions(d, after);
+  if (after.state === "claimed")
+    await tellReporters(d, after, `<@${after.claimed_by}> is working on this one.`);
+  if (after.state === "live")
+    await tellReporters(d, after, `fixed and live on ${areaOf(target, after)?.urls.prod}.`);
+  if (after.state === "closed") {
+    const how = outcome ?? "Closed";
+    await tellReporters(d, after, `${how.charAt(0).toLowerCase()}${how.slice(1)}.`);
+  }
   if (after.state === "failed") {
     const why = slackText(after.error ?? "the job failed");
     const off = !target || fixesOff(target, after.area);
@@ -388,10 +448,55 @@ type MessageEvent = SlackMessage & {
   user_team?: string;
 };
 
+// A fix is out for it, so a reply about it can go to that fix.
+const hasFix = (target: Target, t: Ticket) =>
+  (t.state === "pr_open" || t.state === "running") && !fixesOff(target, t.area);
+
+// Several tickets in one thread and no word on which: asked there, and the reply waits for a pick.
+async function askWhich(d: Deps, e: MessageEvent, options: { t: Ticket; label: string }[]) {
+  const { user, ts, thread_ts, channel, text: reply, files } = e;
+  await d.store.setSetting(
+    `pick:${channel}:${ts}`,
+    JSON.stringify({ user, ts, thread_ts, channel, text: reply, files }),
+  );
+  const text = "Which one is this about?";
+  await d.slack.call("chat.postMessage", {
+    channel,
+    thread_ts,
+    text,
+    blocks: [
+      { type: "section", text: { type: "mrkdwn", text } },
+      {
+        type: "actions",
+        elements: options.map(({ t, label }) => button(label, "pick_ticket", `${t.id}:${ts}`)),
+      },
+    ],
+  });
+}
+
+// The reply a fix's follow-up is for. One made under the report instead of in the ticket's own thread
+// is linked there first, with the reply as the link's preview, so whoever has the fix sees it.
+async function onFixReply(d: Deps, e: MessageEvent, t: Ticket) {
+  if (e.channel !== t.channel) {
+    const link = await permalink(d, e.channel, e.ts);
+    const where = link ? `<${link}|under the report>` : "under the report";
+    await note(d, t, `<@${e.user}> replied ${where}.`, undefined, { unfurl_links: true });
+  }
+  const target = targetOf(d, t);
+  // No fix out yet: the run that makes one reads both threads.
+  if (!target || !hasFix(target, t)) return;
+  await d.store.setSetting(`followup_pending:${t.id}`, e.ts);
+  const why = await tryFollowup(d, t);
+  if (why === "paused")
+    await note(d, t, "The bot is paused, so this follow-up waits for `/hotfix resume`.");
+  if (why === "budget")
+    await note(d, t, "Today's budget is used up, so this follow-up waits until tomorrow.");
+  if (why === "plan") await askForPlan(d, t);
+}
+
 async function onTicketThread(d: Deps, e: MessageEvent, tickets: Ticket[]) {
   const user = e.user as string;
-  const t = tickets[0] as Ticket;
-  const target = targetOf(d, t);
+  const target = targetOf(d, tickets[0] as Ticket);
   if (!target) return;
   const lead = isLead(target, user);
   const live = tickets.filter((x) => OPEN_STATES.includes(x.state));
@@ -400,56 +505,47 @@ async function onTicketThread(d: Deps, e: MessageEvent, tickets: Ticket[]) {
     const n = Number(/^\s*#?(\d{1,2})(?!\d)/.exec(e.text ?? "")?.[1]);
     const picked = tickets[n - 1];
     if (picked && OPEN_STATES.includes(picked.state)) return onTicketThread(d, e, [picked]);
-    const source = await d.store.getMessage(t.message_id);
+    const source = await d.store.getMessage((tickets[0] as Ticket).message_id);
     if (!lead && user !== source?.user && !live.some((x) => x.claimed_by === user)) return;
-    await d.store.setSetting(
-      `pick:${e.channel}:${e.ts}`,
-      JSON.stringify({
-        user,
-        ts: e.ts,
-        thread_ts: e.thread_ts,
-        channel: e.channel,
-        text: e.text,
-        files: e.files,
-      }),
+    return askWhich(
+      d,
+      e,
+      live.map((t) => ({ t, label: `${tickets.indexOf(t) + 1}. ${t.summary.slice(0, 60)}` })),
     );
-    const text = "Which one is this about?";
-    const buttons = tickets.flatMap((x, i) =>
-      OPEN_STATES.includes(x.state)
-        ? [button(`${i + 1}. ${x.summary.slice(0, 60)}`, "pick_ticket", `${x.id}:${e.ts}`)]
-        : [],
-    );
-    await d.slack.call("chat.postMessage", {
-      channel: e.channel,
-      thread_ts: e.thread_ts,
-      text,
-      blocks: [
-        { type: "section", text: { type: "mrkdwn", text } },
-        { type: "actions", elements: buttons },
-      ],
-    });
-    return;
   }
 
   // With fixes off there's no follow-up; an answer to a question still goes back through triage.
-  const open = tickets.find(
-    (x) => (x.state === "pr_open" || x.state === "running") && !fixesOff(target, x.area),
-  );
+  const open = tickets.find((x) => hasFix(target, x));
   if (open) {
     const source = await d.store.getMessage(open.message_id);
     if (!lead && user !== source?.user && user !== open.claimed_by) return;
-    await d.store.setSetting(`followup_pending:${open.id}`, e.ts);
-    const why = await tryFollowup(d, open);
-    if (why === "paused")
-      await note(d, open, "The bot is paused, so this follow-up waits for `/hotfix resume`.");
-    if (why === "budget")
-      await note(d, open, "Today's budget is used up, so this follow-up waits until tomorrow.");
-    if (why === "plan") await askForPlan(d, open);
-    return;
+    return onFixReply(d, e, open);
   }
   // An answer to the bot's question goes back through triage, tied to the ticket it answers.
   const waiting = tickets.find((x) => x.state === "needs_info");
   if (waiting) await intake(d, e.channel, e, waiting.target, "channel", user, waiting.id);
+}
+
+// A reply under a report in a public channel. Once a fix is out, one from its reporter, whoever claimed
+// it or a lead goes to that fix. False for any other, which gets triaged like a new report.
+async function onReportReply(d: Deps, e: MessageEvent, target: Target, thread: string) {
+  const user = e.user as string;
+  const theirs = (await d.store.ticketsReportedIn(e.channel, thread)).filter(
+    (t) =>
+      OPEN_STATES.includes(t.state) &&
+      (user === t.reporter || user === t.claimed_by || isLead(target, user)),
+  );
+  if (!theirs.some((t) => hasFix(target, t))) return false;
+  eyes(d, e.channel, e.ts);
+  // No numbers here: the cards that carry them are in the dev channel.
+  if (theirs.length > 1)
+    await askWhich(
+      d,
+      e,
+      theirs.map((t) => ({ t, label: t.summary.slice(0, 70) })),
+    );
+  else await onFixReply(d, e, theirs[0] as Ticket);
+  return true;
 }
 
 async function onMessage(d: Deps, e: MessageEvent, team?: string) {
@@ -475,8 +571,10 @@ async function onMessage(d: Deps, e: MessageEvent, team?: string) {
     // QA-thread reply. That leaves out the bot's own posts.
     if (!target || !(await d.store.getMessage(`${e.channel}-${thread}`))) return;
   }
-  if (target && (await isMember(d.slack, e.user)))
-    await intake(d, e.channel, e, target.id, "channel", e.user);
+  // Talk in the dev channel isn't a report, unless it's the only channel.
+  if (!target || !takesReports(target, e.channel) || !(await isMember(d.slack, e.user))) return;
+  if (thread && (await onReportReply(d, e, target, thread))) return;
+  await intake(d, e.channel, e, target.id, "channel", e.user);
 }
 
 type ReactionEvent = {
@@ -503,7 +601,7 @@ async function onReaction(d: Deps, e: ReactionEvent) {
     await d.slack.call("chat.postMessage", {
       channel: e.item.channel,
       thread_ts: e.item.ts,
-      text: `<@${e.user}> this message has ${candidates.length} tickets, so the bot didn't change any. React on the ticket post you mean in the hotfix channel instead.`,
+      text: `<@${e.user}> this message has ${candidates.length} tickets, so the bot didn't change any. React on the ticket post you mean in <#${devChannel(target)}> instead.`,
     });
     return;
   }
@@ -581,7 +679,7 @@ async function onShortcut(d: Deps, p: Interaction, reply: (text: string) => Prom
     const target = qa ? d.targets.find((t) => t.id === qa.target) : pickTarget(d, channel);
     if (!target)
       return reply(
-        "I couldn't tell which site this is about. Post it in the hotfix channel instead.",
+        "I couldn't tell which site this is about. Post it in that site's report channel instead.",
       );
     const fresh = await intake(
       d,
@@ -702,14 +800,18 @@ async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promis
   if (!OPEN_STATES.includes(t.state)) return reply(alreadyDone(t));
   const user = p.user.id;
   if (action.action_id === "pick_ticket") {
-    // Same channel as the ticket: the reply was made in its thread.
-    const key = `pick:${t.channel}:${ts}`;
+    // Kept under the channel it was asked in, which is this button's.
+    const key = `pick:${p.channel.id}:${ts}`;
     const raw = await d.store.getSetting(key);
     if (!raw) return reply("That reply already went to a ticket.");
     const saved = JSON.parse(raw) as MessageEvent;
     if (user !== saved.user && !isLead(target, user))
       return reply("Only the person who wrote it or a lead can pick.");
     await d.store.deleteSetting(key);
+    if (saved.channel !== t.channel) {
+      await onFixReply(d, saved, t);
+      return reply("Sent.");
+    }
     const thread = await d.store.ticketsInThread(t.channel ?? "", t.thread_ts ?? "");
     await onTicketThread(d, saved, [t]);
     return reply(`Sent to ${thread.findIndex((x) => x.id === t.id) + 1}.`);
@@ -776,7 +878,7 @@ async function command(d: Deps, text: string, user: string, channel: string) {
   const words = text.trim().toLowerCase().split(/\s+/);
   if (words[0] === "status") return status(d, targets);
   if (words[0] === "pause" || words[0] === "resume") {
-    if (!own) return "Run this in a target's hotfix channel.";
+    if (!own) return "Run this in one of the site's channels.";
     if (!isLead(own, user)) return "Only leads can pause the bot.";
     await d.store.setSetting(`paused:${own.id}`, words[0] === "pause" ? "1" : "0");
     if (words[0] === "pause")
@@ -827,8 +929,7 @@ async function githubHook(d: Deps, event: string, p: Record<string, unknown>) {
 }
 
 // Every 5 minutes: fail jobs past their time limit, resend lost dispatches, drain the queue and
-// waiting follow-ups, and start the watcher while a fix is out. Once a day at 17:00 UTC (9am in
-// Vancouver): the digest.
+// waiting follow-ups, and start the watcher while a fix is out.
 export async function tick(d: Deps, now = new Date()) {
   const ago = (ms: number) => new Date(now.getTime() - ms).toISOString();
   // A Slack error (no usergroups:read until the app is reinstalled) keeps the last saved copy, and
@@ -861,17 +962,12 @@ export async function tick(d: Deps, now = new Date()) {
     await d.slack
       .call("reactions.add", { channel: m.channel, timestamp: m.ts, name: "warning" })
       .catch(() => {});
-    const channel = targetOf(d, m)?.slack.channels[0];
-    if (!channel) continue;
-    const link = await d.slack
-      .call<{ permalink?: string }>("chat.getPermalink", { channel: m.channel, message_ts: m.ts })
-      .then(
-        (r) => r.permalink,
-        () => null,
-      );
+    const target = targetOf(d, m);
+    if (!target) continue;
+    const link = await permalink(d, m.channel, m.ts);
     const where = link ? `<${link}|this report>` : `a report in <#${m.channel}>`;
     const text = `Triage failed on ${where}. Can a lead take a look?`;
-    await d.slack.call("chat.postMessage", { channel, text }).catch(() => {});
+    await d.slack.call("chat.postMessage", { channel: devChannel(target), text }).catch(() => {});
   }
   for (const target of d.targets.filter((t) => t.phase !== "frozen")) {
     const open = await d.store.listTickets({ target: target.id, open: true });
@@ -899,11 +995,6 @@ export async function tick(d: Deps, now = new Date()) {
   const week = now.getTime() / 1000 - 7 * 86_400;
   for (const key of await d.store.settingKeys("pick:"))
     if (Number(key.split(":")[2]) < week) await d.store.deleteSetting(key);
-  const day = now.toISOString().slice(0, 10);
-  if (now.getUTCHours() === 17 && (await d.store.getSetting("daily_at")) !== day) {
-    await d.store.setSetting("daily_at", day);
-    await daily(d, now);
-  }
 }
 
 // What a job holding the API secret may read and write. Never gh_token, the JWKS or pause state.
@@ -1058,6 +1149,16 @@ export function createApp(d: Deps) {
     const outcome = typeof b.outcome === "string" ? b.outcome.slice(0, 200) : undefined;
     if (after) d.defer(afterChange(d, t, after, outcome));
     return c.json(after);
+  });
+  // The watcher saw the fix on staging. It says so in the ticket's thread, and the reporters hear it
+  // from here, like every other step.
+  api.post("/tickets/:id/staged", async (c) => {
+    const t = await d.store.getTicket(c.req.param("id"));
+    if (!t) return c.notFound();
+    await d.store.setSetting(`staged:${t.id}`, JSON.stringify({ at: new Date().toISOString() }));
+    const url = areaOf(targetOf(d, t), t)?.urls.staging;
+    d.defer(tellReporters(d, t, `fixed on staging, ${url}. It goes live with the next release.`));
+    return c.body(null, 204);
   });
   api.get("/tickets/:id/result", async (c) => {
     const r = await d.store.getResult(c.req.param("id"));

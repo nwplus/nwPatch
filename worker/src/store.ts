@@ -57,7 +57,6 @@ export const TICKET_FIELDS = [
   "pr_url",
   "pr_opened_at",
   "error",
-  "digested_at",
   "also",
   "dispatched_at",
 ] as const satisfies (keyof Ticket)[];
@@ -66,6 +65,8 @@ export type TicketPatch = Partial<Pick<Ticket, (typeof TICKET_FIELDS)[number]>>;
 export type NewTicket = Pick<Ticket, "message_id" | "target" | "kind" | "state" | "summary"> &
   TicketPatch & { ticket_key?: string | null };
 
+// A ticket with who reported it.
+export type ReportedTicket = Ticket & { reporter: string };
 export type TicketQuery = { target?: string; open?: boolean; message_id?: string };
 export type NewMessage = Omit<Message, "triaged_at" | "dispatched_at" | "resent" | "created_at">;
 
@@ -87,6 +88,7 @@ export interface Store {
   updateTicket(id: string, patch: TicketPatch): Promise<Ticket | null>;
   listTickets(q: TicketQuery): Promise<Ticket[]>;
   ticketsInThread(channel: string, threadTs: string): Promise<Ticket[]>;
+  ticketsReportedIn(channel: string, threadTs: string): Promise<ReportedTicket[]>;
   ticketsForItem(channel: string, ts: string): Promise<Ticket[]>;
   ticketByPr(target: string, pr: number): Promise<Ticket | null>;
   staleRunning(before: string): Promise<Ticket[]>;
@@ -341,6 +343,18 @@ export class D1Store implements Store {
         .prepare("select * from tickets where channel = ? and thread_ts = ? order by rowid")
         .bind(channel, threadTs)
         .all<Ticket>()
+    ).results;
+  }
+
+  // Made from a post or from a reply under it, wherever their cards are.
+  async ticketsReportedIn(channel: string, threadTs: string) {
+    return (
+      await this.db
+        .prepare(
+          "select t.*, m.user as reporter from messages m join tickets t on t.message_id = m.id where m.id = ? or (m.channel = ? and m.thread_ts = ?) order by t.rowid",
+        )
+        .bind(`${channel}-${threadTs}`, channel, threadTs)
+        .all<ReportedTicket>()
     ).results;
   }
 

@@ -3,7 +3,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import shipped from "../gen/targets.gen.json";
 import { createApp, drainQueue, tick, withGroupLeads } from "../src/app.ts";
 import { BASELINE_TTL_S, baselineKey } from "../src/blobs.ts";
-import { daily, digestText } from "../src/digest.ts";
 import { GRANT_MS, sha256 } from "../src/grants.ts";
 import worker from "../src/index.ts";
 import { slackClient, verifySlack } from "../src/slack.ts";
@@ -871,6 +870,194 @@ describe("controls", () => {
   });
 });
 
+describe("a public channel and a dev channel", () => {
+  // Reports go in PUBLIC, and every ticket's card is in HOTFIX, the first one listed.
+  const PUBLIC = "C0PUBLIC01";
+  const split = { ...target, slack: { ...target.slack, channels: [HOTFIX, PUBLIC] } };
+
+  async function setup() {
+    const s = store();
+    const made = makeDeps(s);
+    made.deps.targets = [split];
+    const replies: string[] = [];
+    made.deps.fetcher = async (_u, init) => {
+      replies.push(JSON.parse(String(init?.body)).text);
+      return new Response("ok");
+    };
+    const app = createApp(made.deps);
+    const post = async (channel: string, ts: string, user: string, thread_ts?: string) => {
+      const e = { type: "message", channel, ts, thread_ts, user, text: "2 things look off" };
+      await app.fetch(await slackRequest("/slack/events", event(e)));
+      await made.settle();
+    };
+    // Triaged from a post in the public channel, with its card in the dev one.
+    const ticket = (state: Ticket["state"], card: string, over: Partial<Ticket> = {}) =>
+      newTicket(s, {
+        ...base,
+        summary: "faq title cut off",
+        message_id: `${PUBLIC}-100.000`,
+        state,
+        channel: HOTFIX,
+        thread_ts: card,
+        post_ts: card,
+        ...over,
+      });
+    const patch = async (t: Ticket, body: object) => {
+      await app.fetch(api(`/tickets/${t.id}`, { method: "PATCH", body: JSON.stringify(body) }));
+      await made.settle();
+    };
+    const posts = (channel: string) =>
+      made.calls
+        .filter((c) => c.method === "chat.postMessage" && c.args.channel === channel)
+        .map((c) => c.args);
+    const reactions = (ts: string) =>
+      made.calls
+        .filter((c) => c.method.startsWith("reactions.") && c.args.timestamp === ts)
+        .map((c) => `${c.method === "reactions.add" ? "+" : "-"}${c.args.name}`);
+    await post(PUBLIC, "100.000", MEMBER);
+    made.dispatched.length = 0;
+    return { s, app, post, ticket, patch, posts, reactions, replies, ...made };
+  }
+
+  it("takes reports in the public channel, and leaves talk in the dev channel alone", async () => {
+    const { post, dispatched, calls, reactions } = await setup();
+    await post(PUBLIC, "110.000", DESIGNER);
+    expect(dispatched).toEqual([{ type: "triage", payload: { message_id: `${PUBLIC}-110.000` } }]);
+    expect(reactions("110.000")).toEqual(["+eyes"]);
+    calls.length = 0;
+    await post(HOTFIX, "120.000", LEAD);
+    await post(HOTFIX, "121.000", LEAD, "120.000");
+    expect(dispatched).toHaveLength(1);
+    expect(calls).toEqual([]);
+  });
+
+  it("tells the reporter how it's going in their own thread, from claimed to live", async () => {
+    const { app, ticket, patch, posts, settle } = await setup();
+    const t = await ticket("routed", "200.000");
+    await patch(t, { state: "claimed", claimed_by: LEAD });
+    await patch(t, { state: "queued" });
+    await patch(t, { state: "running" });
+    await patch(t, { state: "pr_open", pr_number: 5 });
+    await patch(t, { state: "merged" });
+    await app.fetch(api(`/tickets/${t.id}/staged`, { method: "POST" }));
+    await settle();
+    await patch(t, { state: "live" });
+    expect(posts(PUBLIC).map((p) => p.text)).toEqual([
+      `"faq title cut off": <@${LEAD}> is working on this one.`,
+      '"faq title cut off": fixed on staging, https://dev.api-site.example. It goes live with the next release.',
+      '"faq title cut off": fixed and live on https://api-site.example.',
+    ]);
+    expect(posts(PUBLIC).every((p) => p.thread_ts === "100.000")).toBe(true);
+    expect((await app.fetch(api("/tickets/nope/staged", { method: "POST" }))).status).toBe(404);
+  });
+
+  it("says how it was closed, escaped and cut to one line's worth", async () => {
+    const { ticket, patch, posts } = await setup();
+    const t = await ticket("routed", "200.000", { summary: `<!here> ${"x".repeat(200)}` });
+    await patch(t, { state: "closed", outcome: `Closed as not a bug by <@${LEAD}>` });
+    expect(posts(PUBLIC).map((p) => p.text)).toEqual([
+      `"&lt;!here&gt; ${"x".repeat(71)}…": closed as not a bug by <@${LEAD}>.`,
+    ]);
+  });
+
+  it("tells a duplicate's reporter too, once per thread, and nobody in a QA thread or elsewhere", async () => {
+    const { s, post, ticket, patch, posts, calls } = await setup();
+    await post(PUBLIC, "300.000", DESIGNER);
+    await post(PUBLIC, "301.000", MEMBER, "300.000");
+    await message(s, `${QA}-50.000`, MEMBER);
+    const also = [`${PUBLIC}-300.000`, `${PUBLIC}-301.000`, `${QA}-50.000`].map((message_id) => ({
+      message_id,
+      files: [],
+    }));
+    const t = await ticket("routed", "200.000", { also: JSON.stringify(also) });
+    calls.length = 0;
+    await patch(t, { state: "closed" });
+    expect(posts(PUBLIC).map((p) => p.thread_ts)).toEqual(["100.000", "300.000"]);
+    expect(posts(QA)).toEqual([]);
+  });
+
+  it("keeps a hammer on the report while a PR is up, and a check once every ticket is done", async () => {
+    const { ticket, patch, reactions } = await setup();
+    const one = await ticket("routed", "200.000");
+    const two = await ticket("routed", "201.000");
+    const last = () => reactions("100.000").at(-1);
+    await patch(one, { state: "queued" });
+    await patch(one, { state: "running" });
+    await patch(one, { state: "pr_open", pr_number: 5 });
+    expect(last()).toBe("+hammer_and_wrench");
+    // A follow-up runs with the PR still up.
+    await patch(one, { state: "running" });
+    expect(last()).toBe("+hammer_and_wrench");
+    await patch(one, { state: "pr_open" });
+    await patch(one, { state: "closed" });
+    expect(last()).toBe("-hammer_and_wrench");
+    await patch(two, { state: "closed" });
+    expect(last()).toBe("+white_check_mark");
+  });
+
+  it("sends the reporter's reply to the fix, with a link in the fix's thread", async () => {
+    const { post, ticket, posts, reactions, dispatched } = await setup();
+    const t = await ticket("pr_open", "200.000", { pr_number: 5 });
+    await post(PUBLIC, "130.000", MEMBER, "100.000");
+    expect(dispatched).toEqual([
+      { type: "followup", payload: { ticket_id: t.id, ts: "130.000", target: T } },
+    ]);
+    expect(reactions("130.000")).toEqual(["+eyes"]);
+    expect(posts(HOTFIX)).toEqual([
+      expect.objectContaining({
+        thread_ts: "200.000",
+        text: `<@${MEMBER}> replied <https://slack.test/archives/${PUBLIC}/p130000|under the report>.`,
+        // So the reply itself shows as a preview.
+        unfurl_links: true,
+      }),
+    ]);
+  });
+
+  it("triages anyone else's reply, and the reporter's while no fix is out", async () => {
+    const { post, ticket, posts, dispatched } = await setup();
+    await ticket("pr_open", "200.000", { pr_number: 5 });
+    await post(PUBLIC, "130.000", DESIGNER, "100.000");
+    expect(dispatched).toEqual([{ type: "triage", payload: { message_id: `${PUBLIC}-130.000` } }]);
+    expect(posts(HOTFIX)).toEqual([]);
+    const waiting = await setup();
+    await waiting.s.markTriaged(`${PUBLIC}-100.000`);
+    await env.DB.prepare("update tickets set state = 'routed'").run();
+    await waiting.post(PUBLIC, "131.000", MEMBER, "100.000");
+    expect(waiting.dispatched).toEqual([
+      { type: "triage", payload: { message_id: `${PUBLIC}-131.000` } },
+    ]);
+  });
+
+  it("asks which one a reply is about when the post made several, and takes the pick to it", async () => {
+    const { app, post, ticket, posts, replies, dispatched, settle } = await setup();
+    await ticket("routed", "200.000", { summary: "first" });
+    const two = await ticket("pr_open", "201.000", { summary: "second", pr_number: 5 });
+    // "2 things look off" isn't a pick here: the numbers are only on the cards in the dev channel.
+    await post(PUBLIC, "130.000", MEMBER, "100.000");
+    expect(dispatched).toEqual([]);
+    const ask = posts(PUBLIC).at(-1);
+    expect(ask).toMatchObject({ thread_ts: "100.000", text: "Which one is this about?" });
+    const blocks = ask?.blocks as { elements?: { text: { text: string }; value: string }[] }[];
+    const buttons = blocks[1]?.elements ?? [];
+    expect(buttons.map((b) => b.text.text)).toEqual(["first", "second"]);
+    const p = {
+      type: "block_actions",
+      user: { id: MEMBER },
+      channel: { id: PUBLIC },
+      message: { ts: "1" },
+      response_url: "https://hooks.slack.test/r",
+      actions: [{ action_id: "pick_ticket", value: buttons[1]?.value }],
+    };
+    await app.fetch(await slackRequest("/slack/interactions", interaction(p)));
+    await settle();
+    expect(dispatched).toEqual([
+      { type: "followup", payload: { ticket_id: two.id, ts: "130.000", target: T } },
+    ]);
+    expect(posts(HOTFIX).map((x) => x.thread_ts)).toEqual(["201.000"]);
+    expect(replies).toEqual(["Sent."]);
+  });
+});
+
 describe("done tickets", () => {
   async function setup() {
     const s = store();
@@ -1239,19 +1426,8 @@ describe("fixes off (risk never)", () => {
     expect(dispatched).toEqual([{ type: "triage", payload: { message_id: `${HOTFIX}-921.000` } }]);
   });
 
-  it("promises no fix in the digest or the status line", async () => {
-    const { s, app } = await setup("routed");
-    const op = await newTicket(s, {
-      ...base,
-      kind: "opinion",
-      message_id: "m",
-      state: "routed",
-      summary: "sticky navbar",
-    });
-    expect(digestText(noFixes, [op], true)?.text).not.toContain("Fix it anyway");
-    expect(digestText(target, [op], true)?.text).toContain("Fix it anyway");
-    // No key in the Worker: Fix it anyway can't run, so the digest doesn't promise it.
-    expect(digestText(target, [op], false)?.text).not.toContain("Fix it anyway");
+  it("says fixes are off in the status line", async () => {
+    const { app } = await setup("routed");
     const res = await app.fetch(
       await slackRequest(
         "/slack/commands",
@@ -1418,96 +1594,6 @@ describe("queue and cron", () => {
     expect((await s.getTicket(followup))?.error).toBe("the job ran past its time limit");
     expect(await state(fix)).toBe("failed");
     expect(await state(slow)).toBe("running");
-  });
-
-  it("posts the digest once a day, escaped", async () => {
-    const s = store();
-    await newTicket(s, {
-      ...base,
-      kind: "opinion",
-      message_id: "m",
-      state: "routed",
-      summary: "<!here> sticky navbar",
-      section: "navbar",
-    });
-    const two = {
-      ...target,
-      // A second listed channel is only for intake: nothing posts there.
-      slack: { ...target.slack, channels: [HOTFIX, QA] },
-    };
-    const { deps, calls } = makeDeps(s);
-    deps.targets = [two];
-    const at = new Date("2026-12-01T17:02:00Z");
-    await tick(deps, at);
-    await tick(deps, at);
-    const posts = calls
-      .filter((c) => c.method === "chat.postMessage")
-      .map((c) => String(c.args.text));
-    expect(posts.filter((p) => p.includes("digest"))).toHaveLength(1);
-    expect(posts.find((p) => p.includes("digest"))).toContain("&lt;!here&gt; sticky navbar");
-    expect(calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args.channel)).toEqual(
-      [HOTFIX],
-    );
-    expect(digestText(target, [], true)).toBeNull();
-  });
-
-  it("lists routed design tickets with the opinions, and marks both digested", async () => {
-    const s = store();
-    const routed = (kind: string, summary: string) =>
-      newTicket(s, { ...base, kind, message_id: summary, state: "routed", summary });
-    const op = await routed("opinion", "sticky navbar");
-    const design = await routed("design", "lights behind the shelf");
-    const digest = digestText(target, [op, design], true);
-    expect(digest?.text).toContain("Design calls for leads");
-    expect(digest?.text).toContain("lights behind the shelf");
-    expect(digest?.digested).toEqual([op.id, design.id]);
-  });
-
-  it("lists every open ticket, the routed ones waiting for a press too, and a design call once", async () => {
-    const s = store();
-    const bug = await newTicket(s, { ...base, message_id: "a", state: "routed", summary: "typo" });
-    const op = await newTicket(s, {
-      ...base,
-      kind: "opinion",
-      message_id: "b",
-      state: "routed",
-      summary: "sticky navbar",
-    });
-    const text = digestText(target, [bug, op], true)?.text ?? "";
-    expect(text).toContain(`\`${bug.id}\` routed`);
-    expect(text.split("sticky navbar")).toHaveLength(2);
-  });
-});
-
-describe("a digest that can't post", () => {
-  const at = new Date("2026-12-01T17:02:00Z");
-  const posted = (calls: { method: string; args: Record<string, unknown> }[]) =>
-    calls
-      .filter((c) => c.method === "chat.postMessage")
-      .map((c) => ({ channel: c.args.channel, text: String(c.args.text) }));
-
-  it("keeps going when a post fails: the next target's digest still goes out, and the failed one retries", async () => {
-    const s = store();
-    const other = { ...target, id: "other", slack: { channels: ["C0OTHER001"], leads: [LEAD] } };
-    const mk = (tg: string, m: string) =>
-      newTicket(s, { ...base, target: tg, kind: "opinion", message_id: m, state: "routed" });
-    const first = await mk(T, "m1");
-    await mk("other", "m2");
-    const { deps, calls } = makeDeps(s);
-    deps.targets = [target, other];
-    const err = vi.spyOn(console, "error").mockImplementation(() => {});
-    const call = deps.slack.call;
-    deps.slack = {
-      call: async (method, args) => {
-        if (method === "chat.postMessage" && args.channel === HOTFIX) throw new Error("slack down");
-        return call(method, args);
-      },
-    };
-    await daily(deps, at);
-    expect(posted(calls).map((p) => p.channel)).toEqual(["C0OTHER001"]);
-    expect((await s.getTicket(first.id))?.digested_at).toBeNull();
-    expect(err).toHaveBeenCalled();
-    err.mockRestore();
   });
 });
 

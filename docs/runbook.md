@@ -2,7 +2,7 @@
 
 ## Pause and resume
 
-`/hotfix pause` in the hotfix channel (leads only). Triage keeps running and tickets still get posted, but no fix job starts until `/hotfix resume`. Fix it anyway still works while paused, but the plan buttons don't: they say the bot is paused, so press them again after resuming. To stop everything, disable the `ticket` workflow in the repo's Actions tab.
+`/hotfix pause` in one of the site's channels (leads only). Triage keeps running and tickets still get posted, but no fix job starts until `/hotfix resume`. Fix it anyway still works while paused, but the plan buttons don't: they say the bot is paused, so press them again after resuming. To stop everything, disable the `ticket` workflow in the repo's Actions tab.
 
 ## Rotate keys
 
@@ -49,7 +49,7 @@ A baseline the Worker refused (not a PNG, a path outside `e2e/baselines/`, over 
 
 ## The canary
 
-The canary workflow runs the fix job's steps on the platform's `main` with no ticket and no agent: the agent user and its egress list, install, the stack, the checks and the e2e flows twice. It runs on Monday mornings, and from Actions (canary, Run workflow) after the platform adds an outside host or changes its stack. When something breaks, it posts in the platform's channel with the failed step, check or flow by name, any screenshot that changed with no change to the code, and every host the sandbox blocked. A run started by hand posts even when nothing broke. A blocked host that a flow needs goes in the area's `egress` list, and a changed screenshot is usually one of those hosts. Its token job mints the read token with the jobs App and leaves it in the Worker, and the canary job takes it once with its OIDC token, so the job that runs platform code holds no secrets.
+The canary workflow runs the fix job's steps on the platform's `main` with no ticket and no agent: the agent user and its egress list, install, the stack, the checks and the e2e flows twice. It runs on Monday mornings, and from Actions (canary, Run workflow) after the platform adds an outside host or changes its stack. When something breaks, it posts in the platform's dev channel with the failed step, check or flow by name, any screenshot that changed with no change to the code, and every host the sandbox blocked. A run started by hand posts even when nothing broke. A blocked host that a flow needs goes in the area's `egress` list, and a changed screenshot is usually one of those hosts. Its token job mints the read token with the jobs App and leaves it in the Worker, and the canary job takes it once with its OIDC token, so the job that runs platform code holds no secrets.
 
 ## Launch day
 
@@ -57,11 +57,11 @@ Nothing to do on the bot's side. The platform's target is on `promote`: fixes al
 
 ## End of season
 
-Set `phase: frozen` and redeploy the Worker. Reports get one reply saying the site is archived, and no jobs run. Remove the hotfix channel from the target if the next season reuses it.
+Set `phase: frozen` and redeploy the Worker. Reports get one reply saying the site is archived, and no jobs run. Remove its channels from the target if the next season reuses them.
 
 ## The Worker's cron
 
-One trigger, every 5 minutes: it fails jobs past their time limit (and revokes their grants), resends triage dispatches that failed, starts queued fixes (3 at a time per target, 10 open branches at most, none while paused or past budget unless forced) and waiting follow-ups, reads each lead group once a week, and at 17:00 UTC posts the digest and the plan token reminders. The free plan allows 5 triggers per account; this uses one.
+One trigger, every 5 minutes: it fails jobs past their time limit (and revokes their grants), resends triage dispatches that failed, starts queued fixes (3 at a time per target, 10 open branches at most, none while paused or past budget unless forced) and waiting follow-ups, and reads each lead group once a week. The free plan allows 5 triggers per account; this uses one.
 
 ## When something looks stuck
 

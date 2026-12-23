@@ -9,7 +9,7 @@ A new repo is a new file in `targets/`, not new code. Copy `targets/platform.yam
 - `runner`: `actions-public` is the only one built.
 - `private`: `true` for a private repo. Its code is checked out with a one-hour read token from the jobs App, and every step that runs its code prints fixed lines only (passed or failed, counts). Nothing from the repo reaches the public log or an artifact.
 - `phase`: `promote` (PRs always go into staging, and the bot never promotes: the thread says "on staging" once the deploy workflow succeeds for a commit that has the fix, and "live" once `branches.prod` contains the merge commit) or `frozen` (archived; the bot replies and does nothing). There's no sync PR anymore.
-- `slack.channels`: the hotfix channel first, where tickets go. Any later ones are extra intake channels, for example a dedicated QA channel. Everything posted in a listed channel goes to the model, replies under ordinary posts included, so list only dedicated QA or hotfix channels, never a general organisers channel. A channel can belong to one target only. A QA thread in any other channel is registered at runtime with the Track QA thread shortcut.
+- `slack.channels`: the devs' channel first, where every ticket's card goes, then the channels people report in (setup step 6 has what each one gets). With just one, it does both. Everything posted in a report channel goes to the model, replies under ordinary posts included, so list only channels made for reports, never a general organisers channel. A channel can belong to one target only. A QA thread in any other channel is registered at runtime with the Track QA thread shortcut.
 - `slack.leads`: member ids who can claim, close, pause and press Fix it anyway. Include the directors.
 - `slack.lead_group`: a Slack user group's handle, like `dev` for @dev. Everyone in it leads too, on top of `leads`. The Worker reads the group once a week, since it only really changes once a year. It needs the app's `usergroups:read` scope.
 - `budgets`: `per_job_usd` caps one agent run, `per_day_usd` stops new jobs for the day (triage keeps running, fixes wait for Fix it anyway).
@@ -29,7 +29,7 @@ Each `areas` entry is a path scope with its own rules. A monorepo has one per ap
 
 ## Then
 
-1. Add the target's hotfix channel to the Slack app (invite the bot) and its leads.
+1. Invite the bot to the target's channels.
 2. Install the jobs App on the repo if it's a new one. The repo needs a PR template with the `- [ ] **Preview**` line, a deploy workflow, and a stack the target file can describe.
 3. Commit the file and deploy the Worker (`pnpm --filter @nwplus/hotfix-worker run deploy`), since it bundles the targets when it deploys.
 4. Post the season's QA thread and run Track QA thread on it.

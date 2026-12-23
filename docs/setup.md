@@ -69,15 +69,19 @@ pnpm exec wrangler secret put SLACK_SIGNING_SECRET
 pnpm exec wrangler secret put SLACK_BOT_TOKEN
 ```
 
-5. Invite the bot to the hotfix channel and to every channel a QA thread will live in (`/invite @nwpatch`). The shortcuts tell people to do this if they forget.
+5. Invite the bot to the dev channel, the report channels and every channel a QA thread will live in (`/invite @nwpatch`). The shortcuts tell people to do this if they forget.
 
 ## 6. Fill in the target file
 
-In `targets/platform.yaml`: the hotfix channel's id and the leads' member ids (`slack.channels`, `slack.leads`; include the directors), and the content owner (`content.owner`) for an area that has `content`.
+In `targets/platform.yaml`: the channels' ids and the leads' member ids (`slack.channels`, `slack.leads`; include the directors), and the content owner (`content.owner`) for an area that has `content`.
 
 Tickets only: an area on `risk: never` offers and starts no fixes at all. Its posts have Not a bug and nothing that starts a fix, those presses get "Fixes are off for this site right now.", and no fix or follow-up job runs for it, whatever the ticket's state. Claims, closes and triage work as usual. With every area on `never`, the Worker needs no `ANTHROPIC_API_KEY` and the repo no jobs App key: the key is only for the fix agent's calls, and only prepare, publish, the watcher, its cleanup job and the canary's token job use the App. Triage still needs the repo's own `ANTHROPIC_API_KEY` (the triage key, step 7), and the Worker still needs the Worker App to start it. The platform's areas are on `ask`, so this only matters for a new target.
 
-The first channel in `slack.channels` is the hotfix channel, where tickets go. Any later ones are extra intake channels, for example a dedicated QA channel. Everything posted in a listed channel goes to the model, replies under ordinary posts included, so list only dedicated QA or hotfix channels, never a general organisers channel.
+The first channel in `slack.channels` is the devs': every ticket gets one card there with its buttons, and everything about its fix goes in that card's thread, along with the canary's reports and any triage that failed. The rest are where people report. Each post there gets eyes, the bot's question if it needs one, a hammer while a fix is up and a check once it's done, and a line in its own thread when someone claims it, when it's on staging, when it's live and when it's closed. A reply there from the reporter, a lead or whoever claimed it goes to the fix once there is one.
+
+Posts in the dev channel aren't reports, so people can talk there. To report from there, use the Send to nwPatch shortcut on the message. A target can also list just one channel, which then does both.
+
+Everything posted in a report channel goes to the model, replies under ordinary posts included, so list only channels made for reports, never a general organisers channel.
 
 Commit it, then redeploy the Worker so it has the new values (it bundles the targets when it deploys):
 

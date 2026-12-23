@@ -194,11 +194,10 @@ export async function threadPost(
   return post(t.channel, t.thread_ts, line.text, line.blocks, extra);
 }
 
-export async function react(channel: string, ts: string, name: string, on = true) {
+export async function react(channel: string, ts: string, name: string) {
   try {
-    await slack(on ? "reactions.add" : "reactions.remove", { channel, timestamp: ts, name });
+    await slack("reactions.add", { channel, timestamp: ts, name });
   } catch (e) {
-    // Already there (or already gone) is fine.
-    if (!/already_reacted|no_reaction/.test(String(e))) throw e;
+    if (!/already_reacted/.test(String(e))) throw e;
   }
 }

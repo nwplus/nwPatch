@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Area, Target } from "@nwplus/hotfix-targets";
+import { devChannel, reporterThread } from "@nwplus/hotfix-targets/helpers";
 import { getTarget } from "@nwplus/hotfix-targets/load";
 import { claudeUrl, slackText, ticketBlocks } from "@nwplus/hotfix-targets/shared";
 import { api, post, react, readJson, slack, type Ticket, threadPost } from "./lib.ts";
@@ -122,8 +123,8 @@ export async function report(dir: string) {
     );
 
   const state = await api<State>(`/state/${target.id}`);
-  const hotfix = target.slack.channels[0] as string;
-  const topLevelHere = !r.thread_ts && r.channel === hotfix;
+  const dev = devChannel(target);
+  const topLevelHere = !r.thread_ts && r.channel === dev;
   const reportable = t.items.filter((it) => it.kind !== "duplicate" && it.kind !== "not_site");
   const plans = await plansOn();
   const link = (
@@ -156,6 +157,14 @@ export async function report(dir: string) {
         ? ` with ${images.length === 1 ? "a screenshot" : `${images.length} screenshots`}`
         : "";
       await threadPost(dupe, `Reported again${shots}: <${link}|message>.`);
+      // Merged ones can wait weeks for a release, and people keep reporting them.
+      const theirs = reporterThread(target, r);
+      if (dupe.state === "merged" && theirs)
+        await post(
+          r.channel,
+          theirs,
+          "This one's fixed already. It goes live with the next release.",
+        );
       continue;
     }
     const area = target.areas.find((a) => a.id === it.area) ?? (target.areas[0] as Area);
@@ -202,22 +211,25 @@ export async function report(dir: string) {
         update === dupe
           ? { also: JSON.stringify([...alsoOf(dupe), { message_id: r.message_id, files: [] }]) }
           : {};
+      const next = { ...update, ...fields, state: start.state } as Ticket;
+      const thanks = "Thanks, that's enough to go on.";
+      // Asked in the dev channel, the card goes in that same thread. Asked anywhere else, it goes in
+      // the dev channel like any other ticket's, and the reporter only gets the thanks. Posted before
+      // the ticket moves on, so a run that dies in between leaves two cards rather than none.
+      const here = update.channel === dev;
+      const p = here
+        ? await threadPost(update, thanks, card(next, link), PREVIEW)
+        : await post(dev, null, slackText(next.summary), card(next, link), PREVIEW);
       const body = {
         ...fields,
         ...counted,
         ...(start.state === update.state ? {} : { state: start.state }),
+        // The card has the buttons, so it's the post that changes when the ticket closes.
+        ...(p ? { post_ts: p.ts } : {}),
+        ...(p && !here ? { channel: dev, thread_ts: p.ts } : {}),
       };
-      const ticket = await api<Ticket>(`/tickets/${update.id}`, { method: "PATCH", body });
-      if (update.channel && update.thread_ts) {
-        const p = await threadPost(
-          update,
-          "Thanks, that's enough to go on.",
-          card(ticket, link),
-          PREVIEW,
-        );
-        // This post has the buttons now, so it's the one that changes when the ticket closes.
-        if (p) await api(`/tickets/${update.id}`, { method: "PATCH", body: { post_ts: p.ts } });
-      }
+      await api(`/tickets/${update.id}`, { method: "PATCH", body });
+      if (!here) await threadPost(update, thanks);
       continue;
     }
 
@@ -250,17 +262,17 @@ export async function report(dir: string) {
       });
       continue;
     }
-    // From a top-level message here, every ticket lives in that message's thread. Anything else gets
-    // a post in the hotfix channel that links back, so the bot doesn't fill someone else's thread.
+    // From a top-level message in the dev channel, every ticket lives in that message's thread. Any
+    // other gets a post there that links back, so the bot doesn't fill someone else's thread.
     const fallback = prefix + slackText(ticket.summary);
     const posted = topLevelHere
       ? await post(r.channel, r.ts, fallback, card(ticket, null, numbered ? n : null), PREVIEW)
-      : await post(hotfix, null, fallback, card(ticket, link), PREVIEW);
+      : await post(dev, null, fallback, card(ticket, link), PREVIEW);
     await api(`/tickets/${ticket.id}`, {
       method: "PATCH",
       body: topLevelHere
         ? { channel: r.channel, thread_ts: r.ts, post_ts: posted.ts }
-        : { channel: hotfix, thread_ts: posted.ts, post_ts: posted.ts },
+        : { channel: dev, thread_ts: posted.ts, post_ts: posted.ts },
     });
   }
 

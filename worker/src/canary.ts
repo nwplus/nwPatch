@@ -1,3 +1,4 @@
+import { devChannel } from "@nwplus/hotfix-targets/helpers";
 import { slackText } from "@nwplus/hotfix-targets/shared";
 import type { Hono } from "hono";
 import type { Deps } from "./app.ts";
@@ -6,7 +7,7 @@ import { verifyOidc } from "./grants.ts";
 
 // canary.yml runs the fix job's steps on a target's base branch, with no ticket and no agent. Its
 // token job mints a read token with the jobs App and leaves it here, like prepare. Its canary job
-// holds no secrets: its OIDC token takes that token once, and what broke goes to the target's
+// holds no secrets: its OIDC token takes that token once, and what broke goes to the target's dev
 // channel from here, since the run's log is public.
 export function canaryRoutes(app: Hono, api: Hono, d: Deps) {
   const run = async (h: string | undefined) => {
@@ -39,15 +40,15 @@ export function canaryRoutes(app: Hono, api: Hono, d: Deps) {
     const claims = await run(c.req.header("authorization"));
     if (!claims) return c.text("unauthorized", 401);
     const b = await c.req.json<{ target?: string; text?: string }>();
-    const channel = d.targets.find((t) => t.id === b.target)?.slack.channels[0];
-    if (!channel) return c.notFound();
+    const target = d.targets.find((t) => t.id === b.target);
+    if (!target) return c.notFound();
     // Once per run attempt, for longer than the job can run.
     const once = `canary_report:${claims.run_id}:${claims.run_attempt ?? "1"}`;
     if (!(await d.store.lease(once, Date.now() + 3 * 3_600_000, Date.now())))
       return c.text("this run already posted", 429);
     const link = `https://github.com/${claims.repository}/actions/runs/${claims.run_id}`;
     await d.slack.call("chat.postMessage", {
-      channel,
+      channel: devChannel(target),
       text: `${slackText(String(b.text ?? "")).slice(0, 3000)}\n<${link}|The run>`,
       unfurl_links: false,
       unfurl_media: false,

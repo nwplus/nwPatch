@@ -25,17 +25,7 @@ import {
   mergeBase,
   touches,
 } from "./gate.ts";
-import {
-  api,
-  apiBytes,
-  apiText,
-  github,
-  need,
-  react,
-  slack,
-  type Ticket,
-  threadPost,
-} from "./lib.ts";
+import { api, apiBytes, apiText, github, need, slack, type Ticket, threadPost } from "./lib.ts";
 import { sizeTable } from "./pr-size.ts";
 import { plansOn } from "./report.ts";
 
@@ -267,11 +257,6 @@ const button = (text: string, action_id: string, value: string) => ({
   value,
 });
 
-export const splitMessageId = (id: string) => {
-  const i = id.indexOf("-");
-  return [id.slice(0, i), id.slice(i + 1)] as const;
-};
-
 // Runs on a fresh VM: applies the patch, gates it again with trusted code, then pushes. It never
 // runs the patched code, so its tokens never meet anything the agent touched. Anything unexpected
 // still leaves a fix where Retry reaches it, and a follow-up or redo back on its open PR.
@@ -461,8 +446,6 @@ async function publishRun(ticketId: string, checkout: string) {
       `${summary}\n<${pr.html_url}|Draft PR>${followup ? " (new commit)" : ""}.${reRecorded}`,
     );
   }
-  const [channel, ts] = splitMessageId(t.message_id);
-  if (channel && ts) await react(channel, ts, "hammer_and_wrench");
 }
 
 if (import.meta.main) {

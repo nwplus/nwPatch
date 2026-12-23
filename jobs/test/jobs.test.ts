@@ -267,19 +267,83 @@ describe("report", () => {
     expect(texts[0]).not.toContain("doesn't look like");
   });
 
-  it("updates the needs_info ticket an answer belongs to instead of opening another", async () => {
-    on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 0, per_day_usd: 40 }));
-    on("GET", /\/api\/tickets\/abc123$/, () => ticket({ state: "needs_info" }));
-    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
-    on("POST", /\/api\/messages\/.+\/triaged$/, () => new Response(null, { status: 204 }));
-    await report(dir([item()], { ticket: "abc123" }));
-    expect(sent("POST", /\/api\/tickets$/)).toEqual([]);
-    expect(sent("PATCH", /\/api\/tickets\/abc123$/)[0]?.body).toMatchObject({ state: "queued" });
-    // The answer's post carries the buttons, so it's the one redrawn when the ticket is done.
-    expect(sent("PATCH", /\/api\/tickets\/abc123$/)[1]?.body).toEqual({ post_ts: "999.000" });
+  describe("an answer to the bot's question", () => {
+    // asked: where the question went, which is the ticket's thread until it's answered.
+    async function answer(asked: { channel: string; thread_ts: string }) {
+      over.channels = ["C0HOTFIX", "C0PUBLIC"];
+      try {
+        on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 0, per_day_usd: 40 }));
+        on("GET", /\/api\/tickets\/abc123$/, () => ticket({ state: "needs_info", ...asked }));
+        on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+        on("POST", /\/api\/messages\/.+\/triaged$/, () => new Response(null, { status: 204 }));
+        await report(dir([item({ summary: "faq cut off" })], { ticket: "abc123" }));
+      } finally {
+        over.channels = null;
+      }
+      expect(sent("POST", /\/api\/tickets$/)).toEqual([]);
+      return {
+        posts: sent("POST", /chat\.postMessage/).map(slackArgs),
+        // One move, with the card's place in it, so nothing sees the ticket half moved.
+        patches: sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body),
+      };
+    }
+
+    it("puts the card in the dev channel and only thanks the reporter in theirs", async () => {
+      const { posts, patches } = await answer({ channel: "C0PUBLIC", thread_ts: "100.000" });
+      expect(posts.map((p) => [p.channel, p.thread_ts, p.text])).toEqual([
+        ["C0HOTFIX", undefined, "faq cut off"],
+        ["C0PUBLIC", "100.000", "Thanks, that's enough to go on."],
+      ]);
+      expect(posts[0]?.blocks).toContain("faq cut off");
+      expect(posts[1]?.blocks).toBeUndefined();
+      const home = { channel: "C0HOTFIX", thread_ts: "999.000", post_ts: "999.000" };
+      expect(patches).toEqual([expect.objectContaining({ state: "queued", ...home })]);
+    });
+
+    it("keeps the card in the same thread when it was asked in the dev channel", async () => {
+      const { posts, patches } = await answer({ channel: "C0HOTFIX", thread_ts: "200.000" });
+      expect(posts.map((p) => [p.channel, p.thread_ts])).toEqual([["C0HOTFIX", "200.000"]]);
+      expect(posts[0]?.text).toBe("Thanks, that's enough to go on.");
+      expect(posts[0]?.blocks).toContain("faq cut off");
+      expect(patches).toEqual([expect.objectContaining({ state: "queued", post_ts: "999.000" })]);
+      expect(patches[0]).not.toHaveProperty("thread_ts");
+    });
   });
 
-  it("posts a single report from a later listed channel to the hotfix channel, not its own thread", async () => {
+  it("tells someone reporting a bug that's merged already that it's fixed, in a public channel", async () => {
+    over.channels = ["C0HOTFIX", "C0PUBLIC"];
+    try {
+      let dupe = ticket({ id: "dup001", state: "merged" });
+      on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 0, per_day_usd: 40 }));
+      on("GET", /\/api\/tickets\/dup001$/, () => dupe);
+      on("PATCH", /\/api\/tickets\/dup001$/, () => dupe);
+      on("POST", /\/api\/messages\/.+\/triaged$/, () => new Response(null, { status: 204 }));
+      const again = [item({ kind: "duplicate", duplicate_of: "dup001" })];
+      const from = (channel: string) => ({
+        channel,
+        ts: "300.000",
+        thread_ts: null,
+        source: "channel",
+      });
+      const told = async (d: string) => {
+        calls = [];
+        await report(d);
+        return sent("POST", /chat\.postMessage/)
+          .map(slackArgs)
+          .filter((p) => String(p.text).includes("fixed already"))
+          .map((p) => [p.channel, p.thread_ts]);
+      };
+      expect(await told(dir(again, from("C0PUBLIC")))).toEqual([["C0PUBLIC", "300.000"]]);
+      // Not in someone else's channel, and not while it's still being worked on.
+      expect(await told(dir(again, from("C0QA")))).toEqual([]);
+      dupe = ticket({ id: "dup001", state: "routed" });
+      expect(await told(dir(again, from("C0PUBLIC")))).toEqual([]);
+    } finally {
+      over.channels = null;
+    }
+  });
+
+  it("posts a single report from a public channel to the dev channel, not its own thread", async () => {
     over.channels = ["C0HOTFIX", "C0QA"];
     try {
       on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 0, per_day_usd: 40 }));
@@ -298,7 +362,7 @@ describe("report", () => {
     }
   });
 
-  describe("a top-level message in the hotfix channel", () => {
+  describe("a top-level message in the dev channel", () => {
     const top = {
       channel: "C0HOTFIX",
       ts: "100.000",
@@ -351,7 +415,7 @@ describe("report", () => {
       }
     });
 
-    it("still posts tracked-thread reports top-level in the hotfix channel, with the link", async () => {
+    it("still posts tracked-thread reports top-level in the dev channel, with the link", async () => {
       over.channels = ["C0HOTFIX"];
       try {
         mocks();
@@ -691,6 +755,57 @@ describe("prepare", () => {
       expect(put.images).toEqual([0, 1]);
       expect(put.thread).toEqual([{ author: "member", text: "and this" }]);
       expect(put).not.toHaveProperty("frame");
+    });
+
+    it("reads the reporter's own thread too when they reported in a public channel, in order", async () => {
+      over.channels = ["C0HOTFIX", "C0PUBLIC"];
+      try {
+        const threads: Record<string, unknown[]> = {
+          "C0HOTFIX 200.000": [
+            { ts: "200.000", bot_id: "B0BOT", text: "the card" },
+            { ts: "230.000", user: "U0LEAD0001", text: "check the footer as well" },
+          ],
+          "C0PUBLIC 100.000": [
+            { ts: "100.000", user: "U1", text: "the report" },
+            { ts: "210.000", user: "U1", text: "it's on ipad too", files: [png("ipad.png")] },
+            { ts: "220.000", bot_id: "B0BOT", text: "someone is working on this one" },
+          ],
+        };
+        const both = async (t: ReturnType<typeof ticket>, followupTs?: string) => {
+          routes = [];
+          calls = [];
+          on("GET", /\/api\/messages\//, () => ({
+            channel: "C0PUBLIC",
+            ts: "100.000",
+            thread_ts: null,
+            user: "U1",
+            target: apiTarget.id,
+            source: "channel",
+            ticket: null,
+          }));
+          on("POST", /conversations\.replies/, (c) => ({
+            ok: true,
+            messages: threads[`${slackArgs(c).channel} ${slackArgs(c).ts}`],
+          }));
+          return (await run(t, followupTs)).thread;
+        };
+        const at = { message_id: "C0PUBLIC-100.000" };
+        const added = [
+          { author: "member", text: "it's on ipad too" },
+          { author: "lead", text: "check the footer as well" },
+        ];
+        expect(await both(ticket(at))).toEqual(added);
+        const put = sent("PUT", /\/inputs$/)[0]?.body as { files: { name: string }[] };
+        expect(put.files.map((f) => f.name)).toEqual(["a.png", "ipad.png"]);
+        // A follow-up reads the bot's side of the ticket's own thread as well.
+        const open = ticket({ ...at, state: "pr_open", branch: "hotfix/x-abc123", pr_number: 5 });
+        expect(await both(open, "210.000")).toEqual([
+          { author: "the bot", text: "the card" },
+          ...added,
+        ]);
+      } finally {
+        over.channels = null;
+      }
     });
 
     it("runs a fix on the report alone when its thread can't be read", async () => {
@@ -1848,7 +1963,7 @@ describe("watch", () => {
       base: { ref: "nwhacks2027_dev" },
     }));
     on("GET", /\/api\/settings\/conflict:abc123$/, () => new Response("none", { status: 404 }));
-    await watch("abc123", Date.now() + 3_600_000);
+    await watch("abc123");
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       "GET https://bot.test/api/tickets/abc123",
       "GET https://api.github.com/repos/nwplus/external-templates/pulls/9",
@@ -1957,8 +2072,8 @@ describe("watch", () => {
         prod === "502" ? new Response("Bad Gateway", { status: 502 }) : { status: prod },
       );
       on("GET", key, () => staged ?? new Response("none", { status: 404 }));
-      on("PUT", key, (c) => {
-        staged = c.body;
+      on("POST", /\/api\/tickets\/abc123\/staged$/, () => {
+        staged = { at: new Date().toISOString() };
         return new Response(null, { status: 204 });
       });
       on("DELETE", key, () => {
@@ -2050,7 +2165,7 @@ describe("watch", () => {
         base: { ref: "main" },
       };
       on("GET", /\/api\/settings\/conflict:abc123$/, () => new Response("none", { status: 404 }));
-      await watch("abc123", Date.now() + 3_600_000);
+      await watch("abc123");
       expect(said()).toEqual([]);
       expect(sent("GET", /api\.github\.com\/repos\/nwplus\/platform\/issues\/7\/comments/)).toEqual(
         [],

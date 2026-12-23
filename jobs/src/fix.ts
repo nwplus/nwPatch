@@ -16,7 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { Area, Stack, Target } from "@nwplus/hotfix-targets";
-import { baseBranch, gatePaths } from "@nwplus/hotfix-targets/helpers";
+import { baseBranch, gatePaths, reporterThread } from "@nwplus/hotfix-targets/helpers";
 import { getTarget } from "@nwplus/hotfix-targets/load";
 import {
   BASELINE_MAX_BYTES,
@@ -350,22 +350,32 @@ async function prepareRun(
   for (const f of [...(item.image_files ?? []), ...also].slice(0, 8)) await add(f.name, f.url);
 
   const thread: Job["thread"] = [];
-  // A follow-up reads the whole thread: its text, and every member's PNG in it as an image. A fix
-  // reads what people added under the ticket while it waited (a platform ticket waits for a press),
-  // so the report itself and the bot's posts stay out, and it still runs if the thread is gone.
-  if (mode !== "redo" && ticket.channel && ticket.thread_ts) {
-    const r = await slack<{ messages: ThreadMessage[] }>("conversations.replies", {
-      channel: ticket.channel,
-      ts: ticket.thread_ts,
-      limit: 200,
-    }).catch((e: unknown) => {
-      if (mode === "fix") return { messages: [] };
-      throw e;
-    });
+  // The ticket's own thread, and the reporter's when their report is in a public channel: what people
+  // added, with every member's PNG as an image, in the order they wrote it. A follow-up also gets the
+  // bot's side of the ticket's thread. A fix runs without either thread if it's gone.
+  if (mode !== "redo") {
+    const theirs = loaded && reporterThread(target, loaded);
+    const messages: ThreadMessage[] = [];
+    for (const { channel, ts, whole } of [
+      { channel: ticket.channel, ts: ticket.thread_ts, whole: mode === "followup" },
+      { channel: loaded?.channel, ts: theirs, whole: false },
+    ]) {
+      if (!channel || !ts) continue;
+      const r = await slack<{ messages: ThreadMessage[] }>("conversations.replies", {
+        channel,
+        ts,
+        limit: 200,
+      }).catch((e: unknown) => {
+        if (!whole) return { messages: [] };
+        throw e;
+      });
+      // The report itself is in the prompt already.
+      const added = (m: ThreadMessage) => !m.bot_id && `${channel}-${m.ts}` !== ticket.message_id;
+      messages.push(...(whole ? r.messages : r.messages.filter(added)));
+    }
+    messages.sort((a, b) => Number(a.ts) - Number(b.ts));
     const leads = await leadsOf(target);
-    for (const m of r.messages) {
-      if (mode === "fix" && (m.bot_id || `${ticket.channel}-${m.ts}` === ticket.message_id))
-        continue;
+    for (const m of messages) {
       const author = m.bot_id ? "the bot" : leads.includes(m.user ?? "") ? "lead" : "member";
       thread.push({ author, text: slackDecode(m.text ?? "") });
       for (const f of m.files ?? []) {
