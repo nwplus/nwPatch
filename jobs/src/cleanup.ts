@@ -20,7 +20,7 @@ export async function leftovers(targetId?: string) {
   for (const t of loadTargets().filter(
     (x) => x.phase !== "frozen" && (!targetId || x.id === targetId),
   )) {
-    for (const x of await api<Ticket[]>(`/tickets?target=${t.id}`))
+    for (const x of await api<Ticket[]>(`/tickets?target=${t.id}&since=${recent}`))
       if (x.branch && DONE.includes(x.state) && x.updated_at > recent) ids.push(x.id);
   }
   return ids;

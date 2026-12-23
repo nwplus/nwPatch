@@ -24,7 +24,6 @@ import {
   planButton,
   slackDecode,
 } from "@nwplus/hotfix-targets/shared";
-import { assertRunner } from "./adapters.ts";
 import { runAgent, transcriptPath } from "./agent.ts";
 import { clonePrivate, revokeToken } from "./checkout.ts";
 import {
@@ -243,7 +242,6 @@ async function prepareRun(
   const ticket = await api<Ticket>(`/tickets/${ticketId}`);
   if (!ticket) return null;
   const target = getTarget(ticket.target);
-  assertRunner(target);
   const area = target.areas.find((a) => a.id === ticket.area) ?? (target.areas[0] as Area);
   const mode = redo ? "redo" : followupTs ? "followup" : "fix";
   // Fixes are off here (risk never): nothing runs, whatever the force flag or press, and a ticket
@@ -261,7 +259,7 @@ async function prepareRun(
       ticket.auth === "subscription"
         ? await api<{ owner?: string }>(`/tickets/${ticket.id}/claim-press`, {
             method: "POST",
-            body: { run_id: need("GITHUB_RUN_ID"), kind: mode },
+            body: { jwt: await oidcToken(), kind: mode },
           }).catch(() => null)
         : null;
     if (!claimed?.owner) {
@@ -331,6 +329,7 @@ async function prepareRun(
   const item = JSON.parse(ticket.item || "{}") as {
     image_files?: { name: string; url: string }[];
     same_cause?: string | null;
+    answer?: string;
   };
   const files: Inputs["files"] = [];
   const images: number[] = [];
@@ -402,7 +401,12 @@ async function prepareRun(
     base: baseBranch(target),
     branch,
     repo: target.repo,
-    text: loaded?.text ?? ticket.summary,
+    text: [
+      loaded?.text ?? ticket.summary,
+      item.answer && `When the bot asked for more, they wrote:\n${item.answer}`,
+    ]
+      .filter(Boolean)
+      .join("\n\n"),
     thread,
     files,
     images,
@@ -542,7 +546,8 @@ export async function fetchInputs(ticketId: string, dir: string, checkout?: stri
       const { token } = (await res.json()) as { token: string };
       try {
         clonePrivate({
-          remote: `https://github.com/${inputs.repo}.git`,
+          // From the target file, not the inputs: those come from the Worker, by way of the API secret.
+          remote: `https://github.com/${getTarget(inputs.ticket.target).repo}.git`,
           ref: inputs.mode === "followup" ? inputs.branch : inputs.base,
           base: inputs.base,
           branch: inputs.mode === "redo" ? inputs.branch : undefined,

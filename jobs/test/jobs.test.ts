@@ -9,7 +9,7 @@ import { usageLimit } from "../src/agent.ts";
 import { gitAuthEnv } from "../src/checkout.ts";
 import { cleanup, leftovers } from "../src/cleanup.ts";
 import { baseBaselines, handOverReadToken, mergeForRedo, prepare } from "../src/fix.ts";
-import { leadsOf } from "../src/lib.ts";
+import { leadsOf, slack } from "../src/lib.ts";
 import { load } from "../src/load.ts";
 import { ask } from "../src/model.ts";
 import { addBaselines, identity, PREVIEW_OFF, publish, resetText } from "../src/publish.ts";
@@ -137,7 +137,7 @@ describe("report", () => {
     );
     writeFileSync(
       join(d, "items.json"),
-      JSON.stringify({ items, actions: [], status_question: false, cost: 0 }),
+      JSON.stringify({ items, actions: [], status_question: false }),
     );
     writeFileSync(join(d, "open.json"), "[]");
     return d;
@@ -269,14 +269,16 @@ describe("report", () => {
 
   describe("an answer to the bot's question", () => {
     // asked: where the question went, which is the ticket's thread until it's answered.
-    async function answer(asked: { channel: string; thread_ts: string }) {
+    async function answer(asked: Record<string, unknown>, says: object = {}, extra: object = {}) {
       over.channels = ["C0HOTFIX", "C0PUBLIC"];
       try {
         on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 0, per_day_usd: 40 }));
         on("GET", /\/api\/tickets\/abc123$/, () => ticket({ state: "needs_info", ...asked }));
-        on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+        on("GET", /\/api\/tickets\/dup001$/, () => ticket({ id: "dup001", state: "pr_open" }));
+        on("PATCH", /\/api\/tickets\/(abc123|dup001)$/, () => ticket());
         on("POST", /\/api\/messages\/.+\/triaged$/, () => new Response(null, { status: 204 }));
-        await report(dir([item({ summary: "faq cut off" })], { ticket: "abc123" }));
+        const d = dir([item({ summary: "faq cut off", ...says })], { ticket: "abc123", ...extra });
+        await report(d);
       } finally {
         over.channels = null;
       }
@@ -298,6 +300,49 @@ describe("report", () => {
       expect(posts[1]?.blocks).toBeUndefined();
       const home = { channel: "C0HOTFIX", thread_ts: "999.000", post_ts: "999.000" };
       expect(patches).toEqual([expect.objectContaining({ state: "queued", ...home })]);
+    });
+
+    it("keeps the first message's screenshots, and what they wrote back, with the ticket", async () => {
+      const first = { name: "first.png", url: "https://files.slack.com/first.png" };
+      const second = { name: "second.png", url: "https://files.slack.com/second.png", path: "x" };
+      const { patches } = await answer(
+        { channel: "C0PUBLIC", item: JSON.stringify({ image_files: [first] }) },
+        { images: [0] },
+        { text: "the accordion on the faq", files: [second] },
+      );
+      const saved = JSON.parse(String((patches[0] as { item: string }).item));
+      expect(saved.image_files.map((f: { name: string }) => f.name)).toEqual([
+        "first.png",
+        "second.png",
+      ]);
+      expect(saved.answer).toBe("the accordion on the faq");
+    });
+
+    it("asks again in the same thread when the answer isn't enough either", async () => {
+      const at = { channel: "C0PUBLIC", thread_ts: "100.000" };
+      const { posts, patches } = await answer(at, {
+        kind: "needs_info",
+        question: "Which page is that on?",
+      });
+      expect(posts.map((p) => [p.channel, p.thread_ts, p.text])).toEqual([
+        ["C0PUBLIC", "100.000", "Which page is that on?"],
+      ]);
+      expect(patches).toHaveLength(1);
+      expect(patches[0]).toMatchObject({ post_ts: "999.000" });
+      // Still waiting there, so the next reply is an answer too.
+      for (const k of ["state", "channel", "thread_ts"]) expect(patches[0]).not.toHaveProperty(k);
+    });
+
+    it("closes the ticket that asked when the answer is a bug that has a ticket", async () => {
+      const at = { channel: "C0PUBLIC", thread_ts: "100.000" };
+      const { patches } = await answer(at, { kind: "duplicate", duplicate_of: "dup001" });
+      expect(patches).toEqual([
+        {
+          state: "closed",
+          duplicate_of: "dup001",
+          outcome: "Closed, since it's the same as `dup001`",
+        },
+      ]);
     });
 
     it("keeps the card in the same thread when it was asked in the dev channel", async () => {
@@ -484,7 +529,7 @@ describe("report", () => {
       on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
       on("POST", /\/api\/messages\/.+\/triaged$/, () => new Response(null, { status: 204 }));
       const d = dir([item()]);
-      const triaged = { items: [item()], actions: [], status_question: true, cost: 0 };
+      const triaged = { items: [item()], actions: [], status_question: true };
       writeFileSync(join(d, "items.json"), JSON.stringify(triaged));
       await report(d);
       expect(sent("POST", /\/api\/tickets$/)[0]?.body).toMatchObject({ state: "routed" });
@@ -546,7 +591,6 @@ describe("report", () => {
         items: [],
         actions: [{ action: "close", ticket: "abc123", note: "done" }],
         status_question: false,
-        cost: 0,
       }),
     );
     on("GET", /\/api\/tickets\/abc123$/, () => ticket());
@@ -700,6 +744,31 @@ describe("prepare", () => {
     expect(put.hashes).toHaveLength(1);
   });
 
+  it("gives the agent what the reporter answered when the bot asked for more", async () => {
+    const item = JSON.stringify({ image_files: [], answer: "the accordion on the faq" });
+    on("GET", /\/api\/tickets\/abc123$/, () => ticket({ item }));
+    on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 0, per_day_usd: 40 }));
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket({ state: "running" }));
+    on("GET", /\/api\/messages\//, () => ({
+      channel: "C0QA",
+      ts: "100.000",
+      thread_ts: "50.000",
+      user: "U1",
+      target: apiTarget.id,
+      source: "qa_thread",
+      ticket: null,
+    }));
+    on("POST", /conversations\.replies/, () => ({
+      ok: true,
+      messages: [{ ts: "100.000", user: "U1", text: "something's off" }],
+    }));
+    on("PUT", /\/inputs$/, () => new Response(null, { status: 204 }));
+    await prepare("abc123");
+    expect((sent("PUT", /\/inputs$/)[0]?.body as { text: string } | undefined)?.text).toBe(
+      "something's off\n\nWhen the bot asked for more, they wrote:\nthe accordion on the faq",
+    );
+  });
+
   describe("the ticket thread's PNGs", () => {
     const png = (name: string, mimetype = "image/png") => ({
       name,
@@ -836,23 +905,30 @@ describe("prepare", () => {
   });
 });
 
+// What GitHub gives a job with id-token: write, for the claim.
+const stubOidc = () => {
+  vi.stubEnv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://oidc.test/token?v=1");
+  vi.stubEnv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "request-token");
+  on("GET", /^https:\/\/oidc\.test\//, () => ({ value: "this-run" }));
+};
+
 describe("prepare on the owner's plan", () => {
-  afterEach(() => {
-    delete process.env.GITHUB_RUN_ID;
-  });
+  beforeEach(stubOidc);
+  afterEach(() => vi.unstubAllEnvs());
 
   it("refuses without an unused press, never asks for a ticket that isn't a plan ticket, and puts a refused press back with its button", async () => {
-    process.env.GITHUB_RUN_ID = "555";
     on("GET", /\/api\/tickets\/abc123$/, () => ticket({ auth: "api" }));
     expect(await prepare("abc123", undefined, "subscription")).toBeNull();
     expect(sent("POST", /claim-press/)).toEqual([]);
     expect(sent("PATCH", /\/api\/tickets\/abc123$/)).toEqual([]);
     routes = [];
+    stubOidc();
     on("GET", /\/api\/tickets\/abc123$/, () => ticket({ auth: "subscription" }));
     on("POST", /\/api\/tickets\/abc123\/claim-press$/, () => ({}), 409);
     on("PATCH", /\/api\/tickets\/abc123$/, () => ticket({ state: "routed" }));
     expect(await prepare("abc123", undefined, "subscription")).toBeNull();
-    expect(sent("POST", /claim-press/).at(-1)?.body).toEqual({ run_id: "555", kind: "fix" });
+    // Which run is asking comes from GitHub's token, not from a number anyone could send.
+    expect(sent("POST", /claim-press/).at(-1)?.body).toEqual({ jwt: "this-run", kind: "fix" });
     expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([
       { state: "routed" },
     ]);
@@ -863,7 +939,6 @@ describe("prepare on the owner's plan", () => {
   });
 
   it("goes ahead with a press, past an API budget that's used up", async () => {
-    process.env.GITHUB_RUN_ID = "556";
     on("GET", /\/api\/tickets\/abc123$/, () => ticket({ auth: "subscription" }));
     on("POST", /\/api\/tickets\/abc123\/claim-press$/, () => ({ owner: "U0OWNER002" }));
     on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 99, per_day_usd: 40 }));
@@ -889,7 +964,6 @@ describe("prepare on the owner's plan", () => {
   });
 
   it("redoes on the PR head the watcher saw, and starts nothing without one", async () => {
-    process.env.GITHUB_RUN_ID = "558";
     const head = "a".repeat(40);
     const open = () =>
       ticket({ auth: "subscription", state: "pr_open", branch: "hotfix/x-abc123", pr_number: 5 });
@@ -897,9 +971,10 @@ describe("prepare on the owner's plan", () => {
     on("POST", /\/api\/tickets\/abc123\/claim-press$/, () => ({ owner: "U0OWNER002" }));
     on("GET", /\/api\/settings\/conflict:abc123$/, () => new Response("none", { status: 404 }));
     expect(await prepare("abc123", undefined, "subscription", true)).toBeNull();
-    expect(sent("POST", /claim-press/)[0]?.body).toEqual({ run_id: "558", kind: "redo" });
+    expect(sent("POST", /claim-press/)[0]?.body).toEqual({ jwt: "this-run", kind: "redo" });
     expect(sent("PATCH", /\/api\/tickets\/abc123$/)).toEqual([]);
     routes = [];
+    stubOidc();
     on("GET", /\/api\/tickets\/abc123$/, open);
     on("POST", /\/api\/tickets\/abc123\/claim-press$/, () => ({ owner: "U0OWNER002" }));
     on("GET", /\/api\/settings\/conflict:abc123$/, () => ({ head }));
@@ -929,7 +1004,7 @@ describe("prepare on a private target", () => {
   const priv = () => ticket({ target: "platform", area: "api" });
 
   it("marks the inputs as private, and names the branch after the ticket alone", async () => {
-    process.env.GITHUB_RUN_ID = "560";
+    stubOidc();
     on("GET", /\/api\/tickets\/abc123$/, () => ({ ...priv(), auth: "subscription" }));
     on("POST", /\/api\/tickets\/abc123\/claim-press$/, () => ({ owner: "U0OWNER002" }));
     on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 0, per_day_usd: 40 }));
@@ -947,7 +1022,7 @@ describe("prepare on a private target", () => {
     on("GET", /files\.slack\.com\/a\.png/, () => new Response(new Uint8Array([1])));
     on("PUT", /\/inputs$/, () => new Response(null, { status: 204 }));
     const r = await prepare("abc123", undefined, "subscription");
-    delete process.env.GITHUB_RUN_ID;
+    vi.unstubAllEnvs();
     expect(r?.private).toBe(true);
     // The branch shows in public logs (publish's checkout of a follow-up), so nothing about the
     // bug in it, not even its section.
@@ -1893,6 +1968,18 @@ describe("load", () => {
   });
 });
 
+describe("slack", () => {
+  it("waits as long as Slack asks when it's posting too fast", async () => {
+    on("POST", /chat\.postMessage/, () =>
+      sent("POST", /chat\.postMessage/).length < 3
+        ? new Response("", { status: 429, headers: { "retry-after": "0.01" } })
+        : { ok: true, ts: "1.0" },
+    );
+    expect(await slack("chat.postMessage", { channel: "C1" })).toMatchObject({ ts: "1.0" });
+    expect(sent("POST", /chat\.postMessage/)).toHaveLength(3);
+  });
+});
+
 describe("leadsOf", () => {
   it("takes the Worker's leads for a target with a lead group, and just the list if it can't say", async () => {
     const t = { ...apiTarget, slack: { ...apiTarget.slack, lead_group: "dev" } };
@@ -2072,10 +2159,12 @@ describe("watch", () => {
         prod === "502" ? new Response("Bad Gateway", { status: 502 }) : { status: prod },
       );
       on("GET", key, () => staged ?? new Response("none", { status: 404 }));
-      on("POST", /\/api\/tickets\/abc123\/staged$/, () => {
-        staged = { at: new Date().toISOString() };
+      on("PUT", key, (c) => {
+        staged = c.body;
         return new Response(null, { status: 204 });
       });
+      // The Worker's part: the reporters hear it from there. An older Worker answers 404.
+      on("POST", /\/api\/tickets\/abc123\/staged$/, () => new Response("none", { status: 404 }));
       on("DELETE", key, () => {
         staged = null;
         return new Response(null, { status: 204 });
@@ -2091,6 +2180,7 @@ describe("watch", () => {
       await watch("abc123");
       await watch("abc123");
       expect(said()).toEqual(["On staging: https://portal.seminus.io"]);
+      expect(sent("POST", /\/staged$/)).toHaveLength(1);
       expect(t.state).toBe("merged");
     });
 
@@ -2284,7 +2374,7 @@ describe("model seam", () => {
     expect(body.messages[0]?.content[0]?.source?.data).toBe(
       Buffer.from([137, 80, 78, 71]).toString("base64"),
     );
-    expect(r).toEqual({ data: { ok: true }, cost: (1000 * 0.1 + 100 * 0.5) / 1e6 });
+    expect(r).toEqual({ ok: true });
   });
 
   it("trades a fresh GitHub OIDC token on every call once federation is set, and never sends the key", async () => {

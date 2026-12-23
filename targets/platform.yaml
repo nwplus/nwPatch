@@ -1,7 +1,6 @@
 id: platform
 name: nwPlus platform
 repo: nwplus/platform
-runner: actions-public
 private: true            # cloned with a read token, and nothing prints its code
 branches: { staging: main, prod: prod }
 phase: promote

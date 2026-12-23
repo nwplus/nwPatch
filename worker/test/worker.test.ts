@@ -20,6 +20,7 @@ import {
   makeDeps,
   newTicket,
   noFixes,
+  OIDC,
   OUTSIDE,
   OWNER,
   oidcKit,
@@ -30,6 +31,8 @@ import {
 } from "./helpers.ts";
 
 const store = () => new D1Store(env.DB);
+// The cron's first run of this hour, which also does the hourly work.
+const onTheHour = () => new Date(Math.floor(Date.now() / 3_600_000) * 3_600_000);
 const T = target.id;
 const base = { target: T, kind: "site-bug", summary: "x" } as const;
 
@@ -394,6 +397,40 @@ describe("intake", () => {
       ]);
     });
 
+    // "Still broken" after it went live, say.
+    it("triages a reply under a report whose ticket is done", async () => {
+      const { s, post, sent } = await setup();
+      await post(HOTFIX, "200.000", MEMBER);
+      await s.markTriaged(`${HOTFIX}-200.000`);
+      await newTicket(s, {
+        ...base,
+        message_id: `${HOTFIX}-200.000`,
+        state: "live",
+        channel: HOTFIX,
+        thread_ts: "200.000",
+      });
+      await post(HOTFIX, "201.000", MEMBER, "200.000");
+      expect(sent()).toEqual([`${HOTFIX}-200.000`, `${HOTFIX}-201.000`]);
+    });
+
+    // The report was itself a reply, so its card is a post of its own that nobody in this thread sees.
+    it("triages a reply next to a report whose fix is out, with a single channel", async () => {
+      const { s, post, sent } = await setup();
+      await post(HOTFIX, "100.000", LEAD);
+      await post(HOTFIX, "101.000", MEMBER, "100.000");
+      await s.markTriaged(`${HOTFIX}-101.000`);
+      await newTicket(s, {
+        ...base,
+        message_id: `${HOTFIX}-101.000`,
+        state: "pr_open",
+        channel: HOTFIX,
+        thread_ts: "500.000",
+        post_ts: "500.000",
+      });
+      await post(HOTFIX, "102.000", MEMBER, "100.000");
+      expect(sent().at(-1)).toBe(`${HOTFIX}-102.000`);
+    });
+
     it("holds a reply under the same person's own post until that post is triaged, so it joins its ticket", async () => {
       const { s, post, sent, deps } = await setup();
       await post(HOTFIX, "100.000", MEMBER);
@@ -708,6 +745,35 @@ describe("controls", () => {
     expect(await s.getQaThread(OUTSIDE, "400.000")).toBeNull();
   });
 
+  // The bot has no im:history scope, so Slack refuses that read with missing_scope.
+  it("answers the shortcut in a DM instead of doing nothing", async () => {
+    const { deps, settle } = makeDeps(store());
+    const call = deps.slack.call;
+    deps.slack = {
+      call: async (method, args) => {
+        if (method === "conversations.replies")
+          throw new Error("slack conversations.replies: missing_scope");
+        return call(method, args);
+      },
+    };
+    const replies: string[] = [];
+    deps.fetcher = async (_u, init) => {
+      replies.push(JSON.parse(String(init?.body)).text);
+      return new Response("ok");
+    };
+    const p = {
+      type: "message_action",
+      callback_id: "send_to_hotfix_bot",
+      user: { id: LEAD },
+      channel: { id: "D0DIRECT01" },
+      message: { ts: "400.000", user: MEMBER },
+      response_url: "https://hooks.slack.test/r",
+    };
+    await createApp(deps).fetch(await slackRequest("/slack/interactions", interaction(p)));
+    await settle();
+    expect(replies).toEqual(["Add @nwpatch to this channel first, then try again."]);
+  });
+
   it("refuses guests and people from other teams on buttons, shortcuts and commands", async () => {
     const s = store();
     const t = await newTicket(s, { ...base, kind: "opinion", message_id: "m", state: "routed" });
@@ -976,6 +1042,18 @@ describe("a public channel and a dev channel", () => {
     expect(posts(QA)).toEqual([]);
   });
 
+  it("says it once when the ticket is still in the reporter's own thread", async () => {
+    const { app, ticket, posts, settle } = await setup();
+    await ticket("needs_info", "100.000", { channel: PUBLIC, post_ts: "101.000" });
+    const item = { type: "message", channel: PUBLIC, ts: "100.000" };
+    const e = { type: "reaction_added", user: LEAD, reaction: "white_check_mark", item };
+    await app.fetch(await slackRequest("/slack/events", event(e)));
+    await settle();
+    expect(posts(PUBLIC).map((p) => [p.thread_ts, p.text])).toEqual([
+      ["100.000", `Closed by <@${LEAD}>.`],
+    ]);
+  });
+
   it("keeps a hammer on the report while a PR is up, and a check once every ticket is done", async () => {
     const { ticket, patch, reactions } = await setup();
     const one = await ticket("routed", "200.000");
@@ -1026,6 +1104,35 @@ describe("a public channel and a dev channel", () => {
     expect(waiting.dispatched).toEqual([
       { type: "triage", payload: { message_id: `${PUBLIC}-131.000` } },
     ]);
+  });
+
+  it("asks which one when the post made both a fix that's up and a question still open", async () => {
+    const { s, app, post, ticket, posts, dispatched, settle } = await setup();
+    await s.markTriaged(`${PUBLIC}-100.000`);
+    await ticket("pr_open", "200.000", { summary: "first", pr_number: 5 });
+    // Its question went in the reporter's own thread.
+    const asked = await ticket("needs_info", "100.000", { summary: "second", channel: PUBLIC });
+    await post(PUBLIC, "130.000", MEMBER, "100.000");
+    expect(dispatched).toEqual([]);
+    expect(posts(PUBLIC).at(-1)?.text).toBe("Which one is this about?");
+    const p = {
+      type: "block_actions",
+      user: { id: MEMBER },
+      channel: { id: PUBLIC },
+      message: { ts: "1" },
+      actions: [{ action_id: "pick_ticket", value: `${asked.id}:130.000` }],
+    };
+    await app.fetch(await slackRequest("/slack/interactions", interaction(p)));
+    await settle();
+    // An answer to the question, tied to the ticket that asked.
+    expect(dispatched).toEqual([{ type: "triage", payload: { message_id: `${PUBLIC}-130.000` } }]);
+  });
+
+  it("holds the check back for a report that turned out to be another ticket's bug", async () => {
+    const { ticket, patch, reactions } = await setup();
+    const t = await ticket("needs_info", "100.000", { channel: PUBLIC });
+    await patch(t, { state: "closed", duplicate_of: "dup001" });
+    expect(reactions("100.000")).not.toContain("+white_check_mark");
   });
 
   it("asks which one a reply is about when the post made several, and takes the pick to it", async () => {
@@ -1239,7 +1346,7 @@ describe("a thread with several tickets", () => {
     const fresh = (Date.now() / 1000 - 3600).toFixed(6);
     await reply("still broken", "301.000");
     await reply("still broken", fresh);
-    await tick(deps);
+    await tick(deps, onTheHour());
     expect(await s.getSetting(`pick:${HOTFIX}:301.000`)).toBeNull();
     expect(await s.getSetting(`pick:${HOTFIX}:${fresh}`)).not.toBeNull();
   });
@@ -1326,6 +1433,22 @@ describe("a thread with several tickets", () => {
 });
 
 describe("slack client", () => {
+  it("waits as long as Slack asks when it's posting too fast, then gives up", async () => {
+    let busy = 1;
+    let sent = 0;
+    const client = slackClient("xoxb-test", async () => {
+      sent++;
+      return busy-- > 0
+        ? new Response("", { status: 429, headers: { "retry-after": "0.01" } })
+        : Response.json({ ok: true, ts: "1.0" });
+    });
+    expect(await client.call("chat.postMessage", { channel: HOTFIX })).toMatchObject({ ts: "1.0" });
+    expect(sent).toBe(2);
+    busy = 9;
+    await expect(client.call("chat.postMessage", { channel: HOTFIX })).rejects.toThrow();
+    expect(sent).toBe(5);
+  });
+
   it("turns unfurls off on posts and updates unless the call asks for them", async () => {
     const sent: Record<string, string>[] = [];
     const client = slackClient("xoxb-test", async (_u, init) => {
@@ -1481,14 +1604,14 @@ describe("queue and cron", () => {
     expect(await leads()).toEqual([LEAD]);
   });
 
-  it("starts the watcher every tick while a fix is out, and not otherwise", async () => {
+  it("starts the watcher once an hour while a fix is out or its branch is left, and not otherwise", async () => {
     const s = store();
     const { deps, dispatched } = makeDeps(s);
-    const watches = () => dispatched.filter((x) => x.type === "watch");
+    const watches = () => dispatched.filter((x) => x.type === "watch").length;
+    const hour = onTheHour();
     await newTicket(s, { ...base, message_id: "m1", state: "routed" });
-    await tick(deps);
-    expect(watches()).toEqual([]);
-    // An open PR gets the watcher.
+    await tick(deps, hour);
+    expect(watches()).toBe(0);
     const t = await newTicket(s, {
       ...base,
       message_id: "m2",
@@ -1496,14 +1619,21 @@ describe("queue and cron", () => {
       branch: "hotfix/x-abc123",
       pr_number: 4,
     });
-    await tick(deps);
-    expect(watches()).toEqual([{ type: "watch", payload: { target: T } }]);
-    await s.updateTicket(t.id, { state: "merged", pr_number: 5 });
-    await tick(deps);
-    expect(watches()).toHaveLength(2);
-    await s.updateTicket(t.id, { state: "live" });
-    await tick(deps);
-    expect(watches()).toHaveLength(2);
+    await tick(deps, hour);
+    expect(watches()).toBe(1);
+    // The webhooks cover the rest of the hour.
+    await tick(deps, new Date(hour.getTime() + 5 * 60_000));
+    expect(watches()).toBe(1);
+    await s.updateTicket(t.id, { state: "merged" });
+    await tick(deps, hour);
+    expect(watches()).toBe(2);
+    // Closed, but its branch (and maybe its PR) is still up: the dispatch when it closed got lost.
+    await s.updateTicket(t.id, { state: "closed" });
+    await tick(deps, hour);
+    expect(watches()).toBe(3);
+    await s.updateTicket(t.id, { branch: null });
+    await tick(deps, hour);
+    expect(watches()).toBe(3);
   });
 
   it("counts the budget's day in Vancouver, so it resets at local midnight", () => {
@@ -1632,6 +1762,89 @@ describe("ticket API", () => {
     expect((await patch({ state: "routed" })).status).toBe(409);
   });
 
+  it("lets one of two moves at once through, and announces only that one", async () => {
+    const s = store();
+    const t = await newTicket(s, {
+      ...base,
+      message_id: `${QA}-50.000`,
+      state: "routed",
+      channel: HOTFIX,
+      thread_ts: "500.000",
+    });
+    // Both have read the ticket as routed by the time either writes.
+    const read = s.getTicket.bind(s);
+    let waiting = 2;
+    let go = () => {};
+    const both = new Promise<void>((r) => {
+      go = r;
+    });
+    s.getTicket = async (id) => {
+      const row = await read(id);
+      if (waiting > 0 && --waiting === 0) go();
+      await both;
+      return row;
+    };
+    const { deps, calls, settle } = makeDeps(s);
+    const press = {
+      type: "block_actions",
+      user: { id: LEAD },
+      channel: { id: HOTFIX },
+      message: { ts: "500.000" },
+      actions: [{ action_id: "not_a_bug", value: t.id }],
+    };
+    const app = createApp(deps);
+    for (let i = 0; i < 2; i++)
+      await app.fetch(await slackRequest("/slack/interactions", interaction(press)));
+    await settle();
+    expect((await read(t.id))?.state).toBe("closed");
+    expect(calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args.text)).toEqual([
+      `Closed as not a bug by <@${LEAD}>.`,
+    ]);
+  });
+
+  it("refuses a job's move when the ticket moved after it was read", async () => {
+    const s = store();
+    const t = await newTicket(s, { ...base, message_id: "m", state: "routed" });
+    const { deps, calls, settle } = makeDeps(s);
+    const read = s.getTicket.bind(s);
+    // Someone claims it between the route's read and its write.
+    s.getTicket = async (id) => {
+      const row = await read(id);
+      s.getTicket = read;
+      await s.updateTicket(id, { state: "claimed" });
+      return row;
+    };
+    const body = JSON.stringify({ state: "closed" });
+    const res = await createApp(deps).fetch(api(`/tickets/${t.id}`, { method: "PATCH", body }));
+    await settle();
+    expect(res.status).toBe(409);
+    expect((await read(t.id))?.state).toBe("claimed");
+    expect(calls).toEqual([]);
+  });
+
+  it("lists open tickets and ones changed since, without their inputs", async () => {
+    const s = store();
+    const app = createApp(makeDeps(s).deps);
+    const make = async (message_id: string, state: Ticket["state"], updated: string) => {
+      const t = await newTicket(s, { ...base, message_id, state });
+      await s.setInputs(t.id, JSON.stringify({ thread: "x".repeat(1000) }));
+      await env.DB.prepare("update tickets set updated_at = ? where id = ?")
+        .bind(updated, t.id)
+        .run();
+      return t.id;
+    };
+    const old = "2026-01-01T00:00:00.000Z";
+    const open = await make("a", "routed", old);
+    const recent = await make("b", "closed", "2026-01-09T00:00:00.000Z");
+    await make("c", "live", old);
+    const since = "2026-01-08T00:00:00.000Z";
+    const res = await app.fetch(api(`/tickets?target=${T}&since=${since}`));
+    const list = (await res.json()) as Ticket[];
+    expect(list.map((t) => t.id).sort()).toEqual([open, recent].sort());
+    expect(list.map((t) => t.inputs)).toEqual([null, null]);
+    expect((await s.getTicket(open))?.inputs).toContain("thread");
+  });
+
   // The preview columns stay in D1, but nothing writes them anymore, so a patch can't either.
   it("drops preview_url and preview_warned from a patch", async () => {
     const s = store();
@@ -1699,6 +1912,27 @@ describe("ticket API", () => {
 
 describe("github webhooks", () => {
   const repository = { full_name: "nwplus/external-templates" };
+
+  it("dispatches watch when the base moves while a PR is open or a fix waits to deploy", async () => {
+    const s = store();
+    const t = await newTicket(s, { ...base, message_id: "m", state: "pr_open", pr_number: 42 });
+    const { deps, dispatched, settle } = makeDeps(s);
+    const app = createApp(deps);
+    const pushed = async (head_branch: string) => {
+      dispatched.length = 0;
+      const workflow_run = { conclusion: "success", head_branch, head_repository: repository };
+      const p = { action: "completed", repository, workflow_run };
+      await app.fetch(await githubRequest("workflow_run", p));
+      await settle();
+      return dispatched.length;
+    };
+    expect(await pushed("nwhacks2027_dev")).toBe(1);
+    expect(await pushed("someones-branch")).toBe(0);
+    await s.updateTicket(t.id, { state: "merged" });
+    expect(await pushed("nwhacks2027_main")).toBe(1);
+    await s.updateTicket(t.id, { state: "live" });
+    expect(await pushed("nwhacks2027_main")).toBe(0);
+  });
 
   it("dispatches watch for the target's own hotfix PRs only, and ignores comments", async () => {
     const s = store();
@@ -2372,8 +2606,12 @@ describe("fixes on the owner's own Claude plan", () => {
     const made = makeDeps(s);
     made.deps.targets = [target, privateTarget];
     made.deps.planOwner = OWNER;
+    // Each setup signs with its own key, so the last one's saved keys have to go.
+    await s.deleteSetting("oidc_jwks");
+    const kit = await oidcKit();
     const replies: string[] = [];
-    made.deps.fetcher = async (_u, init) => {
+    made.deps.fetcher = async (u, init) => {
+      if (String(u) === OIDC.jwksUrl) return Response.json(kit.jwks);
       replies.push(JSON.parse(String(init?.body)).text);
       return new Response("ok");
     };
@@ -2382,11 +2620,11 @@ describe("fixes on the owner's own Claude plan", () => {
       await app.fetch(await slackRequest("/slack/interactions", press(user, action, value)));
       await made.settle();
     };
-    const claim = (run: string, kind = "fix") =>
+    const claim = async (run_id: string, kind = "fix", over: Record<string, unknown> = {}) =>
       app.fetch(
         api(`/tickets/${t.id}/claim-press`, {
           method: "POST",
-          body: JSON.stringify({ run_id: run, kind }),
+          body: JSON.stringify({ jwt: await kit.sign({ run_id, ...over }), kind }),
         }),
       );
     const noPlanRuns = () => made.dispatched.every((x) => x.payload.auth === undefined);
@@ -2422,6 +2660,19 @@ describe("fixes on the owner's own Claude plan", () => {
       deps.planOwner = next;
       expect((await claim("r1")).status, String(next)).toBe(409);
     }
+  });
+
+  // Every nwPatch admin can get at the API secret, so it can't be enough to claim a press.
+  it("takes GitHub's word for which run is claiming, not the caller's", async () => {
+    const { app, t, click, claim } = await setup();
+    await click(OWNER, "fix_subscription");
+    const said = JSON.stringify({ run_id: "r1", kind: "fix" });
+    const path = `/tickets/${t.id}/claim-press`;
+    expect((await app.fetch(api(path, { method: "POST", body: said }))).status).toBe(409);
+    const elsewhere = "nwplus/nwPatch/.github/workflows/other.yml@refs/heads/main";
+    expect((await claim("r1", "fix", { workflow_ref: elsewhere })).status).toBe(409);
+    expect((await claim("r1", "fix", { ref: "refs/heads/mine" })).status).toBe(409);
+    expect((await claim("r1")).status).toBe(200);
   });
 
   it("lets each press start exactly one run", async () => {
@@ -2676,6 +2927,22 @@ describe("fixes on the owner's own Claude plan", () => {
     expect(await (await claim("r10", "redo")).json()).toEqual({ owner: OWNER });
   });
 
+  it("redoes a PR an API run made, and leaves it on the API when GitHub doesn't take the job", async () => {
+    const { s, t, deps, click, claim } = await setup("queued");
+    await s.updateTicket(t.id, { state: "running" });
+    await s.updateTicket(t.id, { state: "pr_open" });
+    await s.setSetting(`conflict:${t.id}`, JSON.stringify({ head: "a".repeat(40) }));
+    const send = deps.dispatch;
+    deps.dispatch = async () => {
+      throw new Error("github dispatch: 502");
+    };
+    await click(OWNER, "redo_subscription");
+    expect((await s.getTicket(t.id))?.auth).toBe("api");
+    deps.dispatch = send;
+    await click(OWNER, "redo_subscription");
+    expect((await claim("r1", "redo")).status).toBe(200);
+  });
+
   it("waits with the plan button when the API path can't run", async () => {
     const { s, t, deps, calls, dispatched } = await setup("queued");
     deps.secrets.anthropic = "";
@@ -2761,24 +3028,37 @@ describe("the plan token", () => {
     made.deps.fetcher = async () => Response.json(kit.jwks);
     const app = createApp(made.deps);
     if (over.pressedBy) await s.addPress({ ticket: t.id, user: over.pressedBy, kind: "fix" });
-    const claim = JSON.stringify({ run_id: over.claimedBy ?? run_id, kind: "fix" });
+    const jwt = await kit.sign({ run_id: over.claimedBy ?? run_id });
+    const claim = JSON.stringify({ jwt, kind: "fix" });
     await app.fetch(api(`/tickets/${t.id}/claim-press`, { method: "POST", body: claim }));
     await s.updateTicket(t.id, { state: "running" });
     await s.setInputs(t.id, JSON.stringify({ mode: "fix" }));
-    const exchange = new Request("https://bot.test/oidc/exchange", {
-      method: "POST",
-      headers: { authorization: `Bearer ${await kit.sign({ run_id })}` },
-      body: JSON.stringify({ ticket_id: t.id }),
-    });
-    const { token } = (await (await app.fetch(exchange)).json()) as { token: string };
+    const grant = async (run_attempt = "1") => {
+      const exchange = new Request("https://bot.test/oidc/exchange", {
+        method: "POST",
+        headers: { authorization: `Bearer ${await kit.sign({ run_id, run_attempt })}` },
+        body: JSON.stringify({ ticket_id: t.id }),
+      });
+      return ((await (await app.fetch(exchange)).json()) as { token: string }).token;
+    };
+    const token = await grant();
     const take = (auth = token) =>
       app.fetch(
         new Request("https://bot.test/grant/plan-token", {
           headers: { authorization: `Bearer ${auth}` },
         }),
       );
-    return { s, t, app, take, ...made };
+    return { s, t, app, take, grant, ...made };
   }
+
+  // Anyone with write can re-run a job in Actions, and the API secret can put its ticket back to running.
+  it("doesn't go to a re-run of a run that had it", async () => {
+    const { s, t, take, grant } = await setup({ pressedBy: OWNER });
+    expect((await take()).status).toBe(200);
+    await s.updateTicket(t.id, { state: "pr_open" });
+    await s.updateTicket(t.id, { state: "running" });
+    expect((await take(await grant("2"))).status).toBe(429);
+  });
 
   it("goes once to the run that claimed the owner's press", async () => {
     const { take } = await setup({ pressedBy: OWNER });

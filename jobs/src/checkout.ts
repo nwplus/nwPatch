@@ -11,8 +11,7 @@ export function gitAuthEnv(token: string): Record<string, string> {
   };
 }
 
-// A private target's checkout, before any agent code runs. Deeper than the public path's 50,
-// since gate.ts's mergeBase can't deepen once the token is revoked.
+// A private target's checkout, before any agent code runs.
 export function clonePrivate(o: {
   remote: string;
   ref: string;
@@ -29,7 +28,20 @@ export function clonePrivate(o: {
   try {
     git("init", "-q", o.dir);
     git("-C", o.dir, "remote", "add", "origin", o.remote);
-    git("-C", o.dir, "fetch", "--quiet", "--no-tags", "--depth=200", "origin", ...refs);
+    const fetch = (depth: string) =>
+      git("-C", o.dir, "fetch", "--quiet", "--no-tags", depth, "origin", ...refs);
+    fetch("--depth=200");
+    // Later steps diff from where the branch left the base, and can't fetch further back for it once
+    // the token is revoked. An old PR's can be hundreds of commits ago.
+    const meet = () => {
+      try {
+        git("-C", o.dir, "merge-base", `origin/${o.base}`, `origin/${o.branch ?? o.ref}`);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    for (let i = 0; i < 5 && !meet(); i++) fetch("--deepen=1000");
     git("-C", o.dir, "-c", "advice.detachedHead=false", "checkout", "-q", `origin/${o.ref}`);
   } catch {
     // git's own text names the repo and its refs, and this log is public.

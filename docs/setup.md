@@ -124,7 +124,7 @@ To stop, run `pnpm exec wrangler secret delete CLAUDE_PLAN_TOKEN` and revoke the
 
 ### How a run gets the token
 
-Your press is recorded in the Worker, and only a click in Slack makes one. `prepare` claims it for its run, each press allows one run, and nothing automatic (the queue, `/hotfix resume`, Retry, the cron, triage or replies) makes a press. The fix job then trades its GitHub OIDC token for a grant, and the Worker hands your token to that grant only if this very run claimed your press, once. The job references no secrets at all, and `jobs/test/workflows.test.ts` fails CI if that changes.
+Your press is recorded in the Worker, and only a click in Slack makes one. `prepare` claims it for its run, with the GitHub OIDC token that says which run it is, each press allows one run, and nothing automatic (the queue, `/hotfix resume`, Retry, the cron, triage or replies) makes a press. The fix job then trades its own OIDC token for a grant, and the Worker hands your token to that grant only if this very run claimed your press, and never twice for one run. The job references no secrets at all, and `jobs/test/workflows.test.ts` fails CI if that changes.
 
 If the plan runs out of usage mid-run, the thread says so (with the reset time when Claude Code gives one) and the ticket waits with its buttons again. The dollar caps don't apply to a plan run; the turn and time limits do.
 
@@ -136,7 +136,7 @@ The bot doesn't follow a PR it didn't make, so they react with a :raising_hand: 
 
 ### What the sandbox does and doesn't stop
 
-The agent and the target's build run as a separate user with no sudo, whose traffic is limited to the target file's `egress` list (subdomains included) plus Anthropic, the Worker, npm, GitHub and the site's own URLs (their exact hosts, without subdomains). Names that aren't listed don't resolve, so DNS lookups are closed as a way out too.
+The agent and the target's build run as a separate user with no sudo, which can't write to the folders the runner's own commands come from (`scripts/agent-sandbox.sh` checks that on every run). Its traffic is limited to the target file's `egress` list (subdomains included) plus Anthropic, the Worker, npm, GitHub and the site's own URLs (their exact hosts, without subdomains). Names that aren't listed don't resolve, so DNS lookups are closed as a way out too.
 
 It can't read the plan token: it comes in on a pipe, goes on to Claude Code unread, and it's in no env the agent user can read. An API run signs in with its grant, which only works for that ticket while it runs and up to its budget. The gates and publish refuse lines that look like a key or token (`sk-ant-`, `xoxb-` and the like).
 

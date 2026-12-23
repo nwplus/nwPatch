@@ -1,12 +1,10 @@
 import type { Target } from "@nwplus/hotfix-targets";
 
-// A public target with a stack, for the API path, which the private platform never takes. Ids and
-// channels are made up.
+// A public target with a stack, next to the private platform. Ids and channels are made up.
 export const apiTarget: Target = {
   id: "api-site",
   name: "nwHacks 2027",
   repo: "nwplus/external-templates",
-  runner: "actions-public",
   branches: { staging: "nwhacks2027_dev", prod: "nwhacks2027_main" },
   phase: "promote",
   private: false,

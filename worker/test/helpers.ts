@@ -19,7 +19,6 @@ export const apiTarget: Target = {
   id: "api-site",
   name: "nwHacks 2027",
   repo: "nwplus/external-templates",
-  runner: "actions-public",
   branches: { staging: "nwhacks2027_dev", prod: "nwhacks2027_main" },
   phase: "promote",
   private: false,

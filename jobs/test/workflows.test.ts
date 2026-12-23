@@ -528,6 +528,11 @@ describe("workflow secrets", () => {
       /^credential="\$RUNNER_TEMP\/hotfix-credential"\n\{ cat "\$credential"; rm "\$credential"; \} \| sudo -n -H -u "\$AGENT_USER" /,
     );
     expect(uses[0]?.run).toMatch(/fix\.ts agent\b/);
+    // Told apart by prepare, which claimed the press or didn't. Taken for an API run's, a plan's token
+    // would go in an env the agent user can read.
+    const env = (uses[0] as { env?: Record<string, string> }).env;
+    expect(env?.HOTFIX_AUTH).toBe(expr("needs.prepare.outputs.auth"));
+    expect(ticket.jobs.prepare?.permissions).toEqual({ contents: "read", "id-token": "write" });
     for (const s of steps) {
       expect(s.run?.match(/--preserve-env=(\S+)/)?.[1] ?? "").not.toMatch(/TOKEN|KEY|credential/i);
       // -E or a bare --preserve-env would hand the agent user the step's whole env.

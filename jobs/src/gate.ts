@@ -87,7 +87,7 @@ export function mergeBase(cwd: string, base: string) {
       return git(cwd, ["merge-base", base, "HEAD"]).trim();
     } catch (e) {
       if (i >= 5 || git(cwd, ["rev-parse", "--is-shallow-repository"]).trim() !== "true") throw e;
-      git(cwd, ["fetch", "--quiet", "--deepen=200", "origin"]);
+      git(cwd, ["fetch", "--quiet", "--deepen=1000", "origin"]);
     }
   }
 }
@@ -141,8 +141,6 @@ export function inspect(cwd: string, base: string, exclude: string[] = []) {
   }
   return { changes, patch: diff("--binary") };
 }
-
-export const diffSince = (cwd: string, base: string) => inspect(cwd, base).patch;
 
 export const BASELINES_CHANGED = "the agent changed e2e baselines, which only the bot re-records";
 

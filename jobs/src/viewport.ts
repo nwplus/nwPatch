@@ -75,9 +75,6 @@ export function genericWords(words: string | null | undefined, device: Device): 
   return null;
 }
 
-export const fromWords = (words: string | null | undefined, device: Device) =>
-  explicitWords(words, device) ?? genericWords(words, device);
-
 // Explicit size words, then a known device's full screenshot, then generic words.
 export function inferViewport(
   images: Size[],
@@ -92,9 +89,6 @@ export function inferViewport(
   }
   return genericWords(words, device);
 }
-
-export const defaultViewport = (device: string | null | undefined): Viewport =>
-  device === "phone" ? PHONE : device === "tablet" ? { width: 820, height: 1180 } : LAPTOP;
 
 export const viewportString = (v: Viewport | null) => (v ? `${v.width}x${v.height}` : null);
 export function parseViewport(s: string | null | undefined): Viewport | null {

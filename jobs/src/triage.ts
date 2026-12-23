@@ -271,7 +271,7 @@ export function postprocess(raw: TriageResult, r: Report, target: Target, open: 
 
 export async function triage(target: Target, r: Report, open: OpenTicket[]) {
   const images = seen(r).map((f) => f.path as string);
-  const { data, cost } = await ask<unknown>({
+  const data = await ask<unknown>({
     system: SYSTEM,
     prompt: triagePrompt(target, r, open),
     images,
@@ -279,7 +279,7 @@ export async function triage(target: Target, r: Report, open: OpenTicket[]) {
     model: "small",
   });
   const raw = triageSchema.parse(data);
-  return { ...postprocess(raw, r, target, open), cost };
+  return postprocess(raw, r, target, open);
 }
 
 if (import.meta.main) {

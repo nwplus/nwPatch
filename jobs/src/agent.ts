@@ -135,7 +135,6 @@ export function agentEnv(base: NodeJS.ProcessEnv = process.env, grant = "") {
 
 export type AgentRun = {
   ok: boolean;
-  cost: number;
   turns: number;
   error: string | null;
   // Set when a Claude plan ran out of usage mid-run; resets is the reset time when it said one.
@@ -190,6 +189,8 @@ export async function runAgent(o: {
   const plan = process.env.HOTFIX_AUTH === "subscription";
   const pipe = plan || process.env.ANTHROPIC_BASE_URL ? tokenPipe() : undefined;
   const grant = !plan && pipe !== undefined ? readFileSync(pipe, "utf8").trim() : "";
+  // It goes in Claude Code's env, which the agent user can read, and a plan's token never may.
+  if (grant && !/^[0-9a-f]{48}$/.test(grant)) throw new Error("that isn't a grant");
   const instructions = repoInstructions(o.cwd);
   const args = [
     "-p",
@@ -245,7 +246,6 @@ export async function runAgent(o: {
     const refused = plan && !limit && tokenRefused(text);
     return {
       ok: false,
-      cost: 0,
       turns: r.num_turns ?? 0,
       error: limit
         ? "usage limit"
@@ -260,23 +260,20 @@ export async function runAgent(o: {
   const r = JSON.parse(raw) as {
     is_error?: boolean;
     subtype?: string;
-    total_cost_usd?: number;
     num_turns?: number;
     result?: string;
   };
   const limit = r.is_error && plan ? usageLimit(String(r.result ?? "")) : null;
-  if (limit) return { ok: false, cost: 0, turns: r.num_turns ?? 0, error: "usage limit", limit };
+  if (limit) return { ok: false, turns: r.num_turns ?? 0, error: "usage limit", limit };
   if (r.is_error && plan && tokenRefused(String(r.result ?? "")))
     return {
       ok: false,
-      cost: 0,
       turns: r.num_turns ?? 0,
       error: "plan token refused",
       limit: null,
     };
   return {
     ok: !r.is_error && r.subtype === "success",
-    cost: r.total_cost_usd ?? 0,
     turns: r.num_turns ?? 0,
     error: r.is_error || r.subtype !== "success" ? (r.subtype ?? "agent error") : null,
   };

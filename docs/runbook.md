@@ -16,9 +16,11 @@
 
 Only the owner's own press of "Fix with my Claude plan", "Run the follow-up with my Claude plan" or "Redo it with my Claude plan" starts one (setup step 8). Every post with one of these buttons @mentions them, so they can mute the channel and still hear when something waits on them. Each press allows one run. A fix made on the plan never follows up by itself: replies in its thread get the follow-up button instead. All fix jobs on a target, API and plan, are held to 3 at once, and a press past that gets told to try again. A plan that hits its usage limit mid-run leaves the ticket waiting with the buttons and a note with the reset time, not failed. If a run's build fails to reach a host, add it to the area's `egress` list in the target file. An entry covers its subdomains too, so list the exact host you need (see `docs/add-a-target.md`).
 
-## Re-enable the watcher's cron
+## The watcher and the canary's schedule
 
-GitHub turns off scheduled workflows after 60 days without repo activity. At each launch, open Actions, `watch`, and enable it if it says it's disabled. The Worker starts the watcher every 5 minutes while a fix is out (and the App's webhooks, once installed), so the cron is only the backstop. To check one ticket by hand: Run workflow with its id.
+The watcher has no schedule of its own. The Worker starts it when the jobs App's webhooks say something happened to a bot PR or a deploy finished, and once an hour while a fix is out, in case one got lost. To run it by hand: Actions, `watch`, Run workflow, with a target's id or `all`.
+
+The canary does have one, and GitHub turns off scheduled workflows after 60 days without repo activity. If the Monday run stops coming, open Actions, `canary`, and enable it.
 
 ## Read the lead group again
 
@@ -61,7 +63,7 @@ Set `phase: frozen` and redeploy the Worker. Reports get one reply saying the si
 
 ## The Worker's cron
 
-One trigger, every 5 minutes: it fails jobs past their time limit (and revokes their grants), resends triage dispatches that failed, starts queued fixes (3 at a time per target, 10 open branches at most, none while paused or past budget unless forced) and waiting follow-ups, and reads each lead group once a week. The free plan allows 5 triggers per account; this uses one.
+One trigger, every 5 minutes: it fails jobs past their time limit (and revokes their grants), resends triage dispatches that failed, starts the watcher once an hour while a fix is out, starts queued fixes (3 at a time per target, 10 open branches at most, none while paused or past budget unless forced) and waiting follow-ups, and reads each lead group once a week. The free plan allows 5 triggers per account; this uses one.
 
 ## When something looks stuck
 

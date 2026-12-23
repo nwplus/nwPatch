@@ -115,11 +115,19 @@ export async function slack<T = Record<string, unknown>>(
   for (const [k, v] of Object.entries(all)) {
     if (v !== undefined) body.set(k, typeof v === "string" ? v : JSON.stringify(v));
   }
-  const res = await fetch(`https://slack.com/api/${method}`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${need("SLACK_BOT_TOKEN")}` },
-    body,
-  });
+  const send = () =>
+    fetch(`https://slack.com/api/${method}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${need("SLACK_BOT_TOKEN")}` },
+      body,
+    });
+  let res = await send();
+  // Slack takes about one post a second in a channel, and a report of sixteen things makes sixteen.
+  for (let tries = 0; res.status === 429 && tries < 5; tries++) {
+    const wait = Number(res.headers.get("retry-after")) || 1;
+    await new Promise((r) => setTimeout(r, Math.min(wait, 60) * 1000));
+    res = await send();
+  }
   const json = (await res.json()) as { ok: boolean; error?: string };
   if (!json.ok) throw new Error(`slack ${method}: ${json.error}`);
   return json as T;

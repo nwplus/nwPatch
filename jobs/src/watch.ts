@@ -55,7 +55,7 @@ async function conflicted(t: Ticket, pr: Pr, repo: string) {
   );
 }
 
-export async function watch(ticketId: string) {
+export async function watch(ticketId: string, now = Date.now()) {
   // Fetched fresh, right before acting, so a second watcher run doesn't post the same thing again.
   const t = await api<Ticket>(`/tickets/${ticketId}`);
   if (!t?.pr_number) return;
@@ -125,7 +125,8 @@ export async function watch(ticketId: string) {
     )
   ).workflow_runs;
   if (deploy && (await contains(target.repo, merge, deploy.head_sha))) {
-    // The Worker tells the reporters, and saves the note so neither hears it twice.
+    await api(staged, { method: "PUT", body: { at: new Date(now).toISOString() } });
+    // The Worker tells the reporters.
     await api(`/tickets/${t.id}/staged`, { method: "POST" });
     await say(`On staging: ${area.urls.staging}`);
   }
@@ -138,7 +139,7 @@ export async function due(targetId?: string) {
   for (const t of loadTargets().filter(
     (x) => x.phase !== "frozen" && (!targetId || x.id === targetId),
   )) {
-    for (const x of await api<Ticket[]>(`/tickets?target=${t.id}`)) {
+    for (const x of await api<Ticket[]>(`/tickets?target=${t.id}&since=${recent}`)) {
       if (!x.pr_number) continue;
       if (
         x.state === "pr_open" ||

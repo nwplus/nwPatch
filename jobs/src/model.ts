@@ -11,15 +11,9 @@ export type Ask = {
   schema: Record<string, unknown>;
   model?: "small";
 };
-export type Answer<T> = { data: T; cost: number };
 
 const MODELS = {
   small: process.env.HOTFIX_SMALL_MODEL ?? "claude-haiku-5-5",
-};
-// $ per million tokens, input then output.
-const PRICES: Record<string, [number, number]> = {
-  "claude-haiku-5-5": [0.1, 0.5],
-  "claude-opus-5-5": [4, 20],
 };
 const MEDIA: Record<string, "image/png" | "image/jpeg" | "image/gif" | "image/webp"> = {
   ".png": "image/png",
@@ -38,7 +32,7 @@ const FEDERATION = [
 ];
 
 // Actions has the triage key or federation; this Mac has the logged-in claude CLI instead.
-export async function ask<T>(a: Ask): Promise<Answer<T>> {
+export async function ask<T>(a: Ask): Promise<T> {
   if (FEDERATION.every((k) => process.env[k])) return viaSdk<T>(a, await federatedClient());
   if (process.env.ANTHROPIC_API_KEY) return viaSdk<T>(a, new Anthropic());
   if (!process.env.GITHUB_ACTIONS) return viaCli<T>(a);
@@ -67,7 +61,7 @@ async function federatedClient() {
   return new Anthropic({ apiKey: null, authToken: null });
 }
 
-async function viaSdk<T>(a: Ask, client: Anthropic): Promise<Answer<T>> {
+async function viaSdk<T>(a: Ask, client: Anthropic): Promise<T> {
   const model = MODELS[a.model ?? "small"];
   const images = (a.images ?? []).map((p) => ({
     type: "image" as const,
@@ -87,15 +81,19 @@ async function viaSdk<T>(a: Ask, client: Anthropic): Promise<Answer<T>> {
   if (res.stop_reason === "refusal") throw new Error("model refused");
   const text = res.content.find((b) => b.type === "text");
   if (text?.type !== "text") throw new Error("model returned no text");
-  const [inp, out] = PRICES[model] ?? [4, 20];
-  const cost = (res.usage.input_tokens * inp + res.usage.output_tokens * out) / 1e6;
-  return { data: JSON.parse(text.text) as T, cost };
+  return JSON.parse(text.text) as T;
 }
 
 export function runClaude(
   args: string[],
   input: string,
-  opts: { cwd?: string; timeoutMs?: number; env?: Record<string, string>; fd3?: number } = {},
+  opts: {
+    cwd?: string;
+    timeoutMs?: number;
+    graceMs?: number;
+    env?: Record<string, string>;
+    fd3?: number;
+  } = {},
 ) {
   return new Promise<string>((resolve, reject) => {
     const child = spawn("claude", args, {
@@ -105,7 +103,12 @@ export function runClaude(
     }) as ChildProcessWithoutNullStreams;
     let out = "";
     let err = "";
-    const timer = setTimeout(() => child.kill("SIGTERM"), opts.timeoutMs ?? 300_000);
+    // One that ignores SIGTERM would hold the job until GitHub stops it, result and all.
+    let hard: NodeJS.Timeout | undefined;
+    const timer = setTimeout(() => {
+      child.kill("SIGTERM");
+      hard = setTimeout(() => child.kill("SIGKILL"), opts.graceMs ?? 10_000);
+    }, opts.timeoutMs ?? 300_000);
     child.stdout.on("data", (d) => {
       out += d;
     });
@@ -114,6 +117,7 @@ export function runClaude(
     });
     child.on("close", (code) => {
       clearTimeout(timer);
+      clearTimeout(hard);
       if (code === 0) resolve(out);
       // stdout rides along: Claude Code prints its JSON result (a usage limit, say) even when it fails.
       else
@@ -128,7 +132,7 @@ export function runClaude(
   });
 }
 
-async function viaCli<T>(a: Ask): Promise<Answer<T>> {
+async function viaCli<T>(a: Ask): Promise<T> {
   const images = a.images ?? [];
   const dirs = [...new Set(images.map((p) => dirname(p)))];
   const prompt = images.length
@@ -154,10 +158,9 @@ async function viaCli<T>(a: Ask): Promise<Answer<T>> {
     is_error: boolean;
     structured_output?: T;
     result?: string;
-    total_cost_usd?: number;
   };
   if (raw.is_error || raw.structured_output === undefined) {
     throw new Error(`claude: ${raw.result?.slice(0, 200) ?? "no structured output"}`);
   }
-  return { data: raw.structured_output, cost: raw.total_cost_usd ?? 0 };
+  return raw.structured_output;
 }

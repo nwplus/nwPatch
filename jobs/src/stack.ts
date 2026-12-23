@@ -163,14 +163,14 @@ export async function startStack(o: {
   }
 }
 
-// Each run's output goes to its own log. 30 minutes a run, then SIGKILL: docker run hands a
-// SIGTERM on to the container, whose first process may ignore it, and keeps waiting.
-function runDocker(args: string[], log: string) {
+// Each run's output goes to its own log. SIGKILL when its time is up: docker run hands a SIGTERM on to
+// the container, whose first process may ignore it, and keeps waiting.
+function runDocker(args: string[], log: string, timeout: number) {
   const fd = openSync(log, "a");
   try {
     execFileSync("docker", args, {
       stdio: ["ignore", fd, fd],
-      timeout: 30 * 60_000,
+      timeout,
       killSignal: "SIGKILL",
     });
     return true;
@@ -192,10 +192,11 @@ export function runE2e(
     outDir: string;
     uid: number;
     gid: number;
-    // When the job runs out of time, in ms. A second try starts only if it should end before then.
+    // When the job runs out of time, in ms. No run goes past it, so the steps after it still get to say
+    // what happened, and a second try starts only if it should end before then.
     deadline?: number;
   },
-  docker: (args: string[], log: string) => boolean = runDocker,
+  docker: (args: string[], log: string, timeout: number) => boolean = runDocker,
 ): { ok: boolean; reason: string | null } {
   mkdirSync(o.outDir, { recursive: true });
   const done = (ok: boolean, reason: string | null) => {
@@ -224,16 +225,20 @@ export function runE2e(
     databaseUrl: `postgres://${pg.user}:${pg.password}@127.0.0.1:${pg.port}/${e2e.db}`,
   };
   // A new database for each run, the way just e2e starts.
+  const deadline = o.deadline ?? Number.POSITIVE_INFINITY;
   const run = (name: "update" | "verify") => {
     const log = join(o.outDir, `e2e-${name}.log`);
+    // 30 minutes at most. execFileSync reads 0 as no limit.
+    const left = () => Math.max(1, Math.min(30 * 60_000, deadline - Date.now()));
     const ok =
-      docker(recreateDbArgs(pg, e2e.db), log) &&
-      docker(e2eArgs({ ...base, command: e2e[name] }), log);
+      docker(recreateDbArgs(pg, e2e.db), log, left()) &&
+      docker(e2eArgs({ ...base, command: e2e[name] }), log, left());
     console.log(`e2e ${name} ${ok ? "passed" : "failed"}`);
     return ok;
   };
   // The thread gets the failing flows, cut to the 300 characters publish takes for a reason.
   const failed = (name: "update" | "verify", reason: string) => {
+    if (Date.now() >= deadline) return "the job ran out of time before the e2e flows finished";
     const flows = failedFlows(readFileSync(join(o.outDir, `e2e-${name}.log`), "utf8"));
     const named = flows.length ? `${reason}: ${flows.join("; ")}` : reason;
     return named.length > 300 ? `${named.slice(0, 299)}…` : named;
@@ -251,7 +256,7 @@ export function runE2e(
   const started = Date.now();
   let reason = tryOnce();
   const took = Date.now() - started;
-  if (reason && Date.now() + took < (o.deadline ?? Number.POSITIVE_INFINITY)) {
+  if (reason && Date.now() + took < deadline) {
     console.log("e2e again: the first try failed");
     reason = tryOnce();
   } else if (reason) {

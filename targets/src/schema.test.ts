@@ -10,7 +10,6 @@ const RAW = {
   id: "api-site",
   name: "nwHacks 2027",
   repo: "nwplus/external-templates",
-  runner: "actions-public",
   branches: { staging: "nwhacks2027_dev", prod: "nwhacks2027_main" },
   phase: "promote",
   stack: {
@@ -71,8 +70,6 @@ describe("targets registry", () => {
     expect(targetSchema.safeParse({ ...fixture(), surprise: 1 }).success).toBe(false);
     expect(targetSchema.safeParse({ ...fixture(), phase: "beta" }).success).toBe(false);
     expect(targetSchema.safeParse({ ...fixture(), repo: "not a repo" }).success).toBe(false);
-    const runner = { ...fixture(), runner: "actions-private" };
-    expect(targetSchema.safeParse(runner).success).toBe(false);
   });
 
   it("allows TBD placeholders but not junk ids", () => {

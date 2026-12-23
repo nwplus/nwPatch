@@ -6,7 +6,6 @@ A new repo is a new file in `targets/`, not new code. Copy `targets/platform.yam
 
 - `id`, `name`: `hackcamp-2027`, `HackCamp 2027`. The name shows in Slack.
 - `repo`, `branches`: the repo and its staging and prod branches. These end up in URLs and git refs, so the schema only takes plain characters.
-- `runner`: `actions-public` is the only one built.
 - `private`: `true` for a private repo. Its code is checked out with a one-hour read token from the jobs App, and every step that runs its code prints fixed lines only (passed or failed, counts). Nothing from the repo reaches the public log or an artifact.
 - `phase`: `promote` (PRs always go into staging, and the bot never promotes: the thread says "on staging" once the deploy workflow succeeds for a commit that has the fix, and "live" once `branches.prod` contains the merge commit) or `frozen` (archived; the bot replies and does nothing). There's no sync PR anymore.
 - `slack.channels`: the devs' channel first, where every ticket's card goes, then the channels people report in (setup step 6 has what each one gets). With just one, it does both. Everything posted in a report channel goes to the model, replies under ordinary posts included, so list only channels made for reports, never a general organisers channel. A channel can belong to one target only. A QA thread in any other channel is registered at runtime with the Track QA thread shortcut.

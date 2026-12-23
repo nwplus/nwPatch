@@ -6,6 +6,7 @@ import { inspect } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clonePrivate, gitAuthEnv } from "../src/checkout.ts";
 import { fetchInputs } from "../src/fix.ts";
+import { mergeBase } from "../src/gate.ts";
 import { apiTarget, CHILD_ENV } from "./fixtures.ts";
 
 const TOKEN = `ghs_${"a".repeat(36)}`;
@@ -66,6 +67,29 @@ it("fetches the PR's branch too for a redo", () => {
   });
   expect(git(r.dir, "rev-parse", "refs/remotes/origin/hotfix/x")).toBe(r.tip("hotfix/x"));
   expect(git(r.dir, "rev-parse", "HEAD")).toBe(r.tip("main"));
+});
+
+// The token's revoked right after the clone, so a merge base past its depth has to come with it.
+it("fetches back to where an old PR left the base, however far main has moved since", () => {
+  const r = remote();
+  const bare = r.url.slice("file://".length);
+  const fork = git(bare, "merge-base", "main", "hotfix/x");
+  const commits = Array.from(
+    { length: 1300 },
+    (_, i) =>
+      `commit refs/heads/main\ncommitter t <t@t> ${1_700_000_000 + i} +0000\ndata 1\nx\n${i ? "" : "from refs/heads/main^0\n"}`,
+  );
+  execFileSync("git", ["fast-import", "--quiet"], { cwd: bare, input: commits.join("\n") });
+  clonePrivate({
+    remote: r.url,
+    ref: "main",
+    base: "main",
+    branch: "hotfix/x",
+    dir: r.dir,
+    token: TOKEN,
+  });
+  git(r.dir, "remote", "set-url", "origin", join(r.dir, "gone"));
+  expect(mergeBase(r.dir, "origin/hotfix/x")).toBe(fork);
 });
 
 it("fails with one fixed line and nothing from git", () => {

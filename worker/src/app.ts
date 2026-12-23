@@ -21,7 +21,7 @@ import { Hono } from "hono";
 import { type Blobs, baselineKey } from "./blobs.ts";
 import { canaryRoutes } from "./canary.ts";
 import { type Dispatch, INSTALLATION_TOKEN } from "./github.ts";
-import { grantRoutes, type OidcConfig, type ProxyConfig } from "./grants.ts";
+import { grantRoutes, type OidcConfig, type ProxyConfig, verifyOidc } from "./grants.ts";
 import { isMember, type Slack, safeEqual, verifyGithub, verifySlack } from "./slack.ts";
 import {
   type PressKind,
@@ -139,7 +139,9 @@ function pickTarget(d: Deps, channel: string) {
   return active.length === 1 ? active[0] : undefined;
 }
 
-const notInChannel = (e: unknown) => /not_in_channel|channel_not_found/.test(String(e));
+// missing_scope: a DM, which the bot can't be added to.
+const notInChannel = (e: unknown) =>
+  /not_in_channel|channel_not_found|missing_scope/.test(String(e));
 
 // Eyes as soon as it's read, so nobody thinks they're ignored. Nothing waits on it or stops if it fails.
 const eyes = (d: Deps, channel: string, timestamp: string) =>
@@ -212,6 +214,7 @@ async function note(
 
 // Everyone who reported this in a public channel (a duplicate's reporter too) hears how it's going in
 // the thread of their own post. The card, its buttons and the talk about the fix stay with the devs.
+// A ticket still on the bot's question lives in that thread itself, which gets its notes already.
 async function tellReporters(d: Deps, t: Ticket, text: string) {
   const target = targetOf(d, t);
   if (!target) return;
@@ -220,7 +223,8 @@ async function tellReporters(d: Deps, t: Ticket, text: string) {
   for (const id of [t.message_id, ...also.map((a) => a.message_id)]) {
     const m = await d.store.getMessage(id);
     const thread_ts = m && reporterThread(target, m);
-    if (thread_ts) threads.set(`${m.channel}-${thread_ts}`, { channel: m.channel, thread_ts });
+    if (thread_ts && (m.channel !== t.channel || thread_ts !== t.thread_ts))
+      threads.set(`${m.channel}-${thread_ts}`, { channel: m.channel, thread_ts });
   }
   // A post can make several tickets, so each line says which one it's about.
   const what = t.summary.length > 80 ? `${t.summary.slice(0, 79).trimEnd()}…` : t.summary;
@@ -231,7 +235,8 @@ async function tellReporters(d: Deps, t: Ticket, text: string) {
 }
 
 // The report's own reactions follow every ticket it made: a hammer while a fix is up for one (its PR
-// stays up through a follow-up), a check once they're all done.
+// stays up through a follow-up), a check once they're all done. One that closed as another ticket's
+// duplicate isn't done until that one is, and its lines say when.
 async function syncReactions(d: Deps, t: Ticket) {
   const all = await d.store.listTickets({ message_id: t.message_id });
   const { channel, ts } = sourceOf(t);
@@ -239,7 +244,8 @@ async function syncReactions(d: Deps, t: Ticket) {
     d.slack.call(`reactions.${method}`, { channel, timestamp: ts, name }).catch(() => {});
   const up = all.some((x) => x.state === "pr_open" || (x.state === "running" && x.pr_number));
   await react(up ? "add" : "remove", "hammer_and_wrench");
-  if (all.every((x) => !OPEN_STATES.includes(x.state))) await react("add", "white_check_mark");
+  if (all.every((x) => !OPEN_STATES.includes(x.state) && !x.duplicate_of))
+    await react("add", "white_check_mark");
 }
 
 const button = (text: string, action_id: string, value: string) => ({
@@ -384,16 +390,6 @@ export async function afterChange(d: Deps, before: Ticket, after: Ticket, outcom
     await settlePost(d, after, outcome ?? (after.state === "live" ? "Live" : "Closed")).catch(
       () => null,
     );
-  if (done || before.state === "pr_open" || after.state === "pr_open")
-    await syncReactions(d, after);
-  if (after.state === "claimed")
-    await tellReporters(d, after, `<@${after.claimed_by}> is working on this one.`);
-  if (after.state === "live")
-    await tellReporters(d, after, `fixed and live on ${areaOf(target, after)?.urls.prod}.`);
-  if (after.state === "closed") {
-    const how = outcome ?? "Closed";
-    await tellReporters(d, after, `${how.charAt(0).toLowerCase()}${how.slice(1)}.`);
-  }
   if (after.state === "failed") {
     const why = slackText(after.error ?? "the job failed");
     const off = !target || fixesOff(target, after.area);
@@ -432,10 +428,22 @@ export async function afterChange(d: Deps, before: Ticket, after: Ticket, outcom
     // Asked when a run ends or a reply comes in, not by the cron or resume.
     if ((await tryFollowup(d, after)) === "plan") await askForPlan(d, after);
   }
+  // The reporters last, since nothing above waits on them hearing.
+  if (done || before.state === "pr_open" || after.state === "pr_open")
+    await syncReactions(d, after);
+  if (after.state === "claimed")
+    await tellReporters(d, after, `<@${after.claimed_by}> is working on this one.`);
+  if (after.state === "live")
+    await tellReporters(d, after, `fixed and live on ${areaOf(target, after)?.urls.prod}.`);
+  if (after.state === "closed") {
+    const how = outcome ?? "Closed";
+    await tellReporters(d, after, `${how.charAt(0).toLowerCase()}${how.slice(1)}.`);
+  }
 }
 
+// Null when something else moved the ticket first, so there's nothing left to announce.
 async function move(d: Deps, t: Ticket, patch: TicketPatch, outcome?: string) {
-  const after = await d.store.updateTicket(t.id, patch);
+  const after = await d.store.updateTicket(t.id, patch, t.state);
   if (after) await afterChange(d, t, after, outcome);
   return after;
 }
@@ -527,7 +535,7 @@ async function onTicketThread(d: Deps, e: MessageEvent, tickets: Ticket[]) {
 }
 
 // A reply under a report in a public channel. Once a fix is out, one from its reporter, whoever claimed
-// it or a lead goes to that fix. False for any other, which gets triaged like a new report.
+// it or a lead goes to that fix. False for any other, which is an answer or a new report.
 async function onReportReply(d: Deps, e: MessageEvent, target: Target, thread: string) {
   const user = e.user as string;
   const theirs = (await d.store.ticketsReportedIn(e.channel, thread)).filter(
@@ -562,19 +570,23 @@ async function onMessage(d: Deps, e: MessageEvent, team?: string) {
         await intake(d, e.channel, e, qa.target, "qa_thread", e.user);
       return;
     }
+    // In a public channel first, since a post can make both a fix that's up and a question still open
+    // in this very thread.
+    if (target && e.channel !== devChannel(target) && (await isMember(d.slack, e.user)))
+      if (await onReportReply(d, e, target, thread)) return;
     const tickets = await d.store.ticketsInThread(e.channel, thread);
-    if (tickets.length) {
+    if (tickets.some((t) => OPEN_STATES.includes(t.state))) {
       if (await isMember(d.slack, e.user)) await onTicketThread(d, e, tickets);
       return;
     }
     // In a listed channel, a reply under an ordinary post (one the bot took in) counts like a
-    // QA-thread reply. That leaves out the bot's own posts.
+    // QA-thread reply, even once its ticket is done: it may not be fixed after all. That leaves out
+    // the bot's own posts.
     if (!target || !(await d.store.getMessage(`${e.channel}-${thread}`))) return;
   }
   // Talk in the dev channel isn't a report, unless it's the only channel.
-  if (!target || !takesReports(target, e.channel) || !(await isMember(d.slack, e.user))) return;
-  if (thread && (await onReportReply(d, e, target, thread))) return;
-  await intake(d, e.channel, e, target.id, "channel", e.user);
+  if (target && takesReports(target, e.channel) && (await isMember(d.slack, e.user)))
+    await intake(d, e.channel, e, target.id, "channel", e.user);
 }
 
 type ReactionEvent = {
@@ -606,12 +618,13 @@ async function onReaction(d: Deps, e: ReactionEvent) {
     return;
   }
   const t = candidates[0] as Ticket;
-  await move(
+  const moved = await move(
     d,
     t,
     { state: to, claimed_by: to === "claimed" ? e.user : t.claimed_by },
     to === "closed" ? `Closed by <@${e.user}>` : undefined,
   );
+  if (!moved) return;
   await note(
     d,
     t,
@@ -756,6 +769,8 @@ async function onPlanButton(
     if (t.state !== "pr_open" || !(await d.store.getSetting(`conflict:${t.id}`)))
       return reply("This PR has no conflict to redo.");
     if (await starting()) return reply("Already starting.");
+    // The PR may be from a run on the API key, and prepare only claims a press for a plan ticket.
+    await d.store.setAuth(t.id, "subscription");
     await d.store.addPress({ ticket: t.id, user: p.user.id, kind: "redo" });
     const sent = await d
       .dispatch("redo", { ticket_id: t.id, target: target.id, auth: "subscription" })
@@ -763,7 +778,10 @@ async function onPlanButton(
         () => true,
         () => false,
       );
-    if (!sent) return refused("redo");
+    if (!sent) {
+      await d.store.setAuth(t.id, t.auth);
+      return refused("redo");
+    }
     return note(d, t, `<@${p.user.id}> started a redo on the latest base, on their Claude plan.`);
   }
   const waiting = t.state === "queued" && !t.dispatched_at;
@@ -830,8 +848,8 @@ async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promis
     return;
   }
   if (action.action_id === "not_a_bug" && canMove(t.state, "closed")) {
-    await move(d, t, { state: "closed" }, `Closed as not a bug by <@${user}>`);
-    return note(d, t, `Closed as not a bug by <@${user}>.`);
+    const how = `Closed as not a bug by <@${user}>`;
+    if (await move(d, t, { state: "closed" }, how)) await note(d, t, `${how}.`);
   }
 }
 
@@ -897,6 +915,7 @@ async function githubHook(d: Deps, event: string, p: Record<string, unknown>) {
   if (!targets.length) return;
   const watch = (t: Target) => d.dispatch("watch", { target: t.id });
 
+  // A push to the base can put a merged fix on staging, or make an open PR conflict.
   if (event === "workflow_run") {
     const run = p.workflow_run as {
       conclusion: string;
@@ -913,7 +932,7 @@ async function githubHook(d: Deps, event: string, p: Record<string, unknown>) {
     for (const t of targets) {
       if (run.head_branch !== t.branches.staging && run.head_branch !== t.branches.prod) continue;
       const open = await d.store.listTickets({ target: t.id, open: true });
-      if (open.some((x) => x.state === "merged")) await watch(t);
+      if (open.some((x) => x.state === "merged" || x.state === "pr_open")) await watch(t);
     }
     return;
   }
@@ -929,9 +948,10 @@ async function githubHook(d: Deps, event: string, p: Record<string, unknown>) {
 }
 
 // Every 5 minutes: fail jobs past their time limit, resend lost dispatches, drain the queue and
-// waiting follow-ups, and start the watcher while a fix is out.
+// waiting follow-ups. Once an hour: the watcher, and old picks.
 export async function tick(d: Deps, now = new Date()) {
   const ago = (ms: number) => new Date(now.getTime() - ms).toISOString();
+  const hourly = now.getUTCMinutes() < 5;
   // A Slack error (no usergroups:read until the app is reinstalled) keeps the last saved copy, and
   // the next tick tries again.
   await refreshLeadGroups(d, now).catch((e: unknown) =>
@@ -986,11 +1006,15 @@ export async function tick(d: Deps, now = new Date()) {
     }
     await drainQueue(d, target);
     for (const t of open) if (t.state === "pr_open") await tryFollowup(d, t);
-    // While a fix is out (its PR open, or merged and waiting on the deploy), the
-    // watcher runs from here: without the App there are no webhooks, and GitHub's cron runs late.
-    if (open.some((t) => t.state === "pr_open" || t.state === "merged"))
+    // The jobs App's webhooks start the watcher on merges, deploys and pushes to the base. This is for
+    // the ones that never came, or a dispatch GitHub dropped: anything still out, or done with its
+    // branch still there.
+    if (!hourly) continue;
+    const recent = await d.store.listTickets({ target: target.id, since: ago(2 * 86_400_000) });
+    if (recent.some((t) => t.state === "pr_open" || t.state === "merged" || t.branch))
       await d.dispatch("watch", { target: target.id });
   }
+  if (!hourly) return;
   // A reply nobody picked a ticket for in a week won't be picked now. Its key ends in the reply's ts.
   const week = now.getTime() / 1000 - 7 * 86_400;
   for (const key of await d.store.settingKeys("pick:"))
@@ -1104,6 +1128,7 @@ export function createApp(d: Deps) {
         target: q.target,
         message_id: q.message_id,
         open: q.open === "1",
+        since: q.since,
       }),
     );
   });
@@ -1144,10 +1169,12 @@ export function createApp(d: Deps) {
     if (b.state !== undefined && (!isState(b.state) || !canMove(t.state, b.state))) {
       return c.json({ error: `can't move ${t.state} to ${String(b.state)}`, ticket: t }, 409);
     }
-    const after = await d.store.updateTicket(t.id, pick(b));
+    const patch = pick(b);
+    const after = await d.store.updateTicket(t.id, patch, patch.state && t.state);
+    if (!after) return c.json({ error: "the ticket just moved", ticket: t }, 409);
     // How a close or a go-live ended, for the ticket's post; not a stored field.
     const outcome = typeof b.outcome === "string" ? b.outcome.slice(0, 200) : undefined;
-    if (after) d.defer(afterChange(d, t, after, outcome));
+    d.defer(afterChange(d, t, after, outcome));
     return c.json(after);
   });
   // The watcher saw the fix on staging. It says so in the ticket's thread, and the reporters hear it
@@ -1155,7 +1182,6 @@ export function createApp(d: Deps) {
   api.post("/tickets/:id/staged", async (c) => {
     const t = await d.store.getTicket(c.req.param("id"));
     if (!t) return c.notFound();
-    await d.store.setSetting(`staged:${t.id}`, JSON.stringify({ at: new Date().toISOString() }));
     const url = areaOf(targetOf(d, t), t)?.urls.staging;
     d.defer(tellReporters(d, t, `fixed on staging, ${url}. It goes live with the next release.`));
     return c.body(null, 204);
@@ -1201,15 +1227,17 @@ export function createApp(d: Deps) {
     return c.body(null, 204);
   });
 
-  // prepare asks here before a run on the owner's plan: is there an unused press of theirs for it?
+  // prepare asks here before a run on the owner's plan: is there an unused press of theirs for it? Its
+  // OIDC token says which run is asking. The API secret is a GitHub secret, so it can't be enough to
+  // claim a press for some other run.
   api.post("/tickets/:id/claim-press", async (c) => {
     const t = await d.store.getTicket(c.req.param("id"));
-    const { run_id, kind } = await c.req.json<{ run_id?: string; kind?: string }>();
-    if (t?.auth !== "subscription" || !run_id || !isPressKind(kind)) {
-      return c.text("no press", 409);
-    }
+    const { jwt, kind } = await c.req.json<{ jwt?: string; kind?: string }>();
+    if (t?.auth !== "subscription" || !jwt || !isPressKind(kind)) return c.text("no press", 409);
+    const claims = await verifyOidc(d, jwt, d.oidc);
+    if (!claims) return c.text("not a run of the ticket workflow", 409);
     const since = new Date(Date.now() - 3_600_000).toISOString();
-    const owner = await d.store.claimPress(t.id, kind, run_id, since);
+    const owner = await d.store.claimPress(t.id, kind, String(claims.run_id), since);
     if (!owner || owner !== d.planOwner) return c.text("no press by the plan's owner", 409);
     await d.store.setPlanOwner(t.id, owner);
     return c.json({ owner });

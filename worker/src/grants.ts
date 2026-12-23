@@ -384,13 +384,14 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
   });
 
   // The owner's own Claude token, for a run on their plan. The run has to have claimed a press of
-  // theirs, which only their click in Slack makes, so nothing else that reaches here gets it. Once.
+  // theirs, which only their click in Slack makes, so nothing else that reaches here gets it. Once per
+  // run, for good: a re-run in Actions would be a second run on one press.
   app.get("/grant/plan-token", async (c) => {
     const x = await lookup(bearer(c.req.header("authorization")));
     if (!x) return c.text("unauthorized", 401);
     const by = await d.store.pressBy(x.t.id, x.g.run_id);
     if (!d.secrets.plan || !by || by !== d.planOwner) return c.text("no press for this run", 403);
-    if (!(await d.store.lease(`plan_token:${x.g.hash}`, x.g.expires, Date.now())))
+    if (!(await d.store.lease(`plan_token:${x.g.run_id}`, Number.MAX_SAFE_INTEGER, Date.now())))
       return c.text("this run already took it", 429);
     return c.json({ token: d.secrets.plan });
   });

@@ -73,6 +73,16 @@ describe("what Claude Code signs in with", () => {
     expect(out).toBe("tok-123");
   });
 
+  it("stops a Claude Code that ignores being asked to", async () => {
+    const bin = fakeClaude("trap '' TERM; while :; do sleep 0.1; done");
+    const started = Date.now();
+    const env = { PATH: `${bin}:${process.env.PATH}` };
+    await expect(runClaude([], "", { env, timeoutMs: 100, graceMs: 100 })).rejects.toThrow(
+      "claude exited null",
+    );
+    expect(Date.now() - started).toBeLessThan(4000);
+  });
+
   it("hands back Claude Code's exit when it quits before reading the whole prompt", async () => {
     const bin = fakeClaude("echo nope >&2; exit 1");
     // Bigger than a pipe's buffer, so the write is still going when it exits.
@@ -99,30 +109,44 @@ describe("what Claude Code signs in with", () => {
     expect(existsSync(mark)).toBe(false);
   });
 
-  it("becomes Claude Code's API key for the Worker's proxy on an API run", () => {
+  // An API run, with this on the pipe where its grant goes.
+  const runApi = (credential: string) => {
     const dir = mkdtempSync(join(tmpdir(), "run-"));
+    const saw = join(dir, "saw");
     const bin = fakeClaude(
-      `printf '%s %s' "$ANTHROPIC_API_KEY" "$ANTHROPIC_BASE_URL" > ${join(dir, "saw")}\necho '{"subtype":"success","is_error":false,"num_turns":1}'`,
+      `printf '%s %s' "$ANTHROPIC_API_KEY" "$ANTHROPIC_BASE_URL" > ${saw}\necho '{"subtype":"success","is_error":false,"num_turns":1}'`,
     );
     const run = `const { runAgent } = await import(${JSON.stringify(AGENT)});
       const r = await runAgent({ prompt: "x", cwd: ${JSON.stringify(dir)}, reportDir: ${JSON.stringify(dir)},
         budgetUsd: 1, transcript: ${JSON.stringify(join(dir, "t.json"))} });
       console.log(r.ok);`;
     // A shell's pipe, as in the workflow: node's own stdio pipes are sockets.
-    const r = spawnSync(
-      "sh",
-      ["-c", 'printf grant-1 | "$0" --input-type=module -e "$1"', process.execPath, run],
-      {
-        encoding: "utf8",
-        env: {
-          PATH: `${bin}:${process.env.PATH}`,
-          HOTFIX_AUTH: "api",
-          ANTHROPIC_BASE_URL: "https://w.test/anthropic",
-        },
+    const pipe = 'printf "$2" | "$0" --input-type=module -e "$1"';
+    const r = spawnSync("sh", ["-c", pipe, process.execPath, run, credential], {
+      encoding: "utf8",
+      env: {
+        PATH: `${bin}:${process.env.PATH}`,
+        HOTFIX_AUTH: "api",
+        ANTHROPIC_BASE_URL: "https://w.test/anthropic",
       },
-    );
+    });
+    return { r, saw: existsSync(saw) ? readFileSync(saw, "utf8") : null };
+  };
+
+  it("becomes Claude Code's API key for the Worker's proxy on an API run", () => {
+    const grant = "0a".repeat(24);
+    const { r, saw } = runApi(grant);
     expect(r.stdout, r.stderr).toBe("true\n");
-    expect(readFileSync(join(dir, "saw"), "utf8")).toBe("grant-1 https://w.test/anthropic");
+    expect(saw).toBe(`${grant} https://w.test/anthropic`);
+  });
+
+  // An API run's credential goes in Claude Code's env, where the agent user can read it.
+  it("never puts a plan's token there, whatever mode the run thinks it's in", () => {
+    const { r, saw } = runApi("sk-ant-oat01-fake");
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("that isn't a grant");
+    expect(r.stderr).not.toContain("sk-ant-oat01-fake");
+    expect(saw).toBeNull();
   });
 
   // Runs runAgent in its own node so tokenPipe reads a fifo, not vitest's stdin.
@@ -146,7 +170,7 @@ describe("what Claude Code signs in with", () => {
     });
     return JSON.parse(String(r.stdout));
   };
-  const refused = { ok: false, cost: 0, error: "plan token refused", limit: null };
+  const refused = { ok: false, error: "plan token refused", limit: null };
 
   it("calls a refused plan token that, whether Claude Code exits 0 or 1", () => {
     expect(runPlan("Not logged in · Please run /login", 0)).toMatchObject({ ...refused, turns: 1 });

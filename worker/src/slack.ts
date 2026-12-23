@@ -51,6 +51,11 @@ export type Slack = {
   call<T = Record<string, unknown>>(method: string, args: Record<string, unknown>): Promise<T>;
 };
 
+// Slack says how long to wait when it's asked too much at once. Without the wait, a report that came in
+// right then would be lost: Slack got its 200 already, so it won't send it again. The Worker has 30
+// seconds after that 200.
+const MAX_WAIT_S = 10;
+
 export function slackClient(token: string, fetcher: typeof fetch = fetch): Slack {
   return {
     async call(method, args) {
@@ -62,11 +67,18 @@ export function slackClient(token: string, fetcher: typeof fetch = fetch): Slack
       for (const [k, v] of Object.entries(all)) {
         if (v !== undefined) body.set(k, typeof v === "string" ? v : JSON.stringify(v));
       }
-      const res = await fetcher(`https://slack.com/api/${method}`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body,
-      });
+      const send = () =>
+        fetcher(`https://slack.com/api/${method}`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+          body,
+        });
+      let res = await send();
+      for (let tries = 0; res.status === 429 && tries < 2; tries++) {
+        const wait = Number(res.headers.get("retry-after")) || 1;
+        await new Promise((r) => setTimeout(r, Math.min(wait, MAX_WAIT_S) * 1000));
+        res = await send();
+      }
       const json = (await res.json()) as { ok: boolean; error?: string };
       if (!json.ok) throw new Error(`slack ${method}: ${json.error}`);
       return json as never;

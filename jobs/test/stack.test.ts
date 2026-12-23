@@ -253,6 +253,7 @@ it("prints one fixed line and exits 0 when it can't list the changed baselines",
 describe("runE2e", () => {
   const printed = () => vi.spyOn(console, "log").mockImplementation(() => undefined);
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -266,15 +267,20 @@ describe("runE2e", () => {
       times = Number.POSITIVE_INFINITY,
       deadline,
       output = "PLATFORM OUTPUT\n",
-    }: { times?: number; deadline?: number; output?: string } = {},
+      each = 0,
+    }: { times?: number; deadline?: number; output?: string; each?: number } = {},
   ) {
     const reportDir = folder("report");
     if (gate !== undefined) writeFileSync(join(reportDir, "gate.json"), JSON.stringify(gate));
     const outDir = join(folder("temp"), "hotfix-e2e");
     const calls: { args: string[]; log: string }[] = [];
+    const timeouts: number[] = [];
     let failed = 0;
-    const docker = (args: string[], log: string) => {
+    const docker = (args: string[], log: string, timeout: number) => {
+      // Each call takes this long, on a clock of its own.
+      if (each) vi.setSystemTime(Date.now() + each);
       calls.push({ args, log });
+      timeouts.push(timeout);
       appendFileSync(log, output);
       const fails = fail !== undefined && args.at(-1) === stack.e2e[fail] && failed < times;
       if (fails) failed++;
@@ -283,7 +289,7 @@ describe("runE2e", () => {
     const o = { stack, checkout: "/w/target", reportDir, outDir, uid: 1001, gid: 1002, deadline };
     const run = () => runE2e(o, docker);
     const e2e = () => JSON.parse(readFileSync(join(outDir, "e2e.json"), "utf8"));
-    return { reportDir, outDir, calls, run, e2e };
+    return { reportDir, outDir, calls, timeouts, run, e2e };
   }
 
   it("skips without calling docker unless the gate passed in a plain file", () => {
@@ -375,7 +381,9 @@ describe("runE2e", () => {
 
   it("doesn't try again when the second try would end past the deadline", () => {
     const log = printed();
-    const s = setup({ ok: true }, "verify", { times: 1, deadline: Date.now() });
+    vi.useFakeTimers();
+    const deadline = Date.now() + 50_000;
+    const s = setup({ ok: true }, "verify", { times: 1, deadline, each: 10_000 });
     const settle = "the e2e baselines didn't settle: the second run failed";
     expect(s.run()).toEqual({ ok: false, reason: settle });
     expect(s.calls).toHaveLength(4);
@@ -384,6 +392,32 @@ describe("runE2e", () => {
       "e2e verify failed",
       "e2e not tried again: the job is near its time limit",
     ]);
+  });
+
+  // Stopped at the deadline, a run says nothing about the fix.
+  it("says it ran out of time instead of blaming the fix", () => {
+    printed();
+    vi.useFakeTimers();
+    const deadline = Date.now() + 15_000;
+    const s = setup({ ok: true }, "update", { deadline, each: 10_000 });
+    const reason = "the job ran out of time before the e2e flows finished";
+    expect(s.run()).toEqual({ ok: false, reason });
+  });
+
+  // Past the job's own limit GitHub kills it, and the thread only hears that no result came back.
+  it("gives no run longer than the job has left, or than 30 minutes", () => {
+    printed();
+    const late = setup({ ok: true }, undefined, { deadline: Date.now() + 60_000 });
+    late.run();
+    expect(late.timeouts).toHaveLength(4);
+    expect(late.timeouts.every((t) => t > 0 && t <= 60_000)).toBe(true);
+    const past = setup({ ok: true }, undefined, { deadline: Date.now() - 1 });
+    past.run();
+    // 0 would mean no limit at all.
+    expect(new Set(past.timeouts)).toEqual(new Set([1]));
+    const local = setup({ ok: true });
+    local.run();
+    expect(new Set(local.timeouts)).toEqual(new Set([30 * 60_000]));
   });
 
   // The flows go to the thread through the result, never to this public log.

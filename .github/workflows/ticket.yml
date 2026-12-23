@@ -80,6 +80,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      # Says which run it is when it claims the owner's press.
+      id-token: write
     outputs:
       go: ${{ steps.prepare.outputs.go }}
       repo: ${{ steps.prepare.outputs.repo }}

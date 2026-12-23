@@ -81,7 +81,6 @@ export const targetSchema = z.strictObject({
   id: z.string().regex(/^[a-z0-9-]+$/),
   name: z.string(),
   repo: z.string().regex(/^[\w-]+\/[\w.-]+$/),
-  runner: z.enum(["actions-public"]),
   branches: z.strictObject({ staging: branch, prod: branch }),
   phase: z.enum(PHASES),
   // Cloned with a read token, and no step prints its code: the bot's logs are public.
@@ -106,7 +105,6 @@ export const targetSchema = z.strictObject({
 export type Target = z.infer<typeof targetSchema>;
 export type Stack = Target["stack"];
 export type Area = Target["areas"][number];
-export type Kind = (typeof KINDS)[number];
 
 export function parseTargets(raw: unknown[]): Target[] {
   const targets = raw.map((r) => targetSchema.parse(r));
