@@ -32,3 +32,28 @@ jobs:
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
+
+  # On GitHub's own image, since a copy of it can miss a folder they leave open.
+  sandbox:
+    name: agent sandbox
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+      - run: |
+          sudo sysctl -w kernel.yama.ptrace_scope=1
+          sudo apt-get update > /dev/null
+          sudo apt-get install -y --no-install-recommends socat dnsmasq-base ipset acl > /dev/null
+          echo registry.npmjs.org > "$RUNNER_TEMP/egress-hosts"
+      - run: scripts/agent-sandbox.sh hotfix-agent "$RUNNER_TEMP/egress-hosts"
+      # The script only checks the folders on PATH, so this goes through everything in both.
+      - run: |
+          open="$(sudo -u hotfix-agent find /opt /usr -xdev ! -type l -writable -print -quit 2>/dev/null || true)"
+          [ -z "$open" ] || { echo "the agent user can write to $open"; exit 1; }

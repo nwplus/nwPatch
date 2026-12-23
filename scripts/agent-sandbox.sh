@@ -14,9 +14,10 @@ if sudo -l -U "$user" 2>/dev/null | grep -q "may run"; then
 fi
 uid="$(id -u "$user")"
 
-# GitHub's image leaves these open to everyone, and the runner's own node is in one. Later steps run as
-# the runner, some with sudo, so a fake command left there by the agent's code would run as them.
-sudo chmod -R o-w /opt /usr/share
+# GitHub's image leaves a lot of folders in both open to everyone (/usr/local/bin is one), and the runner's
+# own commands are in them. Later steps run as the runner, some with sudo, so a fake command left there by
+# the agent's code would run as them.
+sudo chmod -R o-w /opt /usr
 
 # dnsmasq answers the user's DNS, and puts the IPs of every listed host (and its subdomains) into
 # an ipset as it answers, so hosts whose IPs rotate stay reachable. Everything else is NXDOMAIN.

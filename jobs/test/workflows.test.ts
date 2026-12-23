@@ -294,11 +294,11 @@ describe("workflow secrets", () => {
     expect(JSON.stringify(ticket.jobs.fix)).toMatch(/apt-get install[^"]*\bdnsmasq-base ipset\b/);
   });
 
-  // GitHub's image leaves /opt open to everyone, with the runner's node in it, so the agent's code could
-  // leave a sudo there for the runner's next step.
+  // GitHub's image leaves /opt and a lot of /usr open to everyone, /usr/local/bin included, so the
+  // agent's code could leave a sudo there for the runner's next step.
   it("shuts the agent user out of the runner's tool folders before it runs anything", () => {
     const script = readFileSync(join(DIR, "../../scripts/agent-sandbox.sh"), "utf8");
-    const shut = script.indexOf("sudo chmod -R o-w /opt /usr/share");
+    const shut = script.search(/^sudo chmod -R o-w \/opt \/usr$/m);
     expect(shut).toBeGreaterThan(-1);
     expect(shut).toBeLessThan(script.indexOf("as_user()"));
     const check = script.match(/^IFS=: read -ra folders[\s\S]*?^done$/m)?.[0] ?? "";
