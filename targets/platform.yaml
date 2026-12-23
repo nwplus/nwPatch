@@ -5,7 +5,7 @@ private: true            # cloned with a read token, and nothing prints its code
 branches: { staging: main, prod: prod }
 phase: promote
 slack:
-  channels: [C0CRWNBB2M8]   # one for now; put the dev channel's id first to split them (setup step 6)
+  channels: [C0B1486JYM9, C0CRWNBB2M8]   # #team-dev gets the cards, #nwpatching is where people report
   lead_group: dev   # everyone in @dev leads too, on top of this list
   leads:
     - U08QV6FQ75G   # Geoff, dev director
