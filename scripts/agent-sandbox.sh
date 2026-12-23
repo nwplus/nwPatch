@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sets up the user a run on the owner's Claude plan runs the agent and the target's build as:
+# Sets up the user the agent and the target's build run as:
 # no sudo, and outbound traffic limited to the hosts in <hosts file> (one a line).
 # usage: scripts/agent-sandbox.sh <user> <hosts file>
 set -euo pipefail
@@ -13,6 +13,10 @@ if sudo -l -U "$user" 2>/dev/null | grep -q "may run"; then
   exit 1
 fi
 uid="$(id -u "$user")"
+
+# GitHub's image leaves these open to everyone, and the runner's own node is in one. Later steps run as
+# the runner, some with sudo, so a fake command left there by the agent's code would run as them.
+sudo chmod -R o-w /opt /usr/share
 
 # dnsmasq answers the user's DNS, and puts the IPs of every listed host (and its subdomains) into
 # an ipset as it answers, so hosts whose IPs rotate stay reachable. Everything else is NXDOMAIN.
@@ -84,4 +88,19 @@ for sock in /run/systemd/resolve/io.systemd.Resolve /run/dbus/system_bus_socket;
   [[ -S "$sock" ]] && as_user socat -u OPEN:/dev/null "UNIX-CONNECT:$sock" && fail "the agent user can reach systemd-resolved"
 done
 [[ "$(sysctl -n kernel.yama.ptrace_scope 2>/dev/null || echo 0)" -ge 1 ]] || fail "the agent can ptrace the runner"
+# Nor any folder above one the runner's commands come from, which it could swap for its own.
+IFS=: read -ra folders <<< "$PATH"
+for folder in "${folders[@]}"; do
+  while [[ "$folder" == /?* ]]; do
+    as_user test -w "$folder" && fail "the agent user can write to $folder, which is on the runner's PATH"
+    folder="$(dirname "$folder")"
+  done
+done
+# What Claude Code signs in with goes in on a pipe like this one, next to the target's own code running as
+# the same user. The runner made it, so that code can't open it.
+{ sleep 3 | sudo -n -u "$user" sleep 3; } >/dev/null 2>&1 &
+sleep 1
+pid="$(pgrep -nu "$user" -x sleep)" || fail "the pipe check didn't start"
+as_user test -r "/proc/$pid/fd/0" && fail "the agent user can open the runner's pipe"
+wait
 echo "sandbox ready for $user"

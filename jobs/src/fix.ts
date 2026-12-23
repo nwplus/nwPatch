@@ -16,7 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { Area, Stack, Target } from "@nwplus/hotfix-targets";
-import { baseBranch, gatePaths } from "@nwplus/hotfix-targets/helpers";
+import { baseBranch, gatePaths, reporterThread } from "@nwplus/hotfix-targets/helpers";
 import { getTarget } from "@nwplus/hotfix-targets/load";
 import {
   BASELINE_MAX_BYTES,
@@ -24,7 +24,6 @@ import {
   planButton,
   slackDecode,
 } from "@nwplus/hotfix-targets/shared";
-import { assertRunner } from "./adapters.ts";
 import { runAgent, transcriptPath } from "./agent.ts";
 import { clonePrivate, revokeToken } from "./checkout.ts";
 import {
@@ -61,9 +60,6 @@ import {
 } from "./prompt.ts";
 import { plansOn } from "./report.ts";
 import { changedBaselines, PG_CONTAINER, postgresArgs, runE2e, startStack } from "./stack.ts";
-
-// A Slack user id, checked before it goes into an environment name.
-export const PLAN_OWNER_ID = /^U[A-Z0-9]{8,12}$/;
 
 // A private target's branch shows up in public logs, and a section or cause slug can describe the
 // bug, so its name is only the ticket's id.
@@ -200,7 +196,7 @@ export type Inputs = {
   files: { name: string; source: "slack"; url: string }[];
   images: number[];
   hashes: string[];
-  // Private targets only ever run on a plan, and later steps keep their code out of public logs.
+  // Cloned with prepare's read token, and later steps keep its code out of public logs.
   private: boolean;
   // A redo: the PR head the watcher saw conflicting. Publish only force-pushes over that head.
   head?: string;
@@ -222,8 +218,8 @@ type ThreadMessage = {
 // The prepare job: its own VM, never runs the agent or the target's code, so it can hold the
 // Slack and API secrets. The fix job gets only what this stores. A blocked ticket is
 // marked failed with the reason, and the Worker posts it with a Retry button.
-// auth subscription: a run on the plan owner's Claude plan. It only goes ahead if the Worker has an
-// unused press of the owner's button for this ticket, so a hand-made dispatch can't use the token.
+// auth subscription: a run on the bot owner's own Claude plan. It only goes ahead if the Worker has an
+// unused press of theirs for this ticket, and the fix job can't get the token without one either.
 // A crash leaves a fix where Retry reaches it, and a follow-up or redo back on its open PR.
 export async function prepare(ticketId: string, followupTs?: string, auth = "api", redo = false) {
   try {
@@ -242,11 +238,10 @@ async function prepareRun(
   followupTs?: string,
   auth = "api",
   redo = false,
-): Promise<(Inputs & { plan_owner: string | null }) | null> {
+): Promise<Inputs | null> {
   const ticket = await api<Ticket>(`/tickets/${ticketId}`);
   if (!ticket) return null;
   const target = getTarget(ticket.target);
-  assertRunner(target);
   const area = target.areas.find((a) => a.id === ticket.area) ?? (target.areas[0] as Area);
   const mode = redo ? "redo" : followupTs ? "followup" : "fix";
   // Fixes are off here (risk never): nothing runs, whatever the force flag or press, and a ticket
@@ -258,43 +253,22 @@ async function prepareRun(
   }
   const fail = (error: string) =>
     api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "failed", error } });
-  // Whose plan: only ever the presser, as the Worker confirms from the unused press it holds.
-  // Nothing in the dispatch names an owner, and nothing falls back to anyone else's plan.
   const plan = auth === "subscription";
-  // A private repo never runs on the club's key, so an API run goes back to the plan button.
-  if (target.private && !plan) {
-    const pressed = mode === "fix" && ticket.state === "queued";
-    if (pressed) await api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "routed" } });
-    const text = "This repo is private, so its fixes only run on a lead's Claude plan.";
-    await threadPost(
-      ticket,
-      text,
-      pressed
-        ? [
-            { type: "section", text: { type: "mrkdwn", text } },
-            { type: "actions", elements: [planButton(ticket.id)] },
-          ]
-        : undefined,
-    );
-    return null;
-  }
-  let planOwner: string | null = null;
   if (plan) {
     const claimed =
       ticket.auth === "subscription"
         ? await api<{ owner?: string }>(`/tickets/${ticket.id}/claim-press`, {
             method: "POST",
-            body: { run_id: need("GITHUB_RUN_ID"), kind: mode },
+            body: { jwt: await oidcToken(), kind: mode },
           }).catch(() => null)
         : null;
-    planOwner = claimed?.owner && PLAN_OWNER_ID.test(claimed.owner) ? claimed.owner : null;
-    if (!planOwner) {
+    if (!claimed?.owner) {
       // A refused press goes back to routed with the button, like the budget check below.
       const pressed = mode === "fix" && ticket.auth === "subscription" && ticket.state === "queued";
       if (pressed)
         await api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "routed" } });
       const text =
-        "A run on a Claude plan was asked for without a connected lead's press, so it didn't start.";
+        "A run on a Claude plan was asked for without its owner's press, so it didn't start.";
       await threadPost(
         ticket,
         text,
@@ -329,7 +303,7 @@ async function prepareRun(
       (!forced && s.spent_today >= s.per_day_usd && "today's budget is used up") ||
       (target.phase === "frozen" && "the site is archived");
     if (blocked === "today's budget is used up" && (await plansOn()).on) {
-      // With plans connected, a ticket the API budget can't cover waits for someone's button.
+      // With a plan set up, a ticket the API budget can't cover waits for its button.
       await api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "routed" } });
       const text = `Not starting on the API: ${blocked}.`;
       await threadPost(ticket, text, [
@@ -355,6 +329,7 @@ async function prepareRun(
   const item = JSON.parse(ticket.item || "{}") as {
     image_files?: { name: string; url: string }[];
     same_cause?: string | null;
+    answer?: string;
   };
   const files: Inputs["files"] = [];
   const images: number[] = [];
@@ -374,22 +349,32 @@ async function prepareRun(
   for (const f of [...(item.image_files ?? []), ...also].slice(0, 8)) await add(f.name, f.url);
 
   const thread: Job["thread"] = [];
-  // A follow-up reads the whole thread: its text, and every member's PNG in it as an image. A fix
-  // reads what people added under the ticket while it waited (a platform ticket waits for a press),
-  // so the report itself and the bot's posts stay out, and it still runs if the thread is gone.
-  if (mode !== "redo" && ticket.channel && ticket.thread_ts) {
-    const r = await slack<{ messages: ThreadMessage[] }>("conversations.replies", {
-      channel: ticket.channel,
-      ts: ticket.thread_ts,
-      limit: 200,
-    }).catch((e: unknown) => {
-      if (mode === "fix") return { messages: [] };
-      throw e;
-    });
+  // The ticket's own thread, and the reporter's when their report is in a public channel: what people
+  // added, with every member's PNG as an image, in the order they wrote it. A follow-up also gets the
+  // bot's side of the ticket's thread. A fix runs without either thread if it's gone.
+  if (mode !== "redo") {
+    const theirs = loaded && reporterThread(target, loaded);
+    const messages: ThreadMessage[] = [];
+    for (const { channel, ts, whole } of [
+      { channel: ticket.channel, ts: ticket.thread_ts, whole: mode === "followup" },
+      { channel: loaded?.channel, ts: theirs, whole: false },
+    ]) {
+      if (!channel || !ts) continue;
+      const r = await slack<{ messages: ThreadMessage[] }>("conversations.replies", {
+        channel,
+        ts,
+        limit: 200,
+      }).catch((e: unknown) => {
+        if (!whole) return { messages: [] };
+        throw e;
+      });
+      // The report itself is in the prompt already.
+      const added = (m: ThreadMessage) => !m.bot_id && `${channel}-${m.ts}` !== ticket.message_id;
+      messages.push(...(whole ? r.messages : r.messages.filter(added)));
+    }
+    messages.sort((a, b) => Number(a.ts) - Number(b.ts));
     const leads = await leadsOf(target);
-    for (const m of r.messages) {
-      if (mode === "fix" && (m.bot_id || `${ticket.channel}-${m.ts}` === ticket.message_id))
-        continue;
+    for (const m of messages) {
       const author = m.bot_id ? "the bot" : leads.includes(m.user ?? "") ? "lead" : "member";
       thread.push({ author, text: slackDecode(m.text ?? "") });
       for (const f of m.files ?? []) {
@@ -416,7 +401,12 @@ async function prepareRun(
     base: baseBranch(target),
     branch,
     repo: target.repo,
-    text: loaded?.text ?? ticket.summary,
+    text: [
+      loaded?.text ?? ticket.summary,
+      item.answer && `When the bot asked for more, they wrote:\n${item.answer}`,
+    ]
+      .filter(Boolean)
+      .join("\n\n"),
     thread,
     files,
     images,
@@ -425,7 +415,7 @@ async function prepareRun(
     head: conflict?.head,
   };
   await api(`/tickets/${ticket.id}/inputs`, { method: "PUT", body: inputs });
-  return { ...inputs, plan_owner: planOwner };
+  return inputs;
 }
 
 // prepare's read token for a private target, for the fix job to take once (or the canary's, at
@@ -485,6 +475,8 @@ export function baseBaselines(cwd: string, baselines: string, conflicts: string[
 }
 
 const grantFile = () => join(need("RUNNER_TEMP"), "hotfix-grant");
+// What Claude Code signs in with, which the Agent step pipes to it. Only the runner can read it.
+export const credentialFile = () => join(need("RUNNER_TEMP"), "hotfix-credential");
 // The e2e step's results, where only the runner can write. Both e2e and send run as the runner.
 export const e2eFolder = () => join(need("RUNNER_TEMP"), "hotfix-e2e");
 // fetch's copy of the job for the commands run as the runner (db, e2e, send), out of the agent
@@ -529,8 +521,23 @@ export async function fetchInputs(ticketId: string, dir: string, checkout?: stri
   };
   writeJson(join(dir, "job.json"), job);
   writeJson(jobCopy(), job);
-  // After the job's written: send runs even when this step fails, and with the job and this reason
-  // it hands publish a result saying so, rather than none.
+  // From here a failure leaves its reason: send runs even when this step fails, and with the job and
+  // a reason it hands publish a result saying so, rather than none.
+  // An API run signs in to the Worker's proxy with its grant, and a plan run to Anthropic with the
+  // owner's token, which the Worker gives only the run that claimed their press.
+  let credential = token;
+  if (inputs.ticket.auth === "subscription") {
+    const res = await fetch(`${worker}/grant/plan-token`, { headers: grantAuth() });
+    if (!res.ok) {
+      const error = "the Worker didn't hand over the plan token";
+      writeJson(join(dir, "agent.json"), { ok: false, error });
+      throw new Error(`${error} (${res.status})`);
+    }
+    credential = ((await res.json()) as { token: string }).token;
+    // Nothing prints it, and if something ever did, GitHub would star it out of this public log.
+    if (process.env.GITHUB_ACTIONS) console.log(`::add-mask::${credential}`);
+  }
+  writeFileSync(credentialFile(), credential, { mode: 0o600 });
   if (inputs.private) {
     if (!checkout) throw new Error("the private checkout needs a folder");
     try {
@@ -539,7 +546,8 @@ export async function fetchInputs(ticketId: string, dir: string, checkout?: stri
       const { token } = (await res.json()) as { token: string };
       try {
         clonePrivate({
-          remote: `https://github.com/${inputs.repo}.git`,
+          // From the target file, not the inputs: those come from the Worker, by way of the API secret.
+          remote: `https://github.com/${getTarget(inputs.ticket.target).repo}.git`,
           ref: inputs.mode === "followup" ? inputs.branch : inputs.base,
           base: inputs.base,
           branch: inputs.mode === "redo" ? inputs.branch : undefined,
@@ -730,9 +738,6 @@ if (import.meta.main) {
       const t = getTarget(inputs.ticket.target);
       output("private", String(!!t.private));
       output("auth", auth);
-      // The only source of the plan environment's name: the presser, as the Worker confirmed.
-      if (inputs.plan_owner && PLAN_OWNER_ID.test(inputs.plan_owner))
-        output("plan_owner", inputs.plan_owner);
     }
   } else if (cmd === "read-token" && a) {
     await handOverReadToken(`/tickets/${a}`, need("READ_TOKEN"));

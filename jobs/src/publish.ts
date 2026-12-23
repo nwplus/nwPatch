@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { Area, Stack, Target } from "@nwplus/hotfix-targets";
+import type { Area, Stack } from "@nwplus/hotfix-targets";
 import { gatePaths } from "@nwplus/hotfix-targets/helpers";
 import { getTarget } from "@nwplus/hotfix-targets/load";
 import {
@@ -25,17 +25,7 @@ import {
   mergeBase,
   touches,
 } from "./gate.ts";
-import {
-  api,
-  apiBytes,
-  apiText,
-  github,
-  need,
-  react,
-  slack,
-  type Ticket,
-  threadPost,
-} from "./lib.ts";
+import { api, apiBytes, apiText, github, need, slack, type Ticket, threadPost } from "./lib.ts";
 import { sizeTable } from "./pr-size.ts";
 import { plansOn } from "./report.ts";
 
@@ -217,15 +207,9 @@ export function resetText(resets: string | null) {
   return resets ? ` It resets ${slackText(resets)}.` : "";
 }
 
-// A plan out of usage isn't a failure: the ticket waits again with the buttons, so the same lead
-// can press later or someone else can use their own plan.
-async function planLimit(
-  t: Ticket,
-  target: Target,
-  mode: Inputs["mode"],
-  resets: string | null,
-  refused = false,
-) {
+// A plan out of usage isn't a failure: the ticket waits again with the buttons, so its owner can press
+// later, or someone else can take it on their own plan.
+async function planLimit(t: Ticket, mode: Inputs["mode"], resets: string | null, refused = false) {
   await api(`/tickets/${t.id}`, {
     method: "PATCH",
     body: {
@@ -242,8 +226,8 @@ async function planLimit(
     : { user: {} as { real_name?: string; profile?: { display_name?: string } } };
   const name = slackText(user.profile?.display_name || user.real_name || "Someone");
   const text = refused
-    ? `${name}'s Claude plan token was refused, so it has expired or been revoked. They can reconnect it (setup step 8) and press again, or use your own plan.`
-    : `${name}'s Claude plan hit its usage limit.${resetText(resets)} Press again later, or use your own plan.`;
+    ? `${name}'s Claude plan token was refused, so it has expired or been revoked. They can store a new one (setup step 8) and press again. Open in Claude Code on the ticket's post still runs on yours.`
+    : `${name}'s Claude plan hit its usage limit.${resetText(resets)} They can press again later. Open in Claude Code on the ticket's post still runs on yours.`;
   const again =
     mode === "redo"
       ? [redoButton(t.id)]
@@ -258,9 +242,7 @@ async function planLimit(
         : [
             planButton(t.id),
             // Fix it anyway runs on the API, so only while the Worker holds the agent's key.
-            ...((await plansOn()).api && !target.private
-              ? [button("Fix it anyway", "fix_anyway", t.id)]
-              : []),
+            ...((await plansOn()).api ? [button("Fix it anyway", "fix_anyway", t.id)] : []),
           ];
   await threadPost(t, text, [
     { type: "section", text: { type: "mrkdwn", text } },
@@ -274,11 +256,6 @@ const button = (text: string, action_id: string, value: string) => ({
   action_id,
   value,
 });
-
-export const splitMessageId = (id: string) => {
-  const i = id.indexOf("-");
-  return [id.slice(0, i), id.slice(i + 1)] as const;
-};
 
 // Runs on a fresh VM: applies the patch, gates it again with trusted code, then pushes. It never
 // runs the patched code, so its tokens never meet anything the agent touched. Anything unexpected
@@ -330,9 +307,9 @@ async function publishRun(ticketId: string, checkout: string) {
   if (!parsed.success) return fail("the fix job didn't hand back a result");
   const result: Result = parsed.data;
   if (result.agent_limit && t.auth === "subscription")
-    return planLimit(t, target, inputs.mode, result.agent_limit.resets);
+    return planLimit(t, inputs.mode, result.agent_limit.resets);
   if (t.auth === "subscription" && !result.agent_ok && result.agent_error === "plan token refused")
-    return planLimit(t, target, inputs.mode, null, true);
+    return planLimit(t, inputs.mode, null, true);
   if (!result.agent_ok) return fail(`the agent stopped (${result.agent_error ?? "unknown"})`);
   // The summary goes in Slack and the PR. A run that commits nothing posts it too, so a lead sees
   // what the agent found, like where a fix it couldn't make belongs.
@@ -469,8 +446,6 @@ async function publishRun(ticketId: string, checkout: string) {
       `${summary}\n<${pr.html_url}|Draft PR>${followup ? " (new commit)" : ""}.${reRecorded}`,
     );
   }
-  const [channel, ts] = splitMessageId(t.message_id);
-  if (channel && ts) await react(channel, ts, "hammer_and_wrench");
 }
 
 if (import.meta.main) {

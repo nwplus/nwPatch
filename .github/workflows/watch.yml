@@ -1,8 +1,7 @@
 name: watch
 
-# The Worker starts this every 5 minutes while a fix is out, and the GitHub App's webhooks (once
-# installed) on merges and deploys. The cron is only a backstop: scheduled runs can start late, and
-# switch off after 60 days without repo activity.
+# The Worker starts this: from the jobs App's webhooks on the bot's PRs and on each deploy, and once an
+# hour while a fix is out, for any of those that got lost.
 # Every run checks all of a target's open PRs, so runs share one queue and a dropped one loses nothing.
 on:
   repository_dispatch:
@@ -13,8 +12,6 @@ on:
         description: Target id, or "all"
         required: false
         default: all
-  schedule:
-    - cron: "*/10 * * * *"
 
 permissions: {}
 

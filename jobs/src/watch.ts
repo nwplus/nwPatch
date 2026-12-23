@@ -1,8 +1,7 @@
 import type { Area } from "@nwplus/hotfix-targets";
 import { getTarget, loadTargets } from "@nwplus/hotfix-targets/load";
 import { redoButton } from "@nwplus/hotfix-targets/shared";
-import { api, github, react, type Ticket, threadPost } from "./lib.ts";
-import { splitMessageId } from "./publish.ts";
+import { api, github, type Ticket, threadPost } from "./lib.ts";
 import { plansOn } from "./report.ts";
 
 type Pr = {
@@ -15,17 +14,6 @@ type Pr = {
   head: { sha: string };
   base: { ref: string };
 };
-
-// One source message can hold many tickets; its reaction follows all of them.
-export async function syncReactions(messageId: string) {
-  const tickets = await api<Ticket[]>(`/tickets?message_id=${encodeURIComponent(messageId)}`);
-  const [channel, ts] = splitMessageId(messageId);
-  if (!tickets.length || !channel || !ts) return;
-  const anyOpen = tickets.some((t) => t.state === "pr_open");
-  const done = tickets.every((t) => t.state === "live" || t.state === "closed");
-  await react(channel, ts, "hammer_and_wrench", anyOpen);
-  if (done) await react(channel, ts, "white_check_mark");
-}
 
 // Whether `ref` has the commit in its history. The commit is a 40-hex SHA, so only the ref needs encoding.
 export async function contains(repo: string, commit: string, ref: string) {
@@ -97,11 +85,9 @@ export async function watch(ticketId: string, now = Date.now()) {
   }
 
   if (pr.state === "closed" && !pr.merged) {
-    const outcome = "Closed: the PR was closed without merging";
-    if (t.state === "pr_open" && (await move(t, { state: "closed", outcome }))) {
+    const outcome = "Closed, since its PR was closed without merging";
+    if (t.state === "pr_open" && (await move(t, { state: "closed", outcome })))
       await say("The PR was closed without merging, so this ticket is closed.");
-      await syncReactions(t.message_id);
-    }
     return;
   }
 
@@ -129,7 +115,6 @@ export async function watch(ticketId: string, now = Date.now()) {
     // Nothing reads the note once it's live, so it goes before the post a Slack error could stop.
     await api(staged, { method: "DELETE" }).catch(() => null);
     await say(`Live on ${area.urls.prod}`);
-    await syncReactions(t.message_id);
     return;
   }
   // Fixes land on staging first. A person promotes prod later, so there's no deploy-failed message.
@@ -141,6 +126,8 @@ export async function watch(ticketId: string, now = Date.now()) {
   ).workflow_runs;
   if (deploy && (await contains(target.repo, merge, deploy.head_sha))) {
     await api(staged, { method: "PUT", body: { at: new Date(now).toISOString() } });
+    // The Worker tells the reporters.
+    await api(`/tickets/${t.id}/staged`, { method: "POST" });
     await say(`On staging: ${area.urls.staging}`);
   }
 }
@@ -152,7 +139,7 @@ export async function due(targetId?: string) {
   for (const t of loadTargets().filter(
     (x) => x.phase !== "frozen" && (!targetId || x.id === targetId),
   )) {
-    for (const x of await api<Ticket[]>(`/tickets?target=${t.id}`)) {
+    for (const x of await api<Ticket[]>(`/tickets?target=${t.id}&since=${recent}`)) {
       if (!x.pr_number) continue;
       if (
         x.state === "pr_open" ||

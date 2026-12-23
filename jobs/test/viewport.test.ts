@@ -1,8 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  defaultViewport,
+  type Device,
   fromScreenshot,
-  fromWords,
   HALF,
   inferViewport,
   LAPTOP,
@@ -23,6 +22,7 @@ describe("viewport inference", () => {
   });
 
   it("falls back to the words", () => {
+    const fromWords = (words: string, device: Device) => inferViewport([], words, device);
     expect(fromWords("breaks if half screen", "laptop")).toEqual(HALF);
     expect(fromWords("on mobile the frames overlap", "unknown")).toEqual(PHONE);
     expect(fromWords("cut off at 375px", "phone")).toEqual({ width: 375, height: 852 });
@@ -58,11 +58,5 @@ describe("viewport inference", () => {
     expect(
       inferViewport([{ w: 800, h: 600 }], "800x600 crop, broken at 1024x768", "unknown"),
     ).toEqual({ width: 1024, height: 768 });
-  });
-
-  it("picks a fallback by device", () => {
-    expect(defaultViewport("phone")).toEqual(PHONE);
-    expect(defaultViewport("laptop")).toEqual(LAPTOP);
-    expect(defaultViewport(null)).toEqual(LAPTOP);
   });
 });

@@ -1,22 +1,24 @@
 import { describe, expect, it } from "vitest";
 import {
   canMove,
+  claudeUrl,
   isState,
   OPEN_STATES,
-  pingOwners,
+  pingOwner,
   planButton,
   redoButton,
   STATES,
   slackDecode,
   slackText,
+  ticketBlocks,
 } from "./shared.ts";
 
-describe("pingOwners", () => {
+describe("pingOwner", () => {
   const actions = (...elements: unknown[]) => [{ type: "actions", elements }];
 
-  it("mentions the plan owners on a post only they can act on", () => {
-    const out = pingOwners("Stopped.", actions(redoButton("abc123")), ["U0OWNER001", "U0OWNER002"]);
-    const ping = "<@U0OWNER001> <@U0OWNER002>, this waits for your Claude plan.";
+  it("mentions the plan's owner on a post only they can act on", () => {
+    const out = pingOwner("Stopped.", actions(redoButton("abc123")), "U0OWNER001");
+    const ping = "<@U0OWNER001>, this waits for your Claude plan.";
     expect(out.text).toBe(`${ping} Stopped.`);
     expect(out.blocks?.at(-1)).toEqual({
       type: "context",
@@ -24,12 +26,57 @@ describe("pingOwners", () => {
     });
   });
 
-  it("leaves every other post alone, and skips ids that aren't Slack users", () => {
+  it("leaves every other post alone, and all of them with no plan set up", () => {
     const other = actions({ type: "button", action_id: "not_a_bug" });
-    expect(pingOwners("Hi", other, ["U0OWNER001"])).toEqual({ text: "Hi", blocks: other });
-    expect(pingOwners("Hi", undefined, ["U0OWNER001"])).toEqual({ text: "Hi", blocks: undefined });
+    expect(pingOwner("Hi", other, "U0OWNER001")).toEqual({ text: "Hi", blocks: other });
+    expect(pingOwner("Hi", undefined, "U0OWNER001")).toEqual({ text: "Hi", blocks: undefined });
     const plan = actions(planButton("abc123"));
-    expect(pingOwners("Hi", plan, ["<!channel>", ""])).toEqual({ text: "Hi", blocks: plan });
+    expect(pingOwner("Hi", plan, null)).toEqual({ text: "Hi", blocks: plan });
+  });
+});
+
+describe("Open in Claude Code", () => {
+  const t = {
+    id: "abc123",
+    kind: "site-bug",
+    section: "judging",
+    device: "phone",
+    browser: "Safari",
+    viewport: "393x852",
+    summary: "the rubric says evaulate",
+    state: "routed" as const,
+  };
+  const link = "https://slack.test/archives/C1/p100";
+  const prompt = (url: string) => new URL(url).searchParams.get("prompt") ?? "";
+
+  it("opens the repo with the ticket, the report and its link filled in", () => {
+    const url = claudeUrl("nwplus/platform", t, "it says evaulate & more?", link);
+    expect(url.startsWith("https://claude.ai/code?")).toBe(true);
+    expect(new URL(url).searchParams.get("repositories")).toBe("nwplus/platform");
+    for (const part of ["abc123", t.summary, "judging, phone, 393x852, Safari", link])
+      expect(prompt(url)).toContain(part);
+    expect(prompt(url)).toContain("it says evaulate & more?");
+  });
+
+  it("stays within the 3,000 characters Slack takes, cutting only the report", () => {
+    // Each of these takes 12 characters once encoded, and half of one can't be encoded at all.
+    const url = claudeUrl("nwplus/platform", t, "\u{1f41b}".repeat(5000), link);
+    expect(url.length).toBeLessThanOrEqual(3000);
+    expect(prompt(url)).toContain(link);
+    expect(prompt(url)).toContain("\u{1f41b}\u{1f41b}");
+  });
+
+  it("shows on a ticket someone could take, never where fixes are off or it's done", () => {
+    const has = (state: string, fixes = true) =>
+      JSON.stringify(
+        ticketBlocks(
+          { ...t, state: state as "routed" },
+          { fixes, claude: "https://claude.ai/code" },
+        ),
+      ).includes("open_claude");
+    expect(["routed", "triaged", "failed"].map((s) => has(s))).toEqual([true, true, true]);
+    expect(["queued", "running", "pr_open", "closed"].some((s) => has(s))).toBe(false);
+    expect(has("routed", false)).toBe(false);
   });
 });
 

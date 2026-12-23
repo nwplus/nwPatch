@@ -25,6 +25,8 @@ export type Loaded = Report & {
   thread_ts: string | null;
   user: string;
   target: string;
+  // qa_thread, channel or shortcut.
+  source: string;
   // The needs_info ticket this message answers, if it does.
   ticket: string | null;
 };
@@ -111,6 +113,7 @@ export async function loadMessage(
     thread_ts: string | null;
     user: string;
     target: string;
+    source: string;
     ticket: string | null;
     triaged_at: string | null;
   } | null>(`/messages/${encodeURIComponent(messageId)}`);
@@ -195,6 +198,7 @@ export async function loadMessage(
     thread_ts: row.thread_ts,
     user: row.user,
     target: row.target,
+    source: row.source,
     ticket: row.ticket ?? null,
     text: slackDecode(msg.text ?? ""),
     author: who(row.user),

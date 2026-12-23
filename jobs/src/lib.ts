@@ -11,7 +11,7 @@ import type { Target } from "@nwplus/hotfix-targets";
 import {
   hasPlanButton,
   numbered,
-  pingOwners,
+  pingOwner,
   type Ticket,
   ticketNumber,
 } from "@nwplus/hotfix-targets/shared";
@@ -115,11 +115,19 @@ export async function slack<T = Record<string, unknown>>(
   for (const [k, v] of Object.entries(all)) {
     if (v !== undefined) body.set(k, typeof v === "string" ? v : JSON.stringify(v));
   }
-  const res = await fetch(`https://slack.com/api/${method}`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${need("SLACK_BOT_TOKEN")}` },
-    body,
-  });
+  const send = () =>
+    fetch(`https://slack.com/api/${method}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${need("SLACK_BOT_TOKEN")}` },
+      body,
+    });
+  let res = await send();
+  // Slack takes about one post a second in a channel, and a report of sixteen things makes sixteen.
+  for (let tries = 0; res.status === 429 && tries < 5; tries++) {
+    const wait = Number(res.headers.get("retry-after")) || 1;
+    await new Promise((r) => setTimeout(r, Math.min(wait, 60) * 1000));
+    res = await send();
+  }
   const json = (await res.json()) as { ok: boolean; error?: string };
   if (!json.ok) throw new Error(`slack ${method}: ${json.error}`);
   return json as T;
@@ -166,13 +174,13 @@ export async function post(
   extra: Record<string, unknown> = {},
 ) {
   // A failed lookup only skips the ping, never the post.
-  const owners = hasPlanButton(blocks)
-    ? ((await api<{ owners?: string[] }>("/plans").catch(() => null))?.owners ?? [])
-    : [];
+  const owner = hasPlanButton(blocks)
+    ? ((await api<{ owner?: string | null }>("/plans").catch(() => null))?.owner ?? null)
+    : null;
   return slack<{ ts: string }>("chat.postMessage", {
     channel,
     thread_ts: thread ?? undefined,
-    ...pingOwners(text, blocks, owners),
+    ...pingOwner(text, blocks, owner),
     ...extra,
   });
 }
@@ -194,11 +202,10 @@ export async function threadPost(
   return post(t.channel, t.thread_ts, line.text, line.blocks, extra);
 }
 
-export async function react(channel: string, ts: string, name: string, on = true) {
+export async function react(channel: string, ts: string, name: string) {
   try {
-    await slack(on ? "reactions.add" : "reactions.remove", { channel, timestamp: ts, name });
+    await slack("reactions.add", { channel, timestamp: ts, name });
   } catch (e) {
-    // Already there (or already gone) is fine.
-    if (!/already_reacted|no_reaction/.test(String(e))) throw e;
+    if (!/already_reacted/.test(String(e))) throw e;
   }
 }

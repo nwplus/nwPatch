@@ -1,11 +1,12 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inspect } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clonePrivate, gitAuthEnv } from "../src/checkout.ts";
 import { fetchInputs } from "../src/fix.ts";
+import { mergeBase } from "../src/gate.ts";
 import { apiTarget, CHILD_ENV } from "./fixtures.ts";
 
 const TOKEN = `ghs_${"a".repeat(36)}`;
@@ -66,6 +67,29 @@ it("fetches the PR's branch too for a redo", () => {
   });
   expect(git(r.dir, "rev-parse", "refs/remotes/origin/hotfix/x")).toBe(r.tip("hotfix/x"));
   expect(git(r.dir, "rev-parse", "HEAD")).toBe(r.tip("main"));
+});
+
+// The token's revoked right after the clone, so a merge base past its depth has to come with it.
+it("fetches back to where an old PR left the base, however far main has moved since", () => {
+  const r = remote();
+  const bare = r.url.slice("file://".length);
+  const fork = git(bare, "merge-base", "main", "hotfix/x");
+  const commits = Array.from(
+    { length: 1300 },
+    (_, i) =>
+      `commit refs/heads/main\ncommitter t <t@t> ${1_700_000_000 + i} +0000\ndata 1\nx\n${i ? "" : "from refs/heads/main^0\n"}`,
+  );
+  execFileSync("git", ["fast-import", "--quiet"], { cwd: bare, input: commits.join("\n") });
+  clonePrivate({
+    remote: r.url,
+    ref: "main",
+    base: "main",
+    branch: "hotfix/x",
+    dir: r.dir,
+    token: TOKEN,
+  });
+  git(r.dir, "remote", "set-url", "origin", join(r.dir, "gone"));
+  expect(mergeBase(r.dir, "origin/hotfix/x")).toBe(fork);
 });
 
 it("fails with one fixed line and nothing from git", () => {
@@ -247,7 +271,7 @@ it("leaves the bot's baselines out of a stack target's follow-up diff", () => {
 describe("fetch for a private target", () => {
   const inputs = {
     mode: "fix",
-    ticket: { id: "abc123", target: "platform", section: null },
+    ticket: { id: "abc123", target: "platform", section: null, auth: "api" },
     base: "main",
     branch: "hotfix/x-abc123",
     repo: "nwplus/platform",
@@ -260,10 +284,13 @@ describe("fetch for a private target", () => {
   };
   let calls: string[] = [];
   let readToken: () => Response;
+  let planToken: () => Response;
 
   beforeEach(() => {
     calls = [];
     readToken = () => Response.json({ token: TOKEN });
+    planToken = () => Response.json({ token: "sk-ant-oat01-fake" });
+    inputs.ticket.auth = "api";
     vi.stubEnv("WORKER_URL", "https://worker.test");
     vi.stubEnv("RUNNER_TEMP", mkdtempSync(join(tmpdir(), "temp-")));
     vi.stubEnv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://oidc.test/token?api-version=2.0");
@@ -278,6 +305,7 @@ describe("fetch for a private target", () => {
       if (url.endsWith("/oidc/exchange")) return Response.json({ token: "grant" });
       if (url.endsWith("/grant/inputs")) return Response.json({ inputs });
       if (url.endsWith("/grant/read-token")) return readToken();
+      if (url.endsWith("/grant/plan-token")) return planToken();
       return new Response(null, { status: 204 });
     });
   });
@@ -312,6 +340,48 @@ describe("fetch for a private target", () => {
       ok: false,
       error: "the target couldn't be cloned",
     });
+  });
+
+  const credential = () =>
+    readFileSync(join(String(process.env.RUNNER_TEMP), "hotfix-credential"), "utf8");
+  const fetchIt = async () => {
+    const dir = mkdtempSync(join(tmpdir(), "report-"));
+    // The clone fails here (no network), after the credential's in place.
+    await expect(fetchInputs("abc123", dir, join(dir, "target"))).rejects.toThrow();
+    return dir;
+  };
+
+  it("leaves an API run its grant to sign in with, and never asks for the plan token", async () => {
+    await fetchIt();
+    expect(credential()).toBe("grant");
+    expect(calls.filter((c) => c.includes("plan-token"))).toEqual([]);
+  });
+
+  it("leaves a plan run the owner's token, for the runner alone, and has GitHub hide it", async () => {
+    inputs.ticket.auth = "subscription";
+    vi.stubEnv("GITHUB_ACTIONS", "true");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await fetchIt();
+    expect(credential()).toBe("sk-ant-oat01-fake");
+    const file = join(String(process.env.RUNNER_TEMP), "hotfix-credential");
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(log.mock.calls).toEqual([["::add-mask::sk-ant-oat01-fake"]]);
+    log.mockRestore();
+  });
+
+  it("stops with a reason for the thread when the Worker won't hand the plan token over", async () => {
+    inputs.ticket.auth = "subscription";
+    planToken = () => new Response("no press for this run", { status: 403 });
+    const dir = mkdtempSync(join(tmpdir(), "report-"));
+    await expect(fetchInputs("abc123", dir, join(dir, "target"))).rejects.toThrow(
+      "the Worker didn't hand over the plan token (403)",
+    );
+    expect(JSON.parse(readFileSync(join(dir, "agent.json"), "utf8"))).toEqual({
+      ok: false,
+      error: "the Worker didn't hand over the plan token",
+    });
+    // It stops there, before the read token and the clone.
+    expect(calls.filter((c) => c.includes("read-token"))).toEqual([]);
   });
 
   it("stops with a fixed line without a folder to clone into, or without a token", async () => {

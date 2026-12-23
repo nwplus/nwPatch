@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { createApp } from "../src/app.ts";
+import { createApp, tick } from "../src/app.ts";
 import { D1Store } from "../src/store.ts";
 import {
   api,
@@ -21,8 +21,7 @@ import {
 
 // Just enough of D1 on node:sqlite to run D1Store; sqlite here is in-process, so this
 // overcounts the CPU the real Worker spends (D1 runs elsewhere).
-function d1(): D1Database {
-  const db = new DatabaseSync(":memory:");
+function d1(db = new DatabaseSync(":memory:")): D1Database {
   const dir = join(import.meta.dirname, "../migrations");
   for (const f of readdirSync(dir).sort()) db.exec(readFileSync(join(dir, f), "utf8"));
   const statement = (sql: string, args: unknown[] = []) => ({
@@ -42,7 +41,7 @@ function d1(): D1Database {
 const RUNS = 10;
 const BATCHES = 5;
 
-// The median of a few batches, so one slow moment on a shared CI runner doesn't fail the build.
+// The quickest of a few batches: a busy CI runner only ever adds time, never takes any off.
 async function cpuMs(fn: (i: number) => Promise<unknown>) {
   let i = 0;
   await fn(i++); // warm up the JIT once, like a warm isolate
@@ -53,7 +52,7 @@ async function cpuMs(fn: (i: number) => Promise<unknown>) {
     const used = process.cpuUsage(start);
     batches.push((used.user + used.system) / 1000 / RUNS);
   }
-  return batches.sort((a, b) => a - b)[Math.floor(BATCHES / 2)] as number;
+  return Math.min(...batches);
 }
 
 // A model response cut into 10,000 small chunks, usage at both ends.
@@ -266,4 +265,26 @@ describe("CPU per request", () => {
       expect(ms, name).toBeLessThan(8);
     }
   }, 60_000);
+});
+
+// D1's free plan counts every row a query reads, and the cron runs 288 times a day, so it looks up
+// what's waiting and never reads through a table that only grows.
+it("never reads through all the messages or tickets from the cron", async () => {
+  const db = new DatabaseSync(":memory:");
+  const store = new D1Store(d1(db));
+  const queries = new Set<string>();
+  const raw = (store as unknown as { db: D1Database }).db;
+  const prepare = raw.prepare.bind(raw);
+  raw.prepare = (sql: string) => {
+    queries.add(sql);
+    return prepare(sql);
+  };
+  await tick(makeDeps(store).deps, new Date("2026-12-23T10:00:00Z"));
+  expect(queries.size).toBeGreaterThan(5);
+  const scans = [...queries].flatMap((sql) =>
+    (db.prepare(`explain query plan ${sql}`).all() as { detail: string }[])
+      .filter((r) => /^SCAN (?!settings)/.test(r.detail))
+      .map((r) => `${r.detail}: ${sql.slice(0, 80)}`),
+  );
+  expect(scans).toEqual([]);
 });

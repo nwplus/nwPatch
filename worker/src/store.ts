@@ -1,4 +1,4 @@
-import { OPEN_STATES, type Ticket } from "@nwplus/hotfix-targets/shared";
+import { OPEN_STATES, type State, type Ticket } from "@nwplus/hotfix-targets/shared";
 
 export type { Ticket };
 
@@ -57,7 +57,6 @@ export const TICKET_FIELDS = [
   "pr_url",
   "pr_opened_at",
   "error",
-  "digested_at",
   "also",
   "dispatched_at",
 ] as const satisfies (keyof Ticket)[];
@@ -66,7 +65,10 @@ export type TicketPatch = Partial<Pick<Ticket, (typeof TICKET_FIELDS)[number]>>;
 export type NewTicket = Pick<Ticket, "message_id" | "target" | "kind" | "state" | "summary"> &
   TicketPatch & { ticket_key?: string | null };
 
-export type TicketQuery = { target?: string; open?: boolean; message_id?: string };
+// A ticket with who reported it.
+export type ReportedTicket = Ticket & { reporter: string };
+// since: open tickets, plus any that changed after it.
+export type TicketQuery = { target?: string; open?: boolean; since?: string; message_id?: string };
 export type NewMessage = Omit<Message, "triaged_at" | "dispatched_at" | "resent" | "created_at">;
 
 // The one storage seam: D1 now, Postgres later when this moves onto the platform box.
@@ -84,9 +86,10 @@ export interface Store {
   getQaThread(channel: string, ts: string): Promise<QaThread | null>;
   createTicket(t: NewTicket): Promise<{ ticket: Ticket; created: boolean }>;
   getTicket(id: string): Promise<Ticket | null>;
-  updateTicket(id: string, patch: TicketPatch): Promise<Ticket | null>;
+  updateTicket(id: string, patch: TicketPatch, from?: State): Promise<Ticket | null>;
   listTickets(q: TicketQuery): Promise<Ticket[]>;
   ticketsInThread(channel: string, threadTs: string): Promise<Ticket[]>;
+  ticketsReportedIn(channel: string, threadTs: string): Promise<ReportedTicket[]>;
   ticketsForItem(channel: string, ts: string): Promise<Ticket[]>;
   ticketByPr(target: string, pr: number): Promise<Ticket | null>;
   staleRunning(before: string): Promise<Ticket[]>;
@@ -111,9 +114,7 @@ export interface Store {
   addPress(p: { ticket: string; user: string; kind: PressKind }): Promise<void>;
   claimPress(ticket: string, kind: PressKind, runId: string, since: string): Promise<string | null>;
   setPlanOwner(ticket: string, owner: string): Promise<void>;
-  planOwnerRows(): Promise<{ user: string; connected_at: string }[]>;
-  addPlanOwner(user: string, connectedAt: string): Promise<boolean>;
-  removePlanOwner(user: string): Promise<boolean>;
+  pressBy(ticket: string, runId: string): Promise<string | null>;
 }
 
 const now = () => new Date().toISOString();
@@ -133,9 +134,10 @@ export const today = (at = new Date()) => {
 
 // An earlier message from the same person in the same thread (or the post the thread hangs off)
 // that triage hasn't finished. This one waits for it (up to the hold), so its triage sees the
-// ticket that one made.
+// ticket that one made. The + keeps SQLite off the channel's index: few messages are untriaged, and a
+// channel can hold thousands.
 const HELD =
-  "exists (select 1 from messages e where e.channel = m.channel and (e.thread_ts is m.thread_ts or e.ts = m.thread_ts) and e.user = m.user and e.ts < m.ts and e.triaged_at is null and e.created_at > ?)";
+  "exists (select 1 from messages e where +e.channel = m.channel and (e.thread_ts is m.thread_ts or e.ts = m.thread_ts) and e.user = m.user and e.ts < m.ts and e.triaged_at is null and e.created_at > ?)";
 
 function newId() {
   const bytes = crypto.getRandomValues(new Uint8Array(6));
@@ -144,6 +146,15 @@ function newId() {
 
 const pickFields = (patch: TicketPatch) =>
   Object.keys(patch).filter((k) => (TICKET_FIELDS as readonly string[]).includes(k));
+
+// Lists leave out inputs, a whole thread per ticket: over many tickets, reading them would use up the
+// 10 ms of CPU a request gets.
+const LISTED = [
+  ...TICKET_FIELDS,
+  ...["id", "ticket_key", "message_id", "target", "cost_usd", "run_id", "running_at", "auth"],
+  ...["plan_owner", "created_at", "updated_at", "null as inputs"],
+].join(", ");
+const OPEN = `state in (${OPEN_STATES.map((s) => `'${s}'`).join(", ")})`;
 
 export class D1Store implements Store {
   private db: D1Database;
@@ -294,7 +305,9 @@ export class D1Store implements Store {
   }
 
   // Leaving running revokes the ticket's grants; entering it starts the job clock; queued means not dispatched yet.
-  async updateTicket(id: string, patch: TicketPatch) {
+  // from: only if the ticket is still in this state, or null. Of two moves at once (a double-click, a
+  // reaction while the watcher runs), one goes through and gets announced.
+  async updateTicket(id: string, patch: TicketPatch, from?: State) {
     const cols = pickFields(patch);
     if (cols.length) {
       const sets = [...cols.map((c) => `${c} = ?`), "updated_at = ?"];
@@ -305,13 +318,22 @@ export class D1Store implements Store {
       }
       if (patch.state === "queued" && !cols.includes("dispatched_at"))
         sets.push("dispatched_at = null");
+      const only = from ? " and state = ?" : "";
+      const args = from ? [...values, id, from] : [...values, id];
       const stmts = [
-        this.db.prepare(`update tickets set ${sets.join(", ")} where id = ?`).bind(...values, id),
+        this.db.prepare(`update tickets set ${sets.join(", ")} where id = ?${only}`).bind(...args),
       ];
       if (patch.state && patch.state !== "running") {
-        stmts.push(this.db.prepare("update grants set revoked = 1 where ticket = ?").bind(id));
+        stmts.push(
+          this.db
+            .prepare(
+              "update grants set revoked = 1 where ticket = ? and exists (select 1 from tickets where id = ticket and state != 'running')",
+            )
+            .bind(id),
+        );
       }
-      await this.db.batch(stmts);
+      const [r] = await this.db.batch(stmts);
+      if (from && !r?.meta.changes) return null;
     }
     return this.getTicket(id);
   }
@@ -327,8 +349,12 @@ export class D1Store implements Store {
       where.push("message_id = ?");
       args.push(q.message_id);
     }
-    if (q.open) where.push(`state in (${OPEN_STATES.map((s) => `'${s}'`).join(", ")})`);
-    const sql = `select * from tickets ${where.length ? `where ${where.join(" and ")}` : ""} order by created_at limit 500`;
+    if (q.open) where.push(OPEN);
+    if (q.since) {
+      where.push(`(${OPEN} or updated_at > ?)`);
+      args.push(q.since);
+    }
+    const sql = `select ${LISTED} from tickets ${where.length ? `where ${where.join(" and ")}` : ""} order by created_at limit 500`;
     return (
       await this.db
         .prepare(sql)
@@ -343,6 +369,18 @@ export class D1Store implements Store {
         .prepare("select * from tickets where channel = ? and thread_ts = ? order by rowid")
         .bind(channel, threadTs)
         .all<Ticket>()
+    ).results;
+  }
+
+  // Made from a post or from a reply under it, wherever their cards are.
+  async ticketsReportedIn(channel: string, threadTs: string) {
+    return (
+      await this.db
+        .prepare(
+          "select t.*, m.user as reporter from messages m join tickets t on t.message_id = m.id where m.id = ? or (m.channel = ? and m.thread_ts = ?) order by t.rowid",
+        )
+        .bind(`${channel}-${threadTs}`, channel, threadTs)
+        .all<ReportedTicket>()
     ).results;
   }
 
@@ -561,29 +599,12 @@ export class D1Store implements Store {
       .run();
   }
 
-  async planOwnerRows() {
+  // Whose press this very run claimed.
+  async pressBy(ticket: string, runId: string) {
     const r = await this.db
-      .prepare("select user, connected_at from plan_owners")
-      .all<{ user: string; connected_at: string }>();
-    return r.results;
-  }
-
-  // True when the row is new; an existing one only gets its connected_at moved.
-  async addPlanOwner(user: string, connectedAt: string) {
-    const r = await this.db
-      .prepare("insert or ignore into plan_owners (user, connected_at) values (?, ?)")
-      .bind(user, connectedAt)
-      .run();
-    if (r.meta.changes > 0) return true;
-    await this.db
-      .prepare("update plan_owners set connected_at = ? where user = ?")
-      .bind(connectedAt, user)
-      .run();
-    return false;
-  }
-
-  async removePlanOwner(user: string) {
-    const r = await this.db.prepare("delete from plan_owners where user = ?").bind(user).run();
-    return r.meta.changes > 0;
+      .prepare("select user from presses where ticket = ? and used_run = ?")
+      .bind(ticket, runId)
+      .first<{ user: string }>();
+    return r?.user ?? null;
   }
 }

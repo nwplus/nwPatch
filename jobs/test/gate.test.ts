@@ -438,7 +438,7 @@ describe("job plumbing", () => {
       state: "routed" as const,
     };
     const header = (n?: number) =>
-      (ticketBlocks(t, [], null, false, true, true, n)[0] as { text: { text: string } }).text.text;
+      (ticketBlocks(t, { n })[0] as { text: { text: string } }).text.text;
     expect(header(3).startsWith("*3.* ")).toBe(true);
     expect(header().startsWith("*3.*")).toBe(false);
     expect(header()).toBe(header(undefined));
@@ -451,7 +451,7 @@ describe("job plumbing", () => {
     expect(ticketNumber([{ id: "a" }], "a")).toBeNull();
   });
 
-  it("adds the plan button only when an owner is set", () => {
+  it("adds the plan button only with a plan set up", () => {
     const t = {
       id: "abc123",
       kind: "site-bug",
@@ -461,12 +461,12 @@ describe("job plumbing", () => {
       summary: "x",
       state: "routed" as const,
     };
-    expect(JSON.stringify(ticketBlocks(t, [], null))).not.toContain("fix_subscription");
-    const withPlan = JSON.stringify(ticketBlocks(t, [], null, true));
+    expect(JSON.stringify(ticketBlocks(t))).not.toContain("fix_subscription");
+    const withPlan = JSON.stringify(ticketBlocks(t, { plan: true }));
     expect(withPlan).toContain("fix_subscription");
     expect(withPlan).toContain("Fix with my Claude plan");
     expect(
-      JSON.stringify(ticketBlocks({ ...t, state: "pr_open" as const }, [], null, true)),
+      JSON.stringify(ticketBlocks({ ...t, state: "pr_open" as const }, { plan: true })),
     ).not.toContain("fix_subscription");
   });
 
@@ -480,12 +480,12 @@ describe("job plumbing", () => {
       summary: "x",
       state: "routed" as const,
     };
-    const off = JSON.stringify(ticketBlocks(t, [], null, true, false));
+    const off = JSON.stringify(ticketBlocks(t, { plan: true, fixes: false }));
     expect(off).toContain("not_a_bug");
     expect(off).not.toContain("fix_anyway");
     expect(off).not.toContain("fix_subscription");
     const failed = JSON.stringify(
-      ticketBlocks({ ...t, state: "failed" as const }, [], null, true, false),
+      ticketBlocks({ ...t, state: "failed" as const }, { plan: true, fixes: false }),
     );
     expect(failed).not.toContain("retry");
     expect(failed).not.toContain("fix_subscription");
@@ -501,12 +501,12 @@ describe("job plumbing", () => {
       summary: "x",
       state: "routed" as const,
     };
-    const routed = JSON.stringify(ticketBlocks(t, [], null, true, true, false));
+    const routed = JSON.stringify(ticketBlocks(t, { plan: true, api: false }));
     expect(routed).toContain("not_a_bug");
     expect(routed).toContain("fix_subscription");
     expect(routed).not.toContain("fix_anyway");
     const failed = JSON.stringify(
-      ticketBlocks({ ...t, state: "failed" as const }, [], null, true, true, false),
+      ticketBlocks({ ...t, state: "failed" as const }, { plan: true, api: false }),
     );
     expect(failed).toContain("fix_subscription");
     expect(failed).not.toContain("retry");

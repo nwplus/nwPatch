@@ -64,8 +64,8 @@ const area = z.strictObject({
     checks: z.array(z.string()).default([]),
   }),
   max_diff: z.strictObject({ files: z.int().positive(), lines: z.int().positive() }),
-  // Hosts the agent's build and screenshots need on a run on the owner's plan, where the agent's
-  // traffic is limited to an allowlist. Anthropic, the Worker, npm, GitHub and the site's own
+  // Hosts the agent's build and screenshots need, since the agent's traffic is limited to an
+  // allowlist. Anthropic, the Worker, npm, GitHub and the site's own
   // URLs are always on it. Each entry covers its subdomains too (github.com allows api.github.com).
   egress: z.array(z.string().regex(/^[a-z0-9.-]+\.[a-z]{2,}$/)).default([]),
   content: z
@@ -81,10 +81,9 @@ export const targetSchema = z.strictObject({
   id: z.string().regex(/^[a-z0-9-]+$/),
   name: z.string(),
   repo: z.string().regex(/^[\w-]+\/[\w.-]+$/),
-  runner: z.enum(["actions-public"]),
   branches: z.strictObject({ staging: branch, prod: branch }),
   phase: z.enum(PHASES),
-  // Private targets run only on a lead's own plan press, never the API path.
+  // Cloned with a read token, and no step prints its code: the bot's logs are public.
   private: z.boolean().default(false),
   stack,
   slack: z.strictObject({
@@ -106,7 +105,6 @@ export const targetSchema = z.strictObject({
 export type Target = z.infer<typeof targetSchema>;
 export type Stack = Target["stack"];
 export type Area = Target["areas"][number];
-export type Kind = (typeof KINDS)[number];
 
 export function parseTargets(raw: unknown[]): Target[] {
   const targets = raw.map((r) => targetSchema.parse(r));

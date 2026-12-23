@@ -1,6 +1,6 @@
 name: canary
 
-# The plan job's steps on the target's base branch, with no ticket and no agent: the agent user and
+# The fix job's steps on the target's base branch, with no ticket and no agent: the agent user and
 # its egress allowlist, install, the stack, the checks and the e2e flows twice. A host missing from
 # egress, a flaky flow or a baseline that drifts turns up here before a ticket runs into it. Split
 # like ticket.yml: the token job holds the secrets and runs no target code, and the canary job holds
@@ -71,7 +71,7 @@ jobs:
       AGENT_USER: hotfix-agent
       PLAYWRIGHT_BROWSERS_PATH: /opt/ms-playwright
     steps:
-      # As in the plan job: a second e2e try only starts if it should end by this.
+      # As in the fix job: a second e2e try only starts if it should end by this.
       - run: echo "E2E_DEADLINE=$(( $(date +%s) + 85 * 60 ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -84,7 +84,7 @@ jobs:
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
         with:
           just-version: 1.59.0
-      # The plan job's tools, less Claude Code and its sandbox.
+      # The fix job's tools, less Claude Code and its sandbox.
       - name: Tools the agent user can reach
         run: |
           sudo mkdir -p "$PLAYWRIGHT_BROWSERS_PATH" && sudo chown "$USER" "$PLAYWRIGHT_BROWSERS_PATH"

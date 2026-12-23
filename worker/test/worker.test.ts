@@ -1,9 +1,8 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import shipped from "../gen/targets.gen.json";
-import { createApp, drainQueue, loadPlanOwners, tick, withGroupLeads } from "../src/app.ts";
+import { createApp, drainQueue, tick, withGroupLeads } from "../src/app.ts";
 import { BASELINE_TTL_S, baselineKey } from "../src/blobs.ts";
-import { daily, digestText } from "../src/digest.ts";
 import { GRANT_MS, sha256 } from "../src/grants.ts";
 import worker from "../src/index.ts";
 import { slackClient, verifySlack } from "../src/slack.ts";
@@ -24,7 +23,6 @@ import {
   OIDC,
   OUTSIDE,
   OWNER,
-  OWNER2,
   oidcKit,
   privateTarget,
   QA,
@@ -33,6 +31,8 @@ import {
 } from "./helpers.ts";
 
 const store = () => new D1Store(env.DB);
+// The cron's first run of this hour, which also does the hourly work.
+const onTheHour = () => new Date(Math.floor(Date.now() / 3_600_000) * 3_600_000);
 const T = target.id;
 const base = { target: T, kind: "site-bug", summary: "x" } as const;
 
@@ -48,7 +48,6 @@ beforeEach(async () => {
       "runs",
       "results",
       "presses",
-      "plan_owners",
     ].map((t) => env.DB.prepare(`delete from ${t}`)),
   );
 });
@@ -108,15 +107,23 @@ describe("entry file", () => {
   });
 });
 
-describe("entry file plan owners", () => {
-  it("loads connected plans from D1 for a lead of a shipped target", async () => {
+describe("entry file plan owner", () => {
+  const plans = async (over: Record<string, string>) => {
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(api("/plans"), { ...env, ...over } as never, ctx);
+    await waitOnExecutionContext(ctx);
+    return (await res.json()) as { on: boolean; owner: string | null };
+  };
+
+  it("turns the plan buttons on with a token, for an owner who leads a live target", async () => {
     const lead = shipped.find((t) => t.phase !== "frozen")?.slack.leads[0];
     if (!lead) throw new Error("fixture needs a lead");
-    await store().addPlanOwner(lead, "2026-12-11T00:00:00Z");
-    const ctx = createExecutionContext();
-    const res = await worker.fetch(api("/plans"), env as never, ctx);
-    await waitOnExecutionContext(ctx);
-    expect(((await res.json()) as { owners: string[] }).owners).toEqual([lead]);
+    const on = await plans({ PLAN_OWNER: lead, CLAUDE_PLAN_TOKEN: "sk-ant-oat01-x" });
+    expect([on.on, on.owner]).toEqual([true, lead]);
+    expect((await plans({ PLAN_OWNER: lead })).on).toBe(false);
+    expect((await plans({ PLAN_OWNER: MEMBER, CLAUDE_PLAN_TOKEN: "sk-ant-oat01-x" })).on).toBe(
+      false,
+    );
   });
 
   it("counts the saved members of a shipped target's lead group as its leads", async () => {
@@ -124,12 +131,11 @@ describe("entry file plan owners", () => {
     if (!t?.slack.lead_group) throw new Error("fixture needs a lead group");
     const saved = { at: new Date().toISOString(), users: ["U0GROUP001"] };
     await store().setSetting(`lead_group:${t.slack.lead_group}`, JSON.stringify(saved));
-    await store().addPlanOwner("U0GROUP001", "2026-12-13T00:00:00Z");
+    const on = await plans({ PLAN_OWNER: "U0GROUP001", CLAUDE_PLAN_TOKEN: "sk-ant-oat01-x" });
+    expect(on.owner).toBe("U0GROUP001");
     const ctx = createExecutionContext();
-    const plans = await worker.fetch(api("/plans"), env as never, ctx);
     const leads = await worker.fetch(api(`/leads/${t.id}`), env as never, ctx);
     await waitOnExecutionContext(ctx);
-    expect(((await plans.json()) as { owners: string[] }).owners).toEqual(["U0GROUP001"]);
     expect(await leads.json()).toEqual([...t.slack.leads, "U0GROUP001"]);
   });
 });
@@ -389,6 +395,40 @@ describe("intake", () => {
       expect(dispatched.slice(1)).toEqual([
         { type: "followup", payload: { ticket_id: t.id, ts: "201.000", target: T } },
       ]);
+    });
+
+    // "Still broken" after it went live, say.
+    it("triages a reply under a report whose ticket is done", async () => {
+      const { s, post, sent } = await setup();
+      await post(HOTFIX, "200.000", MEMBER);
+      await s.markTriaged(`${HOTFIX}-200.000`);
+      await newTicket(s, {
+        ...base,
+        message_id: `${HOTFIX}-200.000`,
+        state: "live",
+        channel: HOTFIX,
+        thread_ts: "200.000",
+      });
+      await post(HOTFIX, "201.000", MEMBER, "200.000");
+      expect(sent()).toEqual([`${HOTFIX}-200.000`, `${HOTFIX}-201.000`]);
+    });
+
+    // The report was itself a reply, so its card is a post of its own that nobody in this thread sees.
+    it("triages a reply next to a report whose fix is out, with a single channel", async () => {
+      const { s, post, sent } = await setup();
+      await post(HOTFIX, "100.000", LEAD);
+      await post(HOTFIX, "101.000", MEMBER, "100.000");
+      await s.markTriaged(`${HOTFIX}-101.000`);
+      await newTicket(s, {
+        ...base,
+        message_id: `${HOTFIX}-101.000`,
+        state: "pr_open",
+        channel: HOTFIX,
+        thread_ts: "500.000",
+        post_ts: "500.000",
+      });
+      await post(HOTFIX, "102.000", MEMBER, "100.000");
+      expect(sent().at(-1)).toBe(`${HOTFIX}-102.000`);
     });
 
     it("holds a reply under the same person's own post until that post is triaged, so it joins its ticket", async () => {
@@ -705,6 +745,35 @@ describe("controls", () => {
     expect(await s.getQaThread(OUTSIDE, "400.000")).toBeNull();
   });
 
+  // The bot has no im:history scope, so Slack refuses that read with missing_scope.
+  it("answers the shortcut in a DM instead of doing nothing", async () => {
+    const { deps, settle } = makeDeps(store());
+    const call = deps.slack.call;
+    deps.slack = {
+      call: async (method, args) => {
+        if (method === "conversations.replies")
+          throw new Error("slack conversations.replies: missing_scope");
+        return call(method, args);
+      },
+    };
+    const replies: string[] = [];
+    deps.fetcher = async (_u, init) => {
+      replies.push(JSON.parse(String(init?.body)).text);
+      return new Response("ok");
+    };
+    const p = {
+      type: "message_action",
+      callback_id: "send_to_hotfix_bot",
+      user: { id: LEAD },
+      channel: { id: "D0DIRECT01" },
+      message: { ts: "400.000", user: MEMBER },
+      response_url: "https://hooks.slack.test/r",
+    };
+    await createApp(deps).fetch(await slackRequest("/slack/interactions", interaction(p)));
+    await settle();
+    expect(replies).toEqual(["Add @nwpatch to this channel first, then try again."]);
+  });
+
   it("refuses guests and people from other teams on buttons, shortcuts and commands", async () => {
     const s = store();
     const t = await newTicket(s, { ...base, kind: "opinion", message_id: "m", state: "routed" });
@@ -864,6 +933,235 @@ describe("controls", () => {
     );
     await settle();
     expect(dispatched.map((x) => x.payload.ticket_id)).toEqual([a.id, b.id]);
+  });
+});
+
+describe("a public channel and a dev channel", () => {
+  // Reports go in PUBLIC, and every ticket's card is in HOTFIX, the first one listed.
+  const PUBLIC = "C0PUBLIC01";
+  const split = { ...target, slack: { ...target.slack, channels: [HOTFIX, PUBLIC] } };
+
+  async function setup() {
+    const s = store();
+    const made = makeDeps(s);
+    made.deps.targets = [split];
+    const replies: string[] = [];
+    made.deps.fetcher = async (_u, init) => {
+      replies.push(JSON.parse(String(init?.body)).text);
+      return new Response("ok");
+    };
+    const app = createApp(made.deps);
+    const post = async (channel: string, ts: string, user: string, thread_ts?: string) => {
+      const e = { type: "message", channel, ts, thread_ts, user, text: "2 things look off" };
+      await app.fetch(await slackRequest("/slack/events", event(e)));
+      await made.settle();
+    };
+    // Triaged from a post in the public channel, with its card in the dev one.
+    const ticket = (state: Ticket["state"], card: string, over: Partial<Ticket> = {}) =>
+      newTicket(s, {
+        ...base,
+        summary: "faq title cut off",
+        message_id: `${PUBLIC}-100.000`,
+        state,
+        channel: HOTFIX,
+        thread_ts: card,
+        post_ts: card,
+        ...over,
+      });
+    const patch = async (t: Ticket, body: object) => {
+      await app.fetch(api(`/tickets/${t.id}`, { method: "PATCH", body: JSON.stringify(body) }));
+      await made.settle();
+    };
+    const posts = (channel: string) =>
+      made.calls
+        .filter((c) => c.method === "chat.postMessage" && c.args.channel === channel)
+        .map((c) => c.args);
+    const reactions = (ts: string) =>
+      made.calls
+        .filter((c) => c.method.startsWith("reactions.") && c.args.timestamp === ts)
+        .map((c) => `${c.method === "reactions.add" ? "+" : "-"}${c.args.name}`);
+    await post(PUBLIC, "100.000", MEMBER);
+    made.dispatched.length = 0;
+    return { s, app, post, ticket, patch, posts, reactions, replies, ...made };
+  }
+
+  it("takes reports in the public channel, and leaves talk in the dev channel alone", async () => {
+    const { post, dispatched, calls, reactions } = await setup();
+    await post(PUBLIC, "110.000", DESIGNER);
+    expect(dispatched).toEqual([{ type: "triage", payload: { message_id: `${PUBLIC}-110.000` } }]);
+    expect(reactions("110.000")).toEqual(["+eyes"]);
+    calls.length = 0;
+    await post(HOTFIX, "120.000", LEAD);
+    await post(HOTFIX, "121.000", LEAD, "120.000");
+    expect(dispatched).toHaveLength(1);
+    expect(calls).toEqual([]);
+  });
+
+  it("tells the reporter how it's going in their own thread, from claimed to live", async () => {
+    const { app, ticket, patch, posts, settle } = await setup();
+    const t = await ticket("routed", "200.000");
+    await patch(t, { state: "claimed", claimed_by: LEAD });
+    await patch(t, { state: "queued" });
+    await patch(t, { state: "running" });
+    await patch(t, { state: "pr_open", pr_number: 5 });
+    await patch(t, { state: "merged" });
+    await app.fetch(api(`/tickets/${t.id}/staged`, { method: "POST" }));
+    await settle();
+    await patch(t, { state: "live" });
+    expect(posts(PUBLIC).map((p) => p.text)).toEqual([
+      `"faq title cut off": <@${LEAD}> is working on this one.`,
+      '"faq title cut off": fixed on staging, https://dev.api-site.example. It goes live with the next release.',
+      '"faq title cut off": fixed and live on https://api-site.example.',
+    ]);
+    expect(posts(PUBLIC).every((p) => p.thread_ts === "100.000")).toBe(true);
+    expect((await app.fetch(api("/tickets/nope/staged", { method: "POST" }))).status).toBe(404);
+  });
+
+  it("says how it was closed, escaped and cut to one line's worth", async () => {
+    const { ticket, patch, posts } = await setup();
+    const t = await ticket("routed", "200.000", { summary: `<!here> ${"x".repeat(200)}` });
+    await patch(t, { state: "closed", outcome: `Closed as not a bug by <@${LEAD}>` });
+    expect(posts(PUBLIC).map((p) => p.text)).toEqual([
+      `"&lt;!here&gt; ${"x".repeat(71)}…": closed as not a bug by <@${LEAD}>.`,
+    ]);
+  });
+
+  it("tells a duplicate's reporter too, once per thread, and nobody in a QA thread or elsewhere", async () => {
+    const { s, post, ticket, patch, posts, calls } = await setup();
+    await post(PUBLIC, "300.000", DESIGNER);
+    await post(PUBLIC, "301.000", MEMBER, "300.000");
+    await message(s, `${QA}-50.000`, MEMBER);
+    const also = [`${PUBLIC}-300.000`, `${PUBLIC}-301.000`, `${QA}-50.000`].map((message_id) => ({
+      message_id,
+      files: [],
+    }));
+    const t = await ticket("routed", "200.000", { also: JSON.stringify(also) });
+    calls.length = 0;
+    await patch(t, { state: "closed" });
+    expect(posts(PUBLIC).map((p) => p.thread_ts)).toEqual(["100.000", "300.000"]);
+    expect(posts(QA)).toEqual([]);
+  });
+
+  it("says it once when the ticket is still in the reporter's own thread", async () => {
+    const { app, ticket, posts, settle } = await setup();
+    await ticket("needs_info", "100.000", { channel: PUBLIC, post_ts: "101.000" });
+    const item = { type: "message", channel: PUBLIC, ts: "100.000" };
+    const e = { type: "reaction_added", user: LEAD, reaction: "white_check_mark", item };
+    await app.fetch(await slackRequest("/slack/events", event(e)));
+    await settle();
+    expect(posts(PUBLIC).map((p) => [p.thread_ts, p.text])).toEqual([
+      ["100.000", `Closed by <@${LEAD}>.`],
+    ]);
+  });
+
+  it("keeps a hammer on the report while a PR is up, and a check once every ticket is done", async () => {
+    const { ticket, patch, reactions } = await setup();
+    const one = await ticket("routed", "200.000");
+    const two = await ticket("routed", "201.000");
+    const last = () => reactions("100.000").at(-1);
+    await patch(one, { state: "queued" });
+    await patch(one, { state: "running" });
+    await patch(one, { state: "pr_open", pr_number: 5 });
+    expect(last()).toBe("+hammer_and_wrench");
+    // A follow-up runs with the PR still up.
+    await patch(one, { state: "running" });
+    expect(last()).toBe("+hammer_and_wrench");
+    await patch(one, { state: "pr_open" });
+    await patch(one, { state: "closed" });
+    expect(last()).toBe("-hammer_and_wrench");
+    await patch(two, { state: "closed" });
+    expect(last()).toBe("+white_check_mark");
+  });
+
+  it("sends the reporter's reply to the fix, with a link in the fix's thread", async () => {
+    const { post, ticket, posts, reactions, dispatched } = await setup();
+    const t = await ticket("pr_open", "200.000", { pr_number: 5 });
+    await post(PUBLIC, "130.000", MEMBER, "100.000");
+    expect(dispatched).toEqual([
+      { type: "followup", payload: { ticket_id: t.id, ts: "130.000", target: T } },
+    ]);
+    expect(reactions("130.000")).toEqual(["+eyes"]);
+    expect(posts(HOTFIX)).toEqual([
+      expect.objectContaining({
+        thread_ts: "200.000",
+        text: `<@${MEMBER}> replied <https://slack.test/archives/${PUBLIC}/p130000|under the report>.`,
+        // So the reply itself shows as a preview.
+        unfurl_links: true,
+      }),
+    ]);
+  });
+
+  it("triages anyone else's reply, and the reporter's while no fix is out", async () => {
+    const { post, ticket, posts, dispatched } = await setup();
+    await ticket("pr_open", "200.000", { pr_number: 5 });
+    await post(PUBLIC, "130.000", DESIGNER, "100.000");
+    expect(dispatched).toEqual([{ type: "triage", payload: { message_id: `${PUBLIC}-130.000` } }]);
+    expect(posts(HOTFIX)).toEqual([]);
+    const waiting = await setup();
+    await waiting.s.markTriaged(`${PUBLIC}-100.000`);
+    await env.DB.prepare("update tickets set state = 'routed'").run();
+    await waiting.post(PUBLIC, "131.000", MEMBER, "100.000");
+    expect(waiting.dispatched).toEqual([
+      { type: "triage", payload: { message_id: `${PUBLIC}-131.000` } },
+    ]);
+  });
+
+  it("asks which one when the post made both a fix that's up and a question still open", async () => {
+    const { s, app, post, ticket, posts, dispatched, settle } = await setup();
+    await s.markTriaged(`${PUBLIC}-100.000`);
+    await ticket("pr_open", "200.000", { summary: "first", pr_number: 5 });
+    // Its question went in the reporter's own thread.
+    const asked = await ticket("needs_info", "100.000", { summary: "second", channel: PUBLIC });
+    await post(PUBLIC, "130.000", MEMBER, "100.000");
+    expect(dispatched).toEqual([]);
+    expect(posts(PUBLIC).at(-1)?.text).toBe("Which one is this about?");
+    const p = {
+      type: "block_actions",
+      user: { id: MEMBER },
+      channel: { id: PUBLIC },
+      message: { ts: "1" },
+      actions: [{ action_id: "pick_ticket", value: `${asked.id}:130.000` }],
+    };
+    await app.fetch(await slackRequest("/slack/interactions", interaction(p)));
+    await settle();
+    // An answer to the question, tied to the ticket that asked.
+    expect(dispatched).toEqual([{ type: "triage", payload: { message_id: `${PUBLIC}-130.000` } }]);
+  });
+
+  it("holds the check back for a report that turned out to be another ticket's bug", async () => {
+    const { ticket, patch, reactions } = await setup();
+    const t = await ticket("needs_info", "100.000", { channel: PUBLIC });
+    await patch(t, { state: "closed", duplicate_of: "dup001" });
+    expect(reactions("100.000")).not.toContain("+white_check_mark");
+  });
+
+  it("asks which one a reply is about when the post made several, and takes the pick to it", async () => {
+    const { app, post, ticket, posts, replies, dispatched, settle } = await setup();
+    await ticket("routed", "200.000", { summary: "first" });
+    const two = await ticket("pr_open", "201.000", { summary: "second", pr_number: 5 });
+    // "2 things look off" isn't a pick here: the numbers are only on the cards in the dev channel.
+    await post(PUBLIC, "130.000", MEMBER, "100.000");
+    expect(dispatched).toEqual([]);
+    const ask = posts(PUBLIC).at(-1);
+    expect(ask).toMatchObject({ thread_ts: "100.000", text: "Which one is this about?" });
+    const blocks = ask?.blocks as { elements?: { text: { text: string }; value: string }[] }[];
+    const buttons = blocks[1]?.elements ?? [];
+    expect(buttons.map((b) => b.text.text)).toEqual(["first", "second"]);
+    const p = {
+      type: "block_actions",
+      user: { id: MEMBER },
+      channel: { id: PUBLIC },
+      message: { ts: "1" },
+      response_url: "https://hooks.slack.test/r",
+      actions: [{ action_id: "pick_ticket", value: buttons[1]?.value }],
+    };
+    await app.fetch(await slackRequest("/slack/interactions", interaction(p)));
+    await settle();
+    expect(dispatched).toEqual([
+      { type: "followup", payload: { ticket_id: two.id, ts: "130.000", target: T } },
+    ]);
+    expect(posts(HOTFIX).map((x) => x.thread_ts)).toEqual(["201.000"]);
+    expect(replies).toEqual(["Sent."]);
   });
 });
 
@@ -1048,7 +1346,7 @@ describe("a thread with several tickets", () => {
     const fresh = (Date.now() / 1000 - 3600).toFixed(6);
     await reply("still broken", "301.000");
     await reply("still broken", fresh);
-    await tick(deps);
+    await tick(deps, onTheHour());
     expect(await s.getSetting(`pick:${HOTFIX}:301.000`)).toBeNull();
     expect(await s.getSetting(`pick:${HOTFIX}:${fresh}`)).not.toBeNull();
   });
@@ -1135,6 +1433,22 @@ describe("a thread with several tickets", () => {
 });
 
 describe("slack client", () => {
+  it("waits as long as Slack asks when it's posting too fast, then gives up", async () => {
+    let busy = 1;
+    let sent = 0;
+    const client = slackClient("xoxb-test", async () => {
+      sent++;
+      return busy-- > 0
+        ? new Response("", { status: 429, headers: { "retry-after": "0.01" } })
+        : Response.json({ ok: true, ts: "1.0" });
+    });
+    expect(await client.call("chat.postMessage", { channel: HOTFIX })).toMatchObject({ ts: "1.0" });
+    expect(sent).toBe(2);
+    busy = 9;
+    await expect(client.call("chat.postMessage", { channel: HOTFIX })).rejects.toThrow();
+    expect(sent).toBe(5);
+  });
+
   it("turns unfurls off on posts and updates unless the call asks for them", async () => {
     const sent: Record<string, string>[] = [];
     const client = slackClient("xoxb-test", async (_u, init) => {
@@ -1170,7 +1484,7 @@ describe("fixes off (risk never)", () => {
     if (state !== "queued") t = (await s.updateTicket(t.id, { state })) as Ticket;
     const made = makeDeps(s);
     made.deps.targets = [noFixes];
-    made.deps.planOwners = [LEAD];
+    made.deps.planOwner = LEAD;
     const replies: string[] = [];
     made.deps.fetcher = async (_u, init) => {
       replies.push(JSON.parse(String(init?.body)).text);
@@ -1235,19 +1549,8 @@ describe("fixes off (risk never)", () => {
     expect(dispatched).toEqual([{ type: "triage", payload: { message_id: `${HOTFIX}-921.000` } }]);
   });
 
-  it("promises no fix in the digest or the status line", async () => {
-    const { s, app } = await setup("routed");
-    const op = await newTicket(s, {
-      ...base,
-      kind: "opinion",
-      message_id: "m",
-      state: "routed",
-      summary: "sticky navbar",
-    });
-    expect(digestText(noFixes, [op], true)?.text).not.toContain("Fix it anyway");
-    expect(digestText(target, [op], true)?.text).toContain("Fix it anyway");
-    // No key in the Worker: Fix it anyway can't run, so the digest doesn't promise it.
-    expect(digestText(target, [op], false)?.text).not.toContain("Fix it anyway");
+  it("says fixes are off in the status line", async () => {
+    const { app } = await setup("routed");
     const res = await app.fetch(
       await slackRequest(
         "/slack/commands",
@@ -1301,14 +1604,14 @@ describe("queue and cron", () => {
     expect(await leads()).toEqual([LEAD]);
   });
 
-  it("starts the watcher every tick while a fix is out, and not otherwise", async () => {
+  it("starts the watcher once an hour while a fix is out or its branch is left, and not otherwise", async () => {
     const s = store();
     const { deps, dispatched } = makeDeps(s);
-    const watches = () => dispatched.filter((x) => x.type === "watch");
+    const watches = () => dispatched.filter((x) => x.type === "watch").length;
+    const hour = onTheHour();
     await newTicket(s, { ...base, message_id: "m1", state: "routed" });
-    await tick(deps);
-    expect(watches()).toEqual([]);
-    // An open PR gets the watcher.
+    await tick(deps, hour);
+    expect(watches()).toBe(0);
     const t = await newTicket(s, {
       ...base,
       message_id: "m2",
@@ -1316,14 +1619,21 @@ describe("queue and cron", () => {
       branch: "hotfix/x-abc123",
       pr_number: 4,
     });
-    await tick(deps);
-    expect(watches()).toEqual([{ type: "watch", payload: { target: T } }]);
-    await s.updateTicket(t.id, { state: "merged", pr_number: 5 });
-    await tick(deps);
-    expect(watches()).toHaveLength(2);
-    await s.updateTicket(t.id, { state: "live" });
-    await tick(deps);
-    expect(watches()).toHaveLength(2);
+    await tick(deps, hour);
+    expect(watches()).toBe(1);
+    // The webhooks cover the rest of the hour.
+    await tick(deps, new Date(hour.getTime() + 5 * 60_000));
+    expect(watches()).toBe(1);
+    await s.updateTicket(t.id, { state: "merged" });
+    await tick(deps, hour);
+    expect(watches()).toBe(2);
+    // Closed, but its branch (and maybe its PR) is still up: the dispatch when it closed got lost.
+    await s.updateTicket(t.id, { state: "closed" });
+    await tick(deps, hour);
+    expect(watches()).toBe(3);
+    await s.updateTicket(t.id, { branch: null });
+    await tick(deps, hour);
+    expect(watches()).toBe(3);
   });
 
   it("counts the budget's day in Vancouver, so it resets at local midnight", () => {
@@ -1415,147 +1725,6 @@ describe("queue and cron", () => {
     expect(await state(fix)).toBe("failed");
     expect(await state(slow)).toBe("running");
   });
-
-  it("posts the digest once a day, escaped", async () => {
-    const s = store();
-    await newTicket(s, {
-      ...base,
-      kind: "opinion",
-      message_id: "m",
-      state: "routed",
-      summary: "<!here> sticky navbar",
-      section: "navbar",
-    });
-    const two = {
-      ...target,
-      // A second listed channel is only for intake: nothing posts there.
-      slack: { ...target.slack, channels: [HOTFIX, QA] },
-    };
-    const { deps, calls } = makeDeps(s);
-    deps.targets = [two];
-    const at = new Date("2026-12-01T17:02:00Z");
-    await tick(deps, at);
-    await tick(deps, at);
-    const posts = calls
-      .filter((c) => c.method === "chat.postMessage")
-      .map((c) => String(c.args.text));
-    expect(posts.filter((p) => p.includes("digest"))).toHaveLength(1);
-    expect(posts.find((p) => p.includes("digest"))).toContain("&lt;!here&gt; sticky navbar");
-    expect(calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args.channel)).toEqual(
-      [HOTFIX],
-    );
-    expect(digestText(target, [], true)).toBeNull();
-  });
-
-  it("lists routed design tickets with the opinions, and marks both digested", async () => {
-    const s = store();
-    const routed = (kind: string, summary: string) =>
-      newTicket(s, { ...base, kind, message_id: summary, state: "routed", summary });
-    const op = await routed("opinion", "sticky navbar");
-    const design = await routed("design", "lights behind the shelf");
-    const digest = digestText(target, [op, design], true);
-    expect(digest?.text).toContain("Design calls for leads");
-    expect(digest?.text).toContain("lights behind the shelf");
-    expect(digest?.digested).toEqual([op.id, design.id]);
-  });
-
-  it("lists every open ticket, the routed ones waiting for a press too, and a design call once", async () => {
-    const s = store();
-    const bug = await newTicket(s, { ...base, message_id: "a", state: "routed", summary: "typo" });
-    const op = await newTicket(s, {
-      ...base,
-      kind: "opinion",
-      message_id: "b",
-      state: "routed",
-      summary: "sticky navbar",
-    });
-    const text = digestText(target, [bug, op], true)?.text ?? "";
-    expect(text).toContain(`\`${bug.id}\` routed`);
-    expect(text.split("sticky navbar")).toHaveLength(2);
-  });
-});
-
-describe("token reminders", () => {
-  const at = new Date("2026-12-01T17:02:00Z");
-  const ago = (days: number) => new Date(at.getTime() - days * 86_400_000).toISOString();
-  const posted = (calls: { method: string; args: Record<string, unknown> }[]) =>
-    calls
-      .filter((c) => c.method === "chat.postMessage")
-      .map((c) => ({ channel: c.args.channel, text: String(c.args.text) }));
-  const planKey = `claude-plan-${LEAD}/CLAUDE_CODE_OAUTH_TOKEN`;
-
-  it("reminds a plan owner 14, 7 and 1 days before their token is a year old, in one hotfix channel", async () => {
-    const { deps, calls, github } = makeDeps(store());
-    deps.planOwners = [LEAD];
-    const days = async (n: number) => {
-      calls.length = 0;
-      github.secrets[planKey] = ago(n);
-      await daily(deps, at);
-      return posted(calls);
-    };
-    expect(await days(350)).toEqual([]);
-    expect(await days(351)).toEqual([
-      { channel: HOTFIX, text: expect.stringContaining(`<@${LEAD}>`) },
-    ]);
-    expect((await days(351))[0]?.text).toContain("/hotfix connect");
-    expect(await days(358)).toHaveLength(1);
-    expect(await days(364)).toHaveLength(1);
-    expect(await days(365)).toEqual([]);
-  });
-
-  it("skips a plan owner with no date, and carries on when GitHub fails", async () => {
-    const s = store();
-    await newTicket(s, {
-      ...base,
-      kind: "opinion",
-      message_id: "m",
-      state: "routed",
-      summary: "sticky navbar",
-      section: "navbar",
-    });
-    const { deps, calls, github } = makeDeps(s);
-    deps.planOwners = [LEAD];
-    await tick(deps, at);
-    expect(posted(calls)).toHaveLength(1);
-    expect(posted(calls)[0]?.text).toContain("digest");
-    github.fail = true;
-    github.secrets[planKey] = ago(351);
-    calls.length = 0;
-    await newTicket(s, {
-      ...base,
-      message_id: "n",
-      state: "routed",
-      kind: "opinion",
-      summary: "x",
-    });
-    await tick(deps, new Date(at.getTime() + 86_400_000));
-    expect(posted(calls).filter((p) => p.text.includes("digest"))).toHaveLength(1);
-    expect(posted(calls).filter((p) => !p.text.includes("digest"))).toEqual([]);
-  });
-
-  it("keeps going when a post fails: the next target's digest still goes out, and the failed one retries", async () => {
-    const s = store();
-    const other = { ...target, id: "other", slack: { channels: ["C0OTHER001"], leads: [LEAD] } };
-    const mk = (tg: string, m: string) =>
-      newTicket(s, { ...base, target: tg, kind: "opinion", message_id: m, state: "routed" });
-    const first = await mk(T, "m1");
-    await mk("other", "m2");
-    const { deps, calls } = makeDeps(s);
-    deps.targets = [target, other];
-    const err = vi.spyOn(console, "error").mockImplementation(() => {});
-    const call = deps.slack.call;
-    deps.slack = {
-      call: async (method, args) => {
-        if (method === "chat.postMessage" && args.channel === HOTFIX) throw new Error("slack down");
-        return call(method, args);
-      },
-    };
-    await daily(deps, at);
-    expect(posted(calls).map((p) => p.channel)).toEqual(["C0OTHER001"]);
-    expect((await s.getTicket(first.id))?.digested_at).toBeNull();
-    expect(err).toHaveBeenCalled();
-    err.mockRestore();
-  });
 });
 
 describe("ticket API", () => {
@@ -1591,6 +1760,89 @@ describe("ticket API", () => {
     expect((await patch({ state: "merged" })).status).toBe(409);
     expect((await patch({ state: "routed" })).status).toBe(200);
     expect((await patch({ state: "routed" })).status).toBe(409);
+  });
+
+  it("lets one of two moves at once through, and announces only that one", async () => {
+    const s = store();
+    const t = await newTicket(s, {
+      ...base,
+      message_id: `${QA}-50.000`,
+      state: "routed",
+      channel: HOTFIX,
+      thread_ts: "500.000",
+    });
+    // Both have read the ticket as routed by the time either writes.
+    const read = s.getTicket.bind(s);
+    let waiting = 2;
+    let go = () => {};
+    const both = new Promise<void>((r) => {
+      go = r;
+    });
+    s.getTicket = async (id) => {
+      const row = await read(id);
+      if (waiting > 0 && --waiting === 0) go();
+      await both;
+      return row;
+    };
+    const { deps, calls, settle } = makeDeps(s);
+    const press = {
+      type: "block_actions",
+      user: { id: LEAD },
+      channel: { id: HOTFIX },
+      message: { ts: "500.000" },
+      actions: [{ action_id: "not_a_bug", value: t.id }],
+    };
+    const app = createApp(deps);
+    for (let i = 0; i < 2; i++)
+      await app.fetch(await slackRequest("/slack/interactions", interaction(press)));
+    await settle();
+    expect((await read(t.id))?.state).toBe("closed");
+    expect(calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args.text)).toEqual([
+      `Closed as not a bug by <@${LEAD}>.`,
+    ]);
+  });
+
+  it("refuses a job's move when the ticket moved after it was read", async () => {
+    const s = store();
+    const t = await newTicket(s, { ...base, message_id: "m", state: "routed" });
+    const { deps, calls, settle } = makeDeps(s);
+    const read = s.getTicket.bind(s);
+    // Someone claims it between the route's read and its write.
+    s.getTicket = async (id) => {
+      const row = await read(id);
+      s.getTicket = read;
+      await s.updateTicket(id, { state: "claimed" });
+      return row;
+    };
+    const body = JSON.stringify({ state: "closed" });
+    const res = await createApp(deps).fetch(api(`/tickets/${t.id}`, { method: "PATCH", body }));
+    await settle();
+    expect(res.status).toBe(409);
+    expect((await read(t.id))?.state).toBe("claimed");
+    expect(calls).toEqual([]);
+  });
+
+  it("lists open tickets and ones changed since, without their inputs", async () => {
+    const s = store();
+    const app = createApp(makeDeps(s).deps);
+    const make = async (message_id: string, state: Ticket["state"], updated: string) => {
+      const t = await newTicket(s, { ...base, message_id, state });
+      await s.setInputs(t.id, JSON.stringify({ thread: "x".repeat(1000) }));
+      await env.DB.prepare("update tickets set updated_at = ? where id = ?")
+        .bind(updated, t.id)
+        .run();
+      return t.id;
+    };
+    const old = "2026-01-01T00:00:00.000Z";
+    const open = await make("a", "routed", old);
+    const recent = await make("b", "closed", "2026-01-09T00:00:00.000Z");
+    await make("c", "live", old);
+    const since = "2026-01-08T00:00:00.000Z";
+    const res = await app.fetch(api(`/tickets?target=${T}&since=${since}`));
+    const list = (await res.json()) as Ticket[];
+    expect(list.map((t) => t.id).sort()).toEqual([open, recent].sort());
+    expect(list.map((t) => t.inputs)).toEqual([null, null]);
+    expect((await s.getTicket(open))?.inputs).toContain("thread");
   });
 
   // The preview columns stay in D1, but nothing writes them anymore, so a patch can't either.
@@ -1660,6 +1912,27 @@ describe("ticket API", () => {
 
 describe("github webhooks", () => {
   const repository = { full_name: "nwplus/external-templates" };
+
+  it("dispatches watch when the base moves while a PR is open or a fix waits to deploy", async () => {
+    const s = store();
+    const t = await newTicket(s, { ...base, message_id: "m", state: "pr_open", pr_number: 42 });
+    const { deps, dispatched, settle } = makeDeps(s);
+    const app = createApp(deps);
+    const pushed = async (head_branch: string) => {
+      dispatched.length = 0;
+      const workflow_run = { conclusion: "success", head_branch, head_repository: repository };
+      const p = { action: "completed", repository, workflow_run };
+      await app.fetch(await githubRequest("workflow_run", p));
+      await settle();
+      return dispatched.length;
+    };
+    expect(await pushed("nwhacks2027_dev")).toBe(1);
+    expect(await pushed("someones-branch")).toBe(0);
+    await s.updateTicket(t.id, { state: "merged" });
+    expect(await pushed("nwhacks2027_main")).toBe(1);
+    await s.updateTicket(t.id, { state: "live" });
+    expect(await pushed("nwhacks2027_main")).toBe(0);
+  });
 
   it("dispatches watch for the target's own hotfix PRs only, and ignores comments", async () => {
     const s = store();
@@ -2163,7 +2436,7 @@ describe("OIDC grants", () => {
       }
     });
 
-    it("refuses a plan run's grant, since those runs call Anthropic on the lead's own plan", async () => {
+    it("refuses a plan run's grant, since those runs call Anthropic on their owner's plan", async () => {
       const { s, t, app, grant, setSse } = await setup();
       setSse(stream(10, 10));
       await s.setAuth(t.id, "subscription");
@@ -2301,55 +2574,7 @@ describe("github dispatch", () => {
   });
 });
 
-describe("read-only GitHub checks", () => {
-  const requests: { method: string; url: string }[] = [];
-  const json = (body: unknown) => Response.json(body);
-  const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const path = new URL(String(input)).pathname.replace("/repos/nwplus/nwPatch", "");
-    requests.push({ method: init?.method ?? "GET", url: path });
-    if (path === "/environments/claude-plan-B")
-      return json({
-        deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
-      });
-    if (path === "/environments/claude-plan-B/deployment-branch-policies")
-      return json({ branch_policies: [{ name: "main", type: "branch" }] });
-    if (path === "/environments/claude-plan-C") return json({ deployment_branch_policy: null });
-    if (path === "/environments/claude-plan-B/secrets/CLAUDE_CODE_OAUTH_TOKEN")
-      return json({ updated_at: "2026-12-01T00:00:00Z" });
-    if (path === "/actions/secrets/FIGMA_TOKEN")
-      return json({ updated_at: "2026-11-01T00:00:00Z" });
-    if (path === "/environments/claude-plan-D") return new Response("no", { status: 500 });
-    return new Response(null, { status: 404 });
-  }) as typeof fetch;
-  const reads = async () => {
-    const { githubReads } = await import("../src/github.ts");
-    return githubReads(
-      { BOT_REPO: "nwplus/nwPatch", GITHUB_DISPATCH_TOKEN: "t" },
-      store(),
-      fakeFetch,
-    );
-  };
-
-  it("reads whether a plan's environment exists and is limited to main", async () => {
-    const r = await reads();
-    expect(await r.environment("claude-plan-A")).toBe("missing");
-    expect(await r.environment("claude-plan-B")).toBe("main-only");
-    expect(await r.environment("claude-plan-C")).toBe("open");
-    await expect(r.environment("claude-plan-D")).rejects.toThrow();
-  });
-
-  it("reads when a secret last changed, and never asks for more than a GET", async () => {
-    const r = await reads();
-    expect(await r.secretUpdatedAt("CLAUDE_CODE_OAUTH_TOKEN", "claude-plan-B")).toBe(
-      "2026-12-01T00:00:00Z",
-    );
-    expect(await r.secretUpdatedAt("FIGMA_TOKEN")).toBe("2026-11-01T00:00:00Z");
-    expect(await r.secretUpdatedAt("FIGMA_TOKEN", "claude-plan-A")).toBeNull();
-    expect(requests.every((q) => q.method === "GET")).toBe(true);
-  });
-});
-
-describe("fixes on a lead's own Claude plan", () => {
+describe("fixes on the owner's own Claude plan", () => {
   const press = (user: string, action_id: string, value: string) =>
     interaction({
       type: "block_actions",
@@ -2380,9 +2605,13 @@ describe("fixes on a lead's own Claude plan", () => {
     if (auth === "subscription") await s.setAuth(t.id, "subscription");
     const made = makeDeps(s);
     made.deps.targets = [target, privateTarget];
-    made.deps.planOwners = [OWNER, OWNER2];
+    made.deps.planOwner = OWNER;
+    // Each setup signs with its own key, so the last one's saved keys have to go.
+    await s.deleteSetting("oidc_jwks");
+    const kit = await oidcKit();
     const replies: string[] = [];
-    made.deps.fetcher = async (_u, init) => {
+    made.deps.fetcher = async (u, init) => {
+      if (String(u) === OIDC.jwksUrl) return Response.json(kit.jwks);
       replies.push(JSON.parse(String(init?.body)).text);
       return new Response("ok");
     };
@@ -2391,55 +2620,59 @@ describe("fixes on a lead's own Claude plan", () => {
       await app.fetch(await slackRequest("/slack/interactions", press(user, action, value)));
       await made.settle();
     };
-    const claim = (run: string, kind = "fix") =>
+    const claim = async (run_id: string, kind = "fix", over: Record<string, unknown> = {}) =>
       app.fetch(
         api(`/tickets/${t.id}/claim-press`, {
           method: "POST",
-          body: JSON.stringify({ run_id: run, kind }),
+          body: JSON.stringify({ jwt: await kit.sign({ run_id, ...over }), kind }),
         }),
       );
     const noPlanRuns = () => made.dispatched.every((x) => x.payload.auth === undefined);
     return { s, t, app, click, claim, replies, noPlanRuns, ...made };
   }
 
-  it("keeps plan owners in the database, counting only leads of targets that aren't frozen", async () => {
-    const s = store();
-    expect(await s.addPlanOwner(LEAD, "2026-12-11T00:00:00Z")).toBe(true);
-    expect(await s.addPlanOwner(LEAD, "2026-12-12T00:00:00Z")).toBe(false);
-    await s.addPlanOwner(MEMBER, "2026-12-11T00:00:00Z"); // not a lead anywhere
-    expect(await loadPlanOwners(s, [target])).toEqual([LEAD]);
-    expect(await loadPlanOwners(s, [{ ...target, phase: "frozen" }])).toEqual([]);
-    expect((await s.planOwnerRows()).find((r) => r.user === LEAD)?.connected_at).toBe(
-      "2026-12-12T00:00:00Z",
-    );
-    expect(await s.removePlanOwner(LEAD)).toBe(true);
-    expect(await s.removePlanOwner(LEAD)).toBe(false);
-  });
-
-  it("points someone who hasn't connected a plan to /hotfix connect", async () => {
-    const { click, replies, dispatched } = await setup();
+  it("takes only the owner's press, and points everyone else at their own plan", async () => {
+    const { s, t, click, replies, dispatched } = await setup();
     await click(LEAD, "fix_subscription");
-    expect(replies).toEqual([expect.stringContaining("/hotfix connect")]);
+    expect(replies).toEqual([
+      `This runs on <@${OWNER}>'s own Claude plan, so only they can press it. Open in Claude Code on the ticket's post runs it on yours.`,
+    ]);
     expect(dispatched).toEqual([]);
+    expect((await s.getTicket(t.id))?.state).toBe("routed");
   });
 
-  it("runs on the presser's own plan: the claim names them, and no one else", async () => {
+  it("runs on the owner's press, which the run has to claim", async () => {
     const { s, t, click, claim, dispatched } = await setup();
-    await click(OWNER2, "fix_subscription");
-    // The dispatch carries no owner; the run learns it only from the claim.
+    await click(OWNER, "fix_subscription");
+    // The dispatch names no one; the run learns whose plan it is only from the claim.
     expect(dispatched).toEqual([
       { type: "fix", payload: { ticket_id: t.id, target: T, auth: "subscription" } },
     ]);
     const res = await claim("r1");
-    expect(await res.json()).toEqual({ owner: OWNER2 });
-    expect((await s.getTicket(t.id))?.plan_owner).toBe(OWNER2);
+    expect(await res.json()).toEqual({ owner: OWNER });
+    expect((await s.getTicket(t.id))?.plan_owner).toBe(OWNER);
   });
 
-  it("never falls back to another connected plan when the presser's is gone", async () => {
-    const { deps, click, claim } = await setup();
-    await click(OWNER2, "fix_subscription");
-    deps.planOwners = [OWNER];
-    expect((await claim("r1")).status).toBe(409);
+  it("refuses the claim once the plan is someone else's or gone", async () => {
+    for (const next of [LEAD, null]) {
+      const { deps, click, claim } = await setup();
+      await click(OWNER, "fix_subscription");
+      deps.planOwner = next;
+      expect((await claim("r1")).status, String(next)).toBe(409);
+    }
+  });
+
+  // Every nwPatch admin can get at the API secret, so it can't be enough to claim a press.
+  it("takes GitHub's word for which run is claiming, not the caller's", async () => {
+    const { app, t, click, claim } = await setup();
+    await click(OWNER, "fix_subscription");
+    const said = JSON.stringify({ run_id: "r1", kind: "fix" });
+    const path = `/tickets/${t.id}/claim-press`;
+    expect((await app.fetch(api(path, { method: "POST", body: said }))).status).toBe(409);
+    const elsewhere = "nwplus/nwPatch/.github/workflows/other.yml@refs/heads/main";
+    expect((await claim("r1", "fix", { workflow_ref: elsewhere })).status).toBe(409);
+    expect((await claim("r1", "fix", { ref: "refs/heads/mine" })).status).toBe(409);
+    expect((await claim("r1")).status).toBe(200);
   });
 
   it("lets each press start exactly one run", async () => {
@@ -2508,7 +2741,7 @@ describe("fixes on a lead's own Claude plan", () => {
     expect(dispatched.map((x) => x.type)).toEqual(["followup"]);
   });
 
-  it("lets two presses use the same person's plan at once", async () => {
+  it("lets two presses use the plan at once", async () => {
     const { s, click, dispatched } = await setup();
     const other = await newTicket(s, { ...base, message_id: "m2", state: "routed" });
     await click(OWNER, "fix_subscription");
@@ -2516,12 +2749,19 @@ describe("fixes on a lead's own Claude plan", () => {
     expect(dispatched.filter((x) => x.payload.auth === "subscription")).toHaveLength(2);
   });
 
-  it("points to /hotfix connect when nobody has connected a plan", async () => {
+  it("says so when the bot has no plan set up", async () => {
     const { deps, click, replies, dispatched } = await setup();
-    deps.planOwners = [];
+    deps.planOwner = null;
     await click(OWNER, "fix_subscription");
-    expect(replies[0]).toContain("/hotfix connect");
+    expect(replies).toEqual(["The bot has no Claude plan set up (setup step 8)."]);
     expect(dispatched).toEqual([]);
+  });
+
+  it("does nothing on Open in Claude Code, which Slack reports like any other press", async () => {
+    const { s, t, click, calls, replies, dispatched } = await setup();
+    await click(MEMBER, "open_claude");
+    expect([calls, replies, dispatched]).toEqual([[], [], []]);
+    expect((await s.getTicket(t.id))?.state).toBe("routed");
   });
 
   it("never starts from the queue, resume, Retry, the cron, triage or a follow-up reply", async () => {
@@ -2562,7 +2802,7 @@ describe("fixes on a lead's own Claude plan", () => {
     expect(noPlanRuns()).toBe(true);
   });
 
-  it("asks before a follow-up on a plan-made fix, and starts it on a connected lead's press", async () => {
+  it("asks before a follow-up on a plan-made fix, and starts it on the owner's press", async () => {
     const { s, t, app, click, calls, dispatched, settle, claim } = await setup(
       "queued",
       "subscription",
@@ -2671,7 +2911,7 @@ describe("fixes on a lead's own Claude plan", () => {
     expect(dispatched).toEqual([]);
   });
 
-  it("redoes a conflicting PR on a connected lead's press, once the watcher saw the conflict", async () => {
+  it("redoes a conflicting PR on the owner's press, once the watcher saw the conflict", async () => {
     const { s, t, click, claim, replies, dispatched } = await setup("queued", "subscription");
     await s.updateTicket(t.id, { state: "running" });
     await s.updateTicket(t.id, { state: "pr_open" });
@@ -2687,6 +2927,22 @@ describe("fixes on a lead's own Claude plan", () => {
     expect(await (await claim("r10", "redo")).json()).toEqual({ owner: OWNER });
   });
 
+  it("redoes a PR an API run made, and leaves it on the API when GitHub doesn't take the job", async () => {
+    const { s, t, deps, click, claim } = await setup("queued");
+    await s.updateTicket(t.id, { state: "running" });
+    await s.updateTicket(t.id, { state: "pr_open" });
+    await s.setSetting(`conflict:${t.id}`, JSON.stringify({ head: "a".repeat(40) }));
+    const send = deps.dispatch;
+    deps.dispatch = async () => {
+      throw new Error("github dispatch: 502");
+    };
+    await click(OWNER, "redo_subscription");
+    expect((await s.getTicket(t.id))?.auth).toBe("api");
+    deps.dispatch = send;
+    await click(OWNER, "redo_subscription");
+    expect((await claim("r1", "redo")).status).toBe(200);
+  });
+
   it("waits with the plan button when the API path can't run", async () => {
     const { s, t, deps, calls, dispatched } = await setup("queued");
     deps.secrets.anthropic = "";
@@ -2696,68 +2952,38 @@ describe("fixes on a lead's own Claude plan", () => {
     const waiting = calls.find((c) =>
       JSON.stringify(c.args.blocks ?? "").includes("Fix with my Claude plan"),
     );
-    // Only they can press it, so the owners get pinged and can mute the channel.
-    expect(waiting?.args.text).toMatch(
-      new RegExp(`^<@${OWNER}> <@${OWNER2}>, this waits for your Claude plan\\. `),
+    // Only they can press it, so the owner gets pinged and can mute the channel.
+    expect(waiting?.args.text).toBe(
+      `<@${OWNER}>, this waits for your Claude plan. The bot has no API key, so this waits for Fix with my Claude plan.`,
     );
   });
 
-  it("treats a private target as having no key: the queue sends it to the plan button", async () => {
-    const { s, t, deps, calls, dispatched } = await setup("queued", "api", "platform");
-    expect(deps.secrets.anthropic).not.toBe("");
+  it("runs a private target's ticket on the API key too, once the Worker holds one", async () => {
+    const { t, deps, dispatched } = await setup("queued", "api", "platform");
     await drainQueue(deps, privateTarget);
-    expect(dispatched).toEqual([]);
-    expect((await s.getTicket(t.id))?.state).toBe("routed");
-    const waiting = calls.find((c) =>
-      JSON.stringify(c.args.blocks ?? "").includes("Fix with my Claude plan"),
-    );
-    expect(waiting?.args.text).toContain("Fixes only run on a lead's Claude plan right now");
+    expect(dispatched).toEqual([{ type: "fix", payload: { ticket_id: t.id, target: "platform" } }]);
   });
 
-  // prepare would only refuse the run, so it's not dispatched at all.
-  it("holds a private ticket for a person when no lead has a plan connected", async () => {
+  it("holds a ticket for a person when there's no key and no plan", async () => {
     const { s, t, deps, calls, dispatched } = await setup("queued", "api", "platform");
-    deps.planOwners = [];
+    deps.planOwner = null;
+    deps.secrets.anthropic = "";
     await drainQueue(deps, privateTarget);
     expect(dispatched).toEqual([]);
     expect((await s.getTicket(t.id))?.state).toBe("routed");
     expect(calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args.text)).toEqual([
-      "Fixes only run on a lead's Claude plan right now, and no lead has one connected, so this waits for a person.",
+      "The bot has no API key and no plan set up, so this waits for a person.",
     ]);
   });
 
-  it("leaves Retry off a stopped private ticket even with a key", async () => {
-    const { t, app, deps, calls, settle } = await setup("running", "api", "platform");
-    expect(deps.secrets.anthropic).not.toBe("");
-    const body = JSON.stringify({ state: "failed", error: "the agent stopped" });
-    await app.fetch(api(`/tickets/${t.id}`, { method: "PATCH", body }));
-    await settle();
-    const stopped = calls.find((c) => String(c.args.text).includes("This one stopped"));
-    const blocks = JSON.stringify(stopped?.args.blocks);
-    expect(blocks).toContain("fix_subscription");
-    expect(blocks).not.toContain('"retry"');
-    expect(blocks).not.toContain("fix_anyway");
-  });
-
-  it("tells the jobs whether the plan buttons are on, who has them, and whether the Worker holds a key", async () => {
+  it("tells the jobs whether the plan buttons are on, whose plan it is, and whether the Worker holds a key", async () => {
     const { app, deps } = await setup();
-    expect(await (await app.fetch(api("/plans"))).json()).toEqual({
-      on: true,
-      api: true,
-      owners: [OWNER, OWNER2],
-    });
-    deps.planOwners = [];
-    expect(await (await app.fetch(api("/plans"))).json()).toEqual({
-      on: false,
-      api: true,
-      owners: [],
-    });
+    const plans = async () => (await app.fetch(api("/plans"))).json();
+    expect(await plans()).toEqual({ on: true, api: true, owner: OWNER });
+    deps.planOwner = null;
+    expect(await plans()).toEqual({ on: false, api: true, owner: null });
     deps.secrets.anthropic = "";
-    expect(await (await app.fetch(api("/plans"))).json()).toEqual({
-      on: false,
-      api: false,
-      owners: [],
-    });
+    expect(await plans()).toEqual({ on: false, api: false, owner: null });
   });
 
   it("leaves Retry off a stopped note without a key, and keeps the plan button", async () => {
@@ -2780,196 +3006,83 @@ describe("fixes on a lead's own Claude plan", () => {
     expect((await s.getTicket(t.id))?.state).toBe("routed");
     const notes = calls.filter((c) => c.method === "chat.postMessage");
     expect(notes.map((c) => c.args.text)).toEqual([
-      `<@${OWNER}> <@${OWNER2}>, this waits for your Claude plan. Fixes only run on a lead's Claude plan right now, so this waits for Fix with my Claude plan.`,
+      `<@${OWNER}>, this waits for your Claude plan. The bot has no API key, so this waits for Fix with my Claude plan.`,
     ]);
     expect(JSON.stringify(notes[0]?.args.blocks)).toContain("fix_subscription");
   });
 });
 
-describe("connecting a Claude plan", () => {
-  const SECRET = `claude-plan-${LEAD}/CLAUDE_CODE_OAUTH_TOKEN`;
-
-  function setup() {
+describe("the plan token", () => {
+  let runs = 1000;
+  // A press, the run that claimed it, and that run's grant, as ticket.yml makes them.
+  async function setup(over: { pressedBy?: string; claimedBy?: string } = {}) {
     const s = store();
+    const run_id = String(++runs);
+    const t = await newTicket(s, { ...base, message_id: "p", state: "queued" });
+    await s.setAuth(t.id, "subscription");
     const made = makeDeps(s);
-    const replies: string[] = [];
-    made.deps.fetcher = async (_u, init) => {
-      replies.push(JSON.parse(String(init?.body)).text);
-      return new Response("ok");
-    };
+    made.deps.planOwner = OWNER;
+    // Each setup signs with its own key, so the last one's saved keys have to go.
+    await s.deleteSetting("oidc_jwks");
+    const kit = await oidcKit();
+    made.deps.fetcher = async () => Response.json(kit.jwks);
     const app = createApp(made.deps);
-    const cmd = async (text: string, user = LEAD) =>
-      (await (
-        await app.fetch(
-          await slackRequest(
-            "/slack/commands",
-            new URLSearchParams({ text, user_id: user, channel_id: OUTSIDE }).toString(),
-          ),
-        )
-      ).json()) as { text: string; blocks?: unknown[] };
-    const press = async (user: string, action_id: string, value: string) => {
-      await app.fetch(
-        await slackRequest(
-          "/slack/interactions",
-          interaction({
-            type: "block_actions",
-            user: { id: user },
-            channel: { id: OUTSIDE },
-            message: { ts: "1" },
-            response_url: "https://hooks.slack.test/r",
-            actions: [{ action_id, value }],
-          }),
-        ),
-      );
-      await made.settle();
+    if (over.pressedBy) await s.addPress({ ticket: t.id, user: over.pressedBy, kind: "fix" });
+    const jwt = await kit.sign({ run_id: over.claimedBy ?? run_id });
+    const claim = JSON.stringify({ jwt, kind: "fix" });
+    await app.fetch(api(`/tickets/${t.id}/claim-press`, { method: "POST", body: claim }));
+    await s.updateTicket(t.id, { state: "running" });
+    await s.setInputs(t.id, JSON.stringify({ mode: "fix" }));
+    const grant = async (run_attempt = "1") => {
+      const exchange = new Request("https://bot.test/oidc/exchange", {
+        method: "POST",
+        headers: { authorization: `Bearer ${await kit.sign({ run_id, run_attempt })}` },
+        body: JSON.stringify({ ticket_id: t.id }),
+      });
+      return ((await (await app.fetch(exchange)).json()) as { token: string }).token;
     };
-    return { s, cmd, press, replies, ...made };
+    const token = await grant();
+    const take = (auth = token) =>
+      app.fetch(
+        new Request("https://bot.test/grant/plan-token", {
+          headers: { authorization: `Bearer ${auth}` },
+        }),
+      );
+    return { s, t, app, take, grant, ...made };
   }
 
-  it("gives a lead the commands to connect their plan, with the environment step only when it's needed", async () => {
-    const { cmd, github } = setup();
-    const body = await cmd("connect");
-    const blocks = JSON.stringify(body.blocks);
-    expect(body.text + blocks).toContain("claude setup-token");
-    expect(blocks).toContain(`gh api -X PUT repos/${OIDC.repo}/environments/claude-plan-${LEAD}`);
-    expect(blocks).toContain(
-      `gh secret set CLAUDE_CODE_OAUTH_TOKEN --env claude-plan-${LEAD} --repo ${OIDC.repo}`,
-    );
-    expect(blocks).toContain('"action_id":"plan_check"');
-    github.envs[`claude-plan-${LEAD}`] = "main-only";
-    const done = JSON.stringify((await cmd("connect")).blocks);
-    expect(done).not.toContain("gh api");
-    expect(done).toContain("gh secret set");
+  // Anyone with write can re-run a job in Actions, and the API secret can put its ticket back to running.
+  it("doesn't go to a re-run of a run that had it", async () => {
+    const { s, t, take, grant } = await setup({ pressedBy: OWNER });
+    expect((await take()).status).toBe(200);
+    await s.updateTicket(t.id, { state: "pr_open" });
+    await s.updateTicket(t.id, { state: "running" });
+    expect((await take(await grant("2"))).status).toBe(429);
   });
 
-  it("only lets leads connect a plan", async () => {
-    const { cmd } = setup();
-    expect((await cmd("connect", MEMBER)).text).toContain("Only leads");
+  it("goes once to the run that claimed the owner's press", async () => {
+    const { take } = await setup({ pressedBy: OWNER });
+    expect(await (await take()).json()).toEqual({ token: "sk-ant-oat01-real" });
+    expect((await take()).status).toBe(429);
+    expect((await take("f".repeat(48))).status).toBe(401);
   });
 
-  it("records a plan on Check once the environment and the token are there, and says so once in the hotfix channel", async () => {
-    const { s, press, github, calls } = setup();
-    github.envs[`claude-plan-${LEAD}`] = "main-only";
-    github.secrets[SECRET] = "2026-12-11T00:00:00Z";
-    await press(LEAD, "plan_check", LEAD);
-    await press(LEAD, "plan_check", LEAD);
-    expect(await s.planOwnerRows()).toEqual([{ user: LEAD, connected_at: "2026-12-11T00:00:00Z" }]);
-    const posts = calls.filter(
-      (c) =>
-        c.method === "chat.postMessage" &&
-        String(c.args.text).includes(`<@${LEAD}> connected their Claude plan`),
-    );
-    expect(posts.map((c) => c.args.channel)).toEqual([HOTFIX]);
+  it("never goes to a run without a press, on someone else's press, or on one another run claimed", async () => {
+    for (const over of [{}, { pressedBy: LEAD }, { pressedBy: OWNER, claimedBy: "999" }]) {
+      const { take } = await setup(over);
+      expect((await take()).status, JSON.stringify(over)).toBe(403);
+    }
   });
 
-  it("says which step is missing on Check, and records nothing", async () => {
-    const { s, press, github, replies } = setup();
-    await press(LEAD, "plan_check", LEAD);
-    expect(replies.at(-1)).toContain("Step 2");
-    expect(replies.at(-1)).toContain("may not be able to see it");
-    github.envs[`claude-plan-${LEAD}`] = "open";
-    await press(LEAD, "plan_check", LEAD);
-    expect(replies.at(-1)).toContain("Step 2");
-    github.envs[`claude-plan-${LEAD}`] = "main-only";
-    await press(LEAD, "plan_check", LEAD);
-    expect(replies.at(-1)).toContain("Step 3");
-    expect(replies.at(-1)).toContain("may not be able to see it");
-    expect(await s.planOwnerRows()).toEqual([]);
-  });
-
-  it("says to try again when GitHub doesn't answer, and records nothing", async () => {
-    const { s, cmd, press, github, replies } = setup();
-    github.fail = true;
-    expect((await cmd("connect")).text).toContain("Try again");
-    await press(LEAD, "plan_check", LEAD);
-    expect(replies.at(-1)).toContain("Try again");
-    expect(await s.planOwnerRows()).toEqual([]);
-  });
-
-  it("says the bot's GitHub token can't read it on a 401 or 403, names the permission, and records nothing", async () => {
-    const { s, cmd, press, github, replies } = setup();
-    const err = vi.spyOn(console, "error").mockImplementation(() => {});
-    github.status = 403;
-    expect((await cmd("connect")).text).toContain("Actions read");
-    await press(LEAD, "plan_check", LEAD);
-    expect(replies.at(-1)).toContain("Actions read");
-    expect(replies.at(-1)).not.toContain("Try again");
-    expect(err).toHaveBeenCalledWith(expect.stringContaining("github"), expect.anything());
-    github.status = 0;
-    github.envs[`claude-plan-${LEAD}`] = "main-only";
-    github.secretStatus = 401;
-    await press(LEAD, "plan_check", LEAD);
-    expect(replies.at(-1)).toContain("Environments read");
-    github.status = 500;
-    await press(LEAD, "plan_check", LEAD);
-    expect(replies.at(-1)).toContain("Try again");
-    expect(await s.planOwnerRows()).toEqual([]);
-    err.mockRestore();
-  });
-
-  it("tells them how to store the token without admin, and where to see a missing step", async () => {
-    const { cmd, press, replies } = setup();
-    expect(JSON.stringify((await cmd("connect")).blocks)).toContain("--no-store");
-    await press(LEAD, "plan_check", LEAD);
-    expect(replies.at(-1)).toContain("repo admin");
-    expect(replies.at(-1)).not.toContain("Mackenzie");
-  });
-
-  it("posts nothing for a TBD hotfix channel, still replies, and replies even if the post fails", async () => {
-    const { s, press, github, calls, deps, replies } = setup();
-    github.envs[`claude-plan-${LEAD}`] = "main-only";
-    github.secrets[SECRET] = "2026-12-11T00:00:00Z";
-    deps.targets = [{ ...target, slack: { channels: ["CHANNEL_ID_TBD"], leads: [LEAD] } }];
-    await press(LEAD, "plan_check", LEAD);
-    expect(replies.at(-1)).toContain("Connected.");
-    expect(calls.filter((c) => c.method === "chat.postMessage")).toEqual([]);
-    await s.removePlanOwner(LEAD);
-    deps.targets = [target];
-    const err = vi.spyOn(console, "error").mockImplementation(() => {});
-    const call = deps.slack.call;
-    deps.slack = {
-      call: async (method, args) => {
-        if (method === "chat.postMessage") throw new Error("slack down");
-        return call(method, args);
-      },
-    };
-    await press(LEAD, "plan_check", LEAD);
-    expect(replies.at(-1)).toContain("Connected.");
-    err.mockRestore();
-  });
-
-  it("says a plan wasn't connected on a second Disconnect press, and to revoke it in Claude settings", async () => {
-    const { s, press, replies } = setup();
-    await s.addPlanOwner(MEMBER, "2026-12-11T00:00:00Z");
-    await press(MEMBER, "plan_disconnect", MEMBER);
-    expect(replies.at(-1)).toContain("Claude settings");
-    await press(MEMBER, "plan_disconnect", MEMBER);
-    expect(replies.at(-1)).toContain("wasn't connected");
-    expect(replies.at(-1)).not.toContain("gh secret delete");
-  });
-
-  it("lets a lead disconnect any plan and anyone else only their own, with the gh line to delete the token", async () => {
-    const { s, cmd, press, replies } = setup();
-    await s.addPlanOwner(LEAD, "2026-12-11T00:00:00Z");
-    await s.addPlanOwner(MEMBER, "2026-12-11T00:00:00Z");
-    const buttons = (b: { blocks?: unknown[] }) =>
-      JSON.stringify(b.blocks).match(/"action_id":"plan_disconnect"/g)?.length;
-    const lead = await cmd("disconnect");
-    expect(buttons(lead)).toBe(2);
-    expect(JSON.stringify(lead.blocks)).toContain(`<@${LEAD}>`);
-    expect(JSON.stringify(lead.blocks)).toContain(`<@${MEMBER}>`);
-    const own = await cmd("disconnect", MEMBER);
-    expect(buttons(own)).toBe(1);
-    expect(JSON.stringify(own.blocks)).toContain(`<@${MEMBER}>`);
-    expect(JSON.stringify(own.blocks)).not.toContain(`<@${LEAD}>`);
-    await press(MEMBER, "plan_disconnect", LEAD);
-    expect(replies.at(-1)).toContain("Only leads");
-    expect((await s.planOwnerRows()).length).toBe(2);
-    await press(MEMBER, "plan_disconnect", MEMBER);
-    expect(replies.at(-1)).toContain(
-      `gh secret delete CLAUDE_CODE_OAUTH_TOKEN --env claude-plan-${MEMBER} --repo ${OIDC.repo}`,
-    );
-    expect((await s.planOwnerRows()).map((r) => r.user)).toEqual([LEAD]);
+  // The jobs' API secret is a repo secret, so every nwPatch admin can get at it.
+  it("isn't in anything the jobs' API secret can read", async () => {
+    const { t, app } = await setup({ pressedBy: OWNER });
+    for (const path of [`/tickets/${t.id}`, `/tickets?target=${T}`, "/plans", `/state/${T}`]) {
+      const res = await app.fetch(api(path));
+      expect(res.status, path).toBe(200);
+      expect(await res.text(), path).not.toContain("sk-ant-oat01");
+    }
+    expect((await app.fetch(api("/grant/plan-token"))).status).toBe(404);
   });
 });
 

@@ -10,7 +10,6 @@ const RAW = {
   id: "api-site",
   name: "nwHacks 2027",
   repo: "nwplus/external-templates",
-  runner: "actions-public",
   branches: { staging: "nwhacks2027_dev", prod: "nwhacks2027_main" },
   phase: "promote",
   stack: {
@@ -71,8 +70,6 @@ describe("targets registry", () => {
     expect(targetSchema.safeParse({ ...fixture(), surprise: 1 }).success).toBe(false);
     expect(targetSchema.safeParse({ ...fixture(), phase: "beta" }).success).toBe(false);
     expect(targetSchema.safeParse({ ...fixture(), repo: "not a repo" }).success).toBe(false);
-    const runner = { ...fixture(), runner: "actions-private" };
-    expect(targetSchema.safeParse(runner).success).toBe(false);
   });
 
   it("allows TBD placeholders but not junk ids", () => {
@@ -163,7 +160,7 @@ describe("the platform target", () => {
       phase: "promote",
       branches: { staging: "main", prod: "prod" },
     });
-    expect(t.slack.channels).toEqual(["C0CRWNBB2M8"]);
+    expect(t.slack.channels).toEqual(["C0B1486JYM9", "C0CRWNBB2M8"]);
     expect(t.stack.e2e.max_baselines).toBe(10);
     expect(t.stack.ready.api).toBe("http://localhost:4000/ready");
     for (const a of t.areas)

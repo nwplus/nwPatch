@@ -12,7 +12,7 @@ vi.mock("../src/agent.ts", async (real) => ({
   ...(await real<typeof import("../src/agent.ts")>()),
   runAgent: async (o: { iphone?: boolean }) => {
     seen.iphone = o.iphone;
-    return { ok: true, cost: 0, turns: 1, error: null };
+    return { ok: true, turns: 1, error: null };
   },
 }));
 
