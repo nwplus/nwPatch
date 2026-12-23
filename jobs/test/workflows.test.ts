@@ -331,6 +331,40 @@ describe("workflow secrets", () => {
     );
   });
 
+  // GitHub's image leaves /opt open to everyone, with the runner's node in it, so the agent's code could
+  // leave a sudo there for the runner's next step.
+  it("shuts the agent user out of the runner's tool folders before it runs anything", () => {
+    const script = readFileSync(join(DIR, "../../scripts/agent-sandbox.sh"), "utf8");
+    const shut = script.indexOf("sudo chmod -R o-w /opt /usr/share");
+    expect(shut).toBeGreaterThan(-1);
+    expect(shut).toBeLessThan(script.indexOf("as_user()"));
+    const check = script.match(/^IFS=: read -ra folders[\s\S]*?^done$/m)?.[0] ?? "";
+    // The check itself, with a test that says one folder is writable.
+    const run = (open: string) =>
+      spawnSync(
+        "bash",
+        [
+          "-c",
+          `fail() { echo "$1"; exit 1; }; as_user() { [ "$3" = "${open}" ]; }; PATH=/opt/tools/node/bin:/usr/bin\n${check}\necho fine`,
+        ],
+        { encoding: "utf8" },
+      ).stdout.trim();
+    expect(run("/nowhere")).toBe("fine");
+    for (const open of ["/opt/tools/node/bin", "/opt/tools", "/opt"])
+      expect(run(open)).toBe(`the agent user can write to ${open}, which is on the runner's PATH`);
+    // Both jobs that run the target's code go through it first.
+    for (const [file, job] of [
+      ["ticket.yml", "fix-subscription"],
+      ["canary.yml", "canary"],
+    ] as const) {
+      const wf = workflows.find((w) => w.file === file)?.wf as Workflow;
+      const steps = (wf.jobs[job]?.steps ?? []) as { run?: string }[];
+      const at = (re: RegExp) => steps.findIndex((s) => re.test(s.run ?? ""));
+      expect(at(/agent-sandbox\.sh/), file).toBeGreaterThan(-1);
+      expect(at(/agent-sandbox\.sh/), file).toBeLessThan(at(/fix\.ts install\b/));
+    }
+  });
+
   // Yama's scope 1 lets only an ancestor attach, so a dev server the stack started earlier can't
   // read the plan token out of the Agent step's memory.
   it("limits ptrace to ancestors in the plan job before any target code runs", () => {
