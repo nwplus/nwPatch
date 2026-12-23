@@ -1,7 +1,6 @@
 import type { Target } from "@nwplus/hotfix-targets";
 import type { Deps } from "../src/app.ts";
 import { memoryBlobs } from "../src/blobs.ts";
-import { type EnvironmentState, GithubError } from "../src/github.ts";
 import type { Slack } from "../src/slack.ts";
 import type { NewTicket, Store } from "../src/store.ts";
 
@@ -13,10 +12,8 @@ export const QA = "C0GENERAL1";
 export const OUTSIDE = "C0NOTIN001";
 export const DESIGNER = "U0DESIGN01";
 export const OWNER = "U0OWNER001";
-export const OWNER2 = "U0OWNER002";
 
-// Public with a stack, for the API path (Retry, Fix it anyway), which private targets never take.
-// Ids are made up, and risk is auto so the tests cover the fix path. noFixes is the same target
+// Public with a stack. Ids are made up, and risk is auto so the tests cover the fix path. noFixes is the same target
 // with every area on risk never (tickets only).
 export const apiTarget: Target = {
   id: "api-site",
@@ -115,35 +112,12 @@ export function fakeSlack(opts: { slowMs?: number } = {}) {
 export function makeDeps(store: Store, opts: { slowMs?: number } = {}) {
   const { slack, calls } = fakeSlack(opts);
   const dispatched: { type: string; payload: Record<string, unknown> }[] = [];
-  const github = {
-    envs: {} as Record<string, EnvironmentState>,
-    secrets: {} as Record<string, string>,
-    fail: false,
-    // Set to make reads throw a GithubError with this status (secretStatus: secret reads only).
-    status: 0,
-    secretStatus: 0,
-  };
-  const guard = (secret = false) => {
-    const status = github.status || (secret ? github.secretStatus : 0);
-    if (status) throw new GithubError(status, `github: ${status}`);
-    if (github.fail) throw new Error("github down");
-  };
   const pending: Promise<unknown>[] = [];
   const deps: Deps = {
     store,
     slack,
     dispatch: async (type, payload) => {
       dispatched.push({ type, payload });
-    },
-    github: {
-      environment: async (n) => {
-        guard();
-        return github.envs[n] ?? "missing";
-      },
-      secretUpdatedAt: async (s, e) => {
-        guard(true);
-        return github.secrets[e ? `${e}/${s}` : s] ?? null;
-      },
     },
     targets: [target],
     secrets: {
@@ -152,10 +126,11 @@ export function makeDeps(store: Store, opts: { slowMs?: number } = {}) {
       githubWebhook: "test-gh",
       slackToken: "xoxb-test",
       anthropic: "sk-ant-real",
+      plan: "sk-ant-oat01-real",
     },
     oidc: OIDC,
     proxy: { models: ["claude-opus-5-5", "claude-haiku-5-5"], maxTokens: 32000 },
-    planOwners: [],
+    planOwner: null,
     blobs: memoryBlobs(),
     defer: (p) => pending.push(p),
     fetcher: async () => new Response("ok"),
@@ -167,7 +142,7 @@ export function makeDeps(store: Store, opts: { slowMs?: number } = {}) {
       await Promise.all(pending);
     }
   };
-  return { deps, calls, dispatched, github, settle };
+  return { deps, calls, dispatched, settle };
 }
 
 const enc = new TextEncoder();

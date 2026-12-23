@@ -2,7 +2,7 @@ id: platform
 name: nwPlus platform
 repo: nwplus/platform
 runner: actions-public
-private: true            # runs only on a lead's own plan press, never the API path
+private: true            # cloned with a read token, and nothing prints its code
 branches: { staging: main, prod: prod }
 phase: promote
 slack:
@@ -17,7 +17,7 @@ slack:
     - U07PZ1NB1HC   # Daksh
     - U0B1S4ZHU0Z   # Leia
     - U08QV6CJBGB   # Mackenzie
-budgets: { per_job_usd: 3, per_day_usd: 40 }   # unused: private targets run on plans only
+budgets: { per_job_usd: 3, per_day_usd: 40 }   # for API runs, once the Worker has a key
 stack:
   postgres:
     image: "postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67"

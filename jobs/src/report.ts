@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Area, Target } from "@nwplus/hotfix-targets";
 import { getTarget } from "@nwplus/hotfix-targets/load";
-import { slackText, ticketBlocks } from "@nwplus/hotfix-targets/shared";
+import { claudeUrl, slackText, ticketBlocks } from "@nwplus/hotfix-targets/shared";
 import { api, post, react, readJson, slack, type Ticket, threadPost } from "./lib.ts";
 import type { Loaded } from "./load.ts";
 import type { Item, OpenTicket } from "./triage.ts";
@@ -39,9 +39,9 @@ export function startState(kind: string, area: Area, s: State) {
   return { state: "queued", note: null };
 }
 
-// on: whether any lead has connected a Claude plan (the Worker holds the list). api: whether the
-// Worker holds the agent's key, which Fix it anyway and Retry run on. A failed check means no plan
-// button and the API buttons as before, never a lost ticket post.
+// on: whether the bot's owner has a Claude plan set up in the Worker. api: whether the Worker holds an
+// API key, which Fix it anyway and Retry run on. A failed check means no plan button and the API
+// buttons as before, never a lost ticket post.
 export const plansOn = async () =>
   api<{ on?: boolean; api?: boolean } | null>("/plans")
     .then((r) => ({ on: r?.on === true, api: r?.api !== false }))
@@ -179,6 +179,16 @@ export async function report(dir: string) {
         : null,
       start.note,
     ].filter((x): x is string => !!x);
+    const card = (x: Ticket, from: string | null, num: number | null = null) =>
+      ticketBlocks(x, {
+        extra,
+        link: from,
+        n: num,
+        fixes: area.risk !== "never",
+        api: plans.api,
+        plan: plans.on,
+        claude: claudeUrl(target.repo, x, r.text, link),
+      });
 
     if (answered) {
       answered = false;
@@ -202,14 +212,7 @@ export async function report(dir: string) {
         const p = await threadPost(
           update,
           "Thanks, that's enough to go on.",
-          ticketBlocks(
-            ticket,
-            extra,
-            link,
-            plans.on,
-            area.risk !== "never",
-            plans.api && !target.private,
-          ),
+          card(ticket, link),
           PREVIEW,
         );
         // This post has the buttons now, so it's the one that changes when the ticket closes.
@@ -251,35 +254,8 @@ export async function report(dir: string) {
     // a post in the hotfix channel that links back, so the bot doesn't fill someone else's thread.
     const fallback = prefix + slackText(ticket.summary);
     const posted = topLevelHere
-      ? await post(
-          r.channel,
-          r.ts,
-          fallback,
-          ticketBlocks(
-            ticket,
-            extra,
-            null,
-            plans.on,
-            area.risk !== "never",
-            plans.api && !target.private,
-            numbered ? n : null,
-          ),
-          PREVIEW,
-        )
-      : await post(
-          hotfix,
-          null,
-          fallback,
-          ticketBlocks(
-            ticket,
-            extra,
-            link,
-            plans.on,
-            area.risk !== "never",
-            plans.api && !target.private,
-          ),
-          PREVIEW,
-        );
+      ? await post(r.channel, r.ts, fallback, card(ticket, null, numbered ? n : null), PREVIEW)
+      : await post(hotfix, null, fallback, card(ticket, link), PREVIEW);
     await api(`/tickets/${ticket.id}`, {
       method: "PATCH",
       body: topLevelHere

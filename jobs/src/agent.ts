@@ -1,4 +1,4 @@
-import { existsSync, fstatSync, readFileSync, writeFileSync } from "node:fs";
+import { fstatSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { readPlain } from "./lib.ts";
@@ -99,13 +99,8 @@ export function browserServer(
   };
 }
 
-function readGrant(base: NodeJS.ProcessEnv) {
-  const f = base.RUNNER_TEMP ? join(base.RUNNER_TEMP, "hotfix-grant") : "";
-  return f && existsSync(f) ? readFileSync(f, "utf8").trim() : "";
-}
-
 // Only what a build needs. This also keeps the runner's own env out of the agent.
-export function agentEnv(base: NodeJS.ProcessEnv = process.env, grant = readGrant(base)) {
+export function agentEnv(base: NodeJS.ProcessEnv = process.env, grant = "") {
   const keep = [
     "PATH",
     "HOME",
@@ -124,9 +119,9 @@ export function agentEnv(base: NodeJS.ProcessEnv = process.env, grant = readGran
     HOTFIX_AGENT_SHELL: "1",
   };
   for (const k of keep) if (base[k]) env[k] = base[k] as string;
-  // On a lead's own plan Claude Code talks to Anthropic directly with their token, which comes on
-  // fd 3, not in its env; it never goes through the Worker, and no API key or proxy is set.
-  // Otherwise the agent uses the Worker's proxy with this ticket's grant.
+  // On the owner's plan Claude Code talks to Anthropic directly with their token, which comes on fd 3,
+  // not in its env, and no API key or proxy is set. Otherwise it uses the Worker's proxy with this
+  // ticket's grant, which is worth nothing once the ticket stops running.
   if (base.HOTFIX_AUTH === "subscription") {
     delete env.ANTHROPIC_BASE_URL;
     env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR = "3";
@@ -163,10 +158,10 @@ export const tokenRefused = (text: string) =>
     text,
   );
 
-// The plan token arrives on stdin and goes to Claude Code unread, so it's in
-// no env the agent user can read.
+// What Claude Code signs in with arrives on stdin. A plan's token goes on to it unread, so it's in no
+// env the agent user can read, and a pipe gives it up only once.
 export function tokenPipe(fd = 0) {
-  if (!fstatSync(fd).isFIFO()) throw new Error("the plan token has to come in on a pipe");
+  if (!fstatSync(fd).isFIFO()) throw new Error("the credential has to come in on a pipe");
   return fd;
 }
 
@@ -192,7 +187,9 @@ export async function runAgent(o: {
   timeoutMs?: number;
   iphone?: boolean;
 }): Promise<AgentRun> {
-  const fd3 = process.env.HOTFIX_AUTH === "subscription" ? tokenPipe() : undefined;
+  const plan = process.env.HOTFIX_AUTH === "subscription";
+  const pipe = plan || process.env.ANTHROPIC_BASE_URL ? tokenPipe() : undefined;
+  const grant = !plan && pipe !== undefined ? readFileSync(pipe, "utf8").trim() : "";
   const instructions = repoInstructions(o.cwd);
   const args = [
     "-p",
@@ -202,10 +199,8 @@ export async function runAgent(o: {
     process.env.HOTFIX_AGENT_MODEL ?? "claude-opus-5-5",
     "--max-turns",
     String(o.maxTurns ?? 80),
-    // The dollar cap is for the club's key; a run on a lead's own plan keeps the turn and time limits.
-    ...(process.env.HOTFIX_AUTH === "subscription"
-      ? []
-      : ["--max-budget-usd", String(o.budgetUsd)]),
+    // The dollar cap is for the club's key; a run on the owner's plan keeps the turn and time limits.
+    ...(plan ? [] : ["--max-budget-usd", String(o.budgetUsd)]),
     // Only these tools get defined at all, so nothing else reaches the model (or the Worker's proxy).
     "--tools",
     "Read,Edit,Write,Glob,Grep,Bash",
@@ -232,8 +227,8 @@ export async function runAgent(o: {
     raw = await runClaude(args, o.prompt, {
       cwd: o.cwd,
       timeoutMs: o.timeoutMs ?? 40 * 60_000,
-      env: agentEnv(process.env),
-      fd3,
+      env: agentEnv(process.env, grant),
+      fd3: plan ? pipe : undefined,
     });
   } catch (e) {
     const out = (e as { stdout?: string }).stdout ?? "";
@@ -246,7 +241,6 @@ export async function runAgent(o: {
       r = j;
     } catch {}
     const text = `${said} ${e instanceof Error ? e.message : ""}`;
-    const plan = process.env.HOTFIX_AUTH === "subscription";
     const limit = plan ? usageLimit(text) : null;
     const refused = plan && !limit && tokenRefused(text);
     return {
@@ -270,16 +264,9 @@ export async function runAgent(o: {
     num_turns?: number;
     result?: string;
   };
-  const limit =
-    r.is_error && process.env.HOTFIX_AUTH === "subscription"
-      ? usageLimit(String(r.result ?? ""))
-      : null;
+  const limit = r.is_error && plan ? usageLimit(String(r.result ?? "")) : null;
   if (limit) return { ok: false, cost: 0, turns: r.num_turns ?? 0, error: "usage limit", limit };
-  if (
-    r.is_error &&
-    process.env.HOTFIX_AUTH === "subscription" &&
-    tokenRefused(String(r.result ?? ""))
-  )
+  if (r.is_error && plan && tokenRefused(String(r.result ?? "")))
     return {
       ok: false,
       cost: 0,

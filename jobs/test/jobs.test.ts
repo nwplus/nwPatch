@@ -367,8 +367,8 @@ describe("report", () => {
     });
   });
 
-  it("posts only Not a bug and the plan button when fixes run on a lead's plan alone", async () => {
-    // As for QA: risk ask, a connected plan, and no key in the Worker.
+  it("posts Not a bug, the plan button and Open in Claude Code with a plan and no key", async () => {
+    // As the platform runs today: risk ask, the owner's plan, and no key in the Worker.
     over.risk = "ask";
     try {
       on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 0, per_day_usd: 40 }));
@@ -384,12 +384,20 @@ describe("report", () => {
       );
       on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
       on("POST", /\/api\/messages\/.+\/triaged$/, () => new Response(null, { status: 204 }));
-      await report(dir([item()]));
+      await report(dir([item()], { text: "the faq is cut off on my phone" }));
       const blocks = JSON.parse(
         String(sent("POST", /chat\.postMessage/).map(slackArgs)[0]?.blocks),
-      ) as { type: string; elements?: { action_id: string }[] }[];
+      ) as { type: string; elements?: { action_id: string; url?: string }[] }[];
       const actions = blocks.find((b) => b.type === "actions")?.elements ?? [];
-      expect(actions.map((e) => e.action_id)).toEqual(["not_a_bug", "fix_subscription"]);
+      expect(actions.map((e) => e.action_id)).toEqual([
+        "not_a_bug",
+        "fix_subscription",
+        "open_claude",
+      ]);
+      const prompt = new URL(String(actions[2]?.url)).searchParams.get("prompt");
+      // The ticket, what the reporter wrote, and the link back to it.
+      for (const part of ["abc123", "the faq is cut off on my phone", "https://slack.test/p"])
+        expect(prompt).toContain(part);
     } finally {
       over.risk = "auto";
     }
@@ -421,6 +429,7 @@ describe("report", () => {
       expect(blocks).toContain("not_a_bug");
       expect(blocks).not.toContain("fix_anyway");
       expect(blocks).not.toContain("fix_subscription");
+      expect(blocks).not.toContain("open_claude");
       expect(blocks).toContain("Fixes are off for this site right now");
       expect(posts.map((a) => String(a.text))).toContainEqual(
         expect.stringContaining("all with the leads"),
@@ -760,8 +769,7 @@ describe("prepare on the owner's plan", () => {
     on("GET", /files\.slack\.com\/a\.png/, () => new Response(new Uint8Array([1])));
     on("PUT", /\/inputs$/, () => new Response(null, { status: 204 }));
     const r = await prepare("abc123", undefined, "subscription");
-    // The plan is the presser's, as the Worker reported it.
-    expect(r?.plan_owner).toBe("U0OWNER002");
+    expect(r?.mode).toBe("fix");
     expect(sent("PATCH", /\/api\/tickets\/abc123$/)[0]?.body).toEqual({ state: "running" });
   });
 
@@ -800,39 +808,12 @@ describe("prepare on the owner's plan", () => {
       branch: "hotfix/x-abc123",
     });
   });
-
-  it("refuses an owner id that isn't a plain Slack user id", async () => {
-    process.env.GITHUB_RUN_ID = "557";
-    on("GET", /\/api\/tickets\/abc123$/, () => ticket({ auth: "subscription" }));
-    on("POST", /\/api\/tickets\/abc123\/claim-press$/, () => ({ owner: "U0OWNER002-evil" }));
-    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket({ state: "routed" }));
-    expect(await prepare("abc123", undefined, "subscription")).toBeNull();
-    // Refused like any press without a connected lead: back to routed, never running.
-    expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([
-      { state: "routed" },
-    ]);
-  });
 });
 
 describe("prepare on a private target", () => {
   const priv = () => ticket({ target: "platform", area: "api" });
 
-  it("refuses an API run, back to routed with the plan button, and stores no inputs", async () => {
-    on("GET", /\/api\/tickets\/abc123$/, priv);
-    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket({ state: "routed" }));
-    expect(await prepare("abc123")).toBeNull();
-    expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([
-      { state: "routed" },
-    ]);
-    expect(sent("PUT", /\/inputs$/)).toEqual([]);
-    const note = sent("POST", /chat\.postMessage/)
-      .map(slackArgs)
-      .at(-1);
-    expect(note?.text).toBe("This repo is private, so its fixes only run on a lead's Claude plan.");
-    expect(note?.blocks).toContain("fix_subscription");
-  });
-
-  it("marks the inputs of a confirmed press as private", async () => {
+  it("marks the inputs as private, and names the branch after the ticket alone", async () => {
     process.env.GITHUB_RUN_ID = "560";
     on("GET", /\/api\/tickets\/abc123$/, () => ({ ...priv(), auth: "subscription" }));
     on("POST", /\/api\/tickets\/abc123\/claim-press$/, () => ({ owner: "U0OWNER002" }));
@@ -1200,7 +1181,7 @@ describe("publish", () => {
       }),
     );
 
-  it("asks the presser to reconnect when their plan token was refused, and leaves the ticket waiting", async () => {
+  it("asks for a new plan token when it was refused, and leaves the ticket waiting", async () => {
     on("GET", /\/api\/tickets\/abc123$/, () =>
       ticket({
         state: "running",
@@ -1220,12 +1201,12 @@ describe("publish", () => {
     });
     const msg = sent("POST", /chat\.postMessage/).map(slackArgs)[0];
     expect(msg?.text).toBe(
-      "Sam's Claude plan token was refused, so it has expired or been revoked. They can reconnect it (setup step 8) and press again, or use your own plan.",
+      "Sam's Claude plan token was refused, so it has expired or been revoked. They can store a new one (setup step 8) and press again. Open in Claude Code on the ticket's post still runs on yours.",
     );
     expect(msg?.blocks).toContain("fix_subscription");
   });
 
-  it("leaves a fix waiting with the buttons when the presser's plan hits its limit", async () => {
+  it("leaves a fix waiting with the buttons when the plan hits its limit", async () => {
     on("GET", /\/api\/tickets\/abc123$/, () =>
       ticket({
         state: "running",
@@ -1245,7 +1226,7 @@ describe("publish", () => {
     });
     const msg = sent("POST", /chat\.postMessage/).map(slackArgs)[0];
     expect(msg?.text).toBe(
-      "Sam's Claude plan hit its usage limit. It resets <!date^1764612000^{date_short_pretty} at {time}|later>. Press again later, or use your own plan.",
+      "Sam's Claude plan hit its usage limit. It resets <!date^1764612000^{date_short_pretty} at {time}|later>. They can press again later. Open in Claude Code on the ticket's post still runs on yours.",
     );
     expect(msg?.blocks).toContain("fix_subscription");
     expect(msg?.blocks).toContain("fix_anyway");
@@ -1838,7 +1819,7 @@ describe("watch", () => {
       seen = null;
       return new Response(null, { status: 204 });
     });
-    on("GET", /\/api\/plans$/, () => ({ on: true, api: false, owners: ["U08QV6CJBGB"] }));
+    on("GET", /\/api\/plans$/, () => ({ on: true, api: false, owner: "U08QV6CJBGB" }));
     await watch("abc123");
     await watch("abc123");
     const posts = sent("POST", /chat\.postMessage/).map(slackArgs);

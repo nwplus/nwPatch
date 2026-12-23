@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sets up the user a run on the owner's Claude plan runs the agent and the target's build as:
+# Sets up the user the agent and the target's build run as:
 # no sudo, and outbound traffic limited to the hosts in <hosts file> (one a line).
 # usage: scripts/agent-sandbox.sh <user> <hosts file>
 set -euo pipefail

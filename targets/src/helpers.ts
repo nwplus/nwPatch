@@ -9,11 +9,6 @@ export const isLead = (t: Target, user: string) => t.slack.leads.includes(user);
 // Leads of a frozen target are done with it, so they don't count.
 export const activeLead = (targets: Target[], user: string) =>
   targets.some((t) => t.phase !== "frozen" && isLead(t, user));
-// The hotfix channel of the first live target this user leads, unless it's still a TBD placeholder.
-export const leadChannel = (targets: Target[], user: string) => {
-  const channel = targets.find((t) => t.phase !== "frozen" && isLead(t, user))?.slack.channels[0];
-  return channel && !channel.endsWith("TBD") ? channel : null;
-};
 // risk never: tickets only. No fix or follow-up job, whatever the state, force flag or button.
 export const fixesOff = (t: Target, area: string | null) =>
   (t.areas.find((a) => a.id === area) ?? t.areas[0])?.risk === "never";

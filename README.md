@@ -12,7 +12,7 @@ Leads have a few controls. A :raising_hand: on a report or a ticket post means y
 
 ## Costs
 
-It runs on accounts the club already has: a Cloudflare Worker on the free plan, GitHub Actions in this public repo (free minutes), and the Slack app. The only real cost is Anthropic usage. Triage is a few cents for a whole thread. Platform fixes run on a lead's own Claude plan, so they cost the club no API money. On the API path a fix job was about 30 cents in the old local runs. Each job is capped at $3 and each day at $40, and the bot's Anthropic workspace has its own monthly limit on top of that.
+It runs on accounts the club already has: a Cloudflare Worker on the free plan, GitHub Actions in this public repo (free minutes), and the Slack app. The only real cost is Anthropic usage. Triage is a few cents for a whole thread. Platform fixes run on the bot owner's own Claude plan, so they cost the club no API money. On the API path a fix job was about 30 cents in the old local runs. Each job is capped at $3 and each day at $40, and the bot's Anthropic workspace has its own monthly limit on top of that.
 
 ## Maintainers
 

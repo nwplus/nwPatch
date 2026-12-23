@@ -31,7 +31,7 @@ const fakeClaude = (script: string) => {
   return bin;
 };
 
-describe("the plan token", () => {
+describe("what Claude Code signs in with", () => {
   it("knows Claude Code's words for a token it can't use", () => {
     for (const t of [
       "Failed to authenticate. API Error: 401 OAuth access token is invalid.",
@@ -95,8 +95,34 @@ describe("the plan token", () => {
       env: { PATH: `${bin}:${process.env.PATH}`, HOTFIX_AUTH: "subscription" },
     });
     expect(r.status).not.toBe(0);
-    expect(String(r.stderr)).toMatch(/has to come in on a pipe/);
+    expect(String(r.stderr)).toMatch(/the credential has to come in on a pipe/);
     expect(existsSync(mark)).toBe(false);
+  });
+
+  it("becomes Claude Code's API key for the Worker's proxy on an API run", () => {
+    const dir = mkdtempSync(join(tmpdir(), "run-"));
+    const bin = fakeClaude(
+      `printf '%s %s' "$ANTHROPIC_API_KEY" "$ANTHROPIC_BASE_URL" > ${join(dir, "saw")}\necho '{"subtype":"success","is_error":false,"num_turns":1}'`,
+    );
+    const run = `const { runAgent } = await import(${JSON.stringify(AGENT)});
+      const r = await runAgent({ prompt: "x", cwd: ${JSON.stringify(dir)}, reportDir: ${JSON.stringify(dir)},
+        budgetUsd: 1, transcript: ${JSON.stringify(join(dir, "t.json"))} });
+      console.log(r.ok);`;
+    // A shell's pipe, as in the workflow: node's own stdio pipes are sockets.
+    const r = spawnSync(
+      "sh",
+      ["-c", 'printf grant-1 | "$0" --input-type=module -e "$1"', process.execPath, run],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: `${bin}:${process.env.PATH}`,
+          HOTFIX_AUTH: "api",
+          ANTHROPIC_BASE_URL: "https://w.test/anthropic",
+        },
+      },
+    );
+    expect(r.stdout, r.stderr).toBe("true\n");
+    expect(readFileSync(join(dir, "saw"), "utf8")).toBe("grant-1 https://w.test/anthropic");
   });
 
   // Runs runAgent in its own node so tokenPipe reads a fifo, not vitest's stdin.

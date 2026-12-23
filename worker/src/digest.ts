@@ -1,5 +1,4 @@
 import type { Target } from "@nwplus/hotfix-targets";
-import { leadChannel } from "@nwplus/hotfix-targets/helpers";
 import { slackText } from "@nwplus/hotfix-targets/shared";
 import type { Deps } from "./app.ts";
 import type { Ticket } from "./store.ts";
@@ -41,21 +40,6 @@ export function digestText(target: Target, tickets: Ticket[], api: boolean) {
   return { text: parts.join("\n\n"), digested: opinions.map((t) => t.id) };
 }
 
-const DAY = 86_400_000;
-
-const daysSince = (iso: string, now: Date) => Math.floor((now.getTime() - Date.parse(iso)) / DAY);
-
-// A GitHub read that fails just skips that reminder.
-async function secretAge(d: Deps, now: Date, secret: string, env?: string) {
-  try {
-    const at = await d.github.secretUpdatedAt(secret, env);
-    return at ? daysSince(at, now) : null;
-  } catch (e) {
-    console.error("github read:", e instanceof Error ? e.message : "error");
-    return null;
-  }
-}
-
 // A post that fails shouldn't stop the other targets' digests.
 const post = (d: Deps, channel: string, text: string) =>
   d.slack.call("chat.postMessage", { channel, text }).then(
@@ -66,22 +50,7 @@ const post = (d: Deps, channel: string, text: string) =>
     },
   );
 
-async function planReminders(d: Deps, now: Date) {
-  for (const user of d.planOwners) {
-    const channel = leadChannel(d.targets, user);
-    if (!channel) continue;
-    const age = await secretAge(d, now, "CLAUDE_CODE_OAUTH_TOKEN", `claude-plan-${user}`);
-    if (age !== 351 && age !== 358 && age !== 364) continue;
-    await post(
-      d,
-      channel,
-      `<@${user}> your Claude plan token is nearly a year old and will stop working. Run \`/hotfix connect\` again to renew it.`,
-    );
-  }
-}
-
 export async function daily(d: Deps, now = new Date()) {
-  await planReminders(d, now);
   for (const t of d.targets) {
     if (t.phase === "frozen") continue;
     // The hotfix channel only; any later channels are just for intake.

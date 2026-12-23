@@ -10,7 +10,7 @@ const ALWAYS = [
   "objects.githubusercontent.com",
 ];
 
-// Every host the agent user may reach on a run on a lead's own plan, subdomains included. The area's
+// Every host the agent user may reach, subdomains included. The area's
 // own sites are "=host", that name alone: www's is the apex nwplus.io, and its subdomains include
 // prod's API.
 export function egressHosts(area: Area, workerUrl: string) {

@@ -11,7 +11,7 @@ import type { Target } from "@nwplus/hotfix-targets";
 import {
   hasPlanButton,
   numbered,
-  pingOwners,
+  pingOwner,
   type Ticket,
   ticketNumber,
 } from "@nwplus/hotfix-targets/shared";
@@ -166,13 +166,13 @@ export async function post(
   extra: Record<string, unknown> = {},
 ) {
   // A failed lookup only skips the ping, never the post.
-  const owners = hasPlanButton(blocks)
-    ? ((await api<{ owners?: string[] }>("/plans").catch(() => null))?.owners ?? [])
-    : [];
+  const owner = hasPlanButton(blocks)
+    ? ((await api<{ owner?: string | null }>("/plans").catch(() => null))?.owner ?? null)
+    : null;
   return slack<{ ts: string }>("chat.postMessage", {
     channel,
     thread_ts: thread ?? undefined,
-    ...pingOwners(text, blocks, owners),
+    ...pingOwner(text, blocks, owner),
     ...extra,
   });
 }

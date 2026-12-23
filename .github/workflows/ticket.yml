@@ -88,7 +88,6 @@ jobs:
       base: ${{ steps.prepare.outputs.base }}
       private: ${{ steps.prepare.outputs.private }}
       auth: ${{ steps.prepare.outputs.auth }}
-      plan_owner: ${{ steps.prepare.outputs.plan_owner }}
     env:
       TICKET_ID: ${{ github.event.client_payload.ticket_id || inputs.ticket_id }}
       FOLLOWUP_TS: ${{ github.event.client_payload.ts }}
@@ -133,81 +132,20 @@ jobs:
           HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
         run: node jobs/src/fix.ts read-token "$TICKET_ID"
 
-  # The agent's VM. It runs the agent and the target's build, and any step with sudo can read
-  # every secret the job references from the runner's memory, so this job references none.
-  # It trades its OIDC token for a one-ticket grant: inputs, files, Anthropic (through the
-  # Worker's metered proxy), the screenshot upload and the hand-off to publish all go through it.
+  # The agent's VM, for a run on the owner's Claude plan or on the club's API key. Every secret a job
+  # references is in its runner's memory from the start, next to the target's code here, so this one
+  # references none. It trades its OIDC token for a one-ticket grant, and the inputs, the files, what
+  # Claude Code signs in with (the grant itself, or the owner's token once this run has claimed their
+  # press), the screenshot upload and the hand-off to publish all come through the Worker with that.
+  # The agent and the target's build run as a separate user with no sudo, whose traffic is limited to
+  # the target file's allowlist.
   fix:
     needs: prepare
-    if: needs.prepare.outputs.go == 'true' && needs.prepare.outputs.auth != 'subscription' && needs.prepare.outputs.private != 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      TICKET_ID: ${{ github.event.client_payload.ticket_id || inputs.ticket_id }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .node-version
-      - run: pnpm install --frozen-lockfile --filter @nwplus/hotfix-jobs...
-      # Claude Code runs the agent's shell in its sandbox (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, so the
-      # grant stays out of it), which needs bubblewrap and socat. Without them no command runs.
-      - run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          pnpm --filter @nwplus/hotfix-jobs exec playwright install --with-deps chromium webkit
-          pnpm --filter @nwplus/hotfix-jobs exec playwright-mcp install-browser chromium webkit
-          sudo apt-get install -y --no-install-recommends bubblewrap socat > /dev/null
-      # First, before anything runs target code: this run's one grant goes to this ticket.
-      - name: Grant and inputs
-        run: node jobs/src/fix.ts fetch "$TICKET_ID" "$REPORT"
-      # Public target repos need no token to read. Private ones run on a plan, where fetch clones them.
-      - name: Check out the target
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ needs.prepare.outputs.repo }}
-          ref: ${{ needs.prepare.outputs.ref }}
-          path: target
-          fetch-depth: 50
-          persist-credentials: false
-      - name: Fetch the base for the diff
-        env:
-          BASE: ${{ needs.prepare.outputs.base }}
-        run: git -C target fetch --depth=50 origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
-      # Outside Claude Code's sandbox, where the home folder is read-only and pnpm can't install.
-      - name: The target's packages
-        run: node jobs/src/fix.ts install "$REPORT" "$GITHUB_WORKSPACE/target"
-      - name: Agent
-        env:
-          ANTHROPIC_BASE_URL: ${{ env.WORKER_URL }}/anthropic
-        run: |
-          npm install -g "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION" > /dev/null
-          node jobs/src/fix.ts agent "$REPORT" "$GITHUB_WORKSPACE/target"
-      - name: Gate
-        run: node jobs/src/fix.ts gate "$REPORT" "$GITHUB_WORKSPACE/target"
-      - name: Screenshots and the result, through the Worker
-        if: always()
-        run: node jobs/src/fix.ts send "$REPORT"
-
-  # A run on a lead's own Claude plan, started only by their own button press. prepare checked the
-  # press with the Worker and output whose it was; that output, and nothing from the dispatch, names
-  # the environment holding their token (limited to main). Claude Code and the target's build run
-  # as a separate user with no sudo, so they can't read it from the runner's memory, and that
-  # user's traffic is limited to the target file's allowlist.
-  fix-subscription:
-    needs: prepare
-    if: needs.prepare.outputs.go == 'true' && needs.prepare.outputs.auth == 'subscription' && needs.prepare.outputs.plan_owner != ''
+    if: needs.prepare.outputs.go == 'true'
     runs-on: ubuntu-latest
     # A stack target's run starts its own stack, re-records its e2e baselines and checks them with a
     # second run.
     timeout-minutes: 90
-    environment: claude-plan-${{ needs.prepare.outputs.plan_owner }}
-    # No per-plan limit: the Worker holds every target to 3 fix jobs at once, API and plan runs together.
     permissions:
       contents: read
       id-token: write
@@ -231,8 +169,8 @@ jobs:
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
         with:
           just-version: 1.59.0
-      # bubblewrap and socat: Claude Code's sandbox for the agent's shell, which keeps the plan token
-      # out of it (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB). Without them no command runs.
+      # bubblewrap and socat: Claude Code's sandbox for the agent's shell, which keeps its credential out
+      # of it (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB). Without them no command runs.
       - name: Tools the agent user can reach
         run: |
           sudo mkdir -p "$PLAYWRIGHT_BROWSERS_PATH" && sudo chown "$USER" "$PLAYWRIGHT_BROWSERS_PATH"
@@ -244,6 +182,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends bubblewrap socat dnsmasq-base ipset acl > /dev/null
           npm install -g "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION" "pnpm@11.28.11" > /dev/null
           chmod o+x "$HOME" "$HOME/work" "$GITHUB_WORKSPACE/.."
+      # First, before anything runs target code: this run's one grant goes to this ticket.
       - name: Grant and inputs
         run: node jobs/src/fix.ts fetch "$TICKET_ID" "$REPORT" "$GITHUB_WORKSPACE/target"
       - name: Check out the target
@@ -279,7 +218,7 @@ jobs:
       - name: Postgres for the stack
         run: node jobs/src/fix.ts db "$REPORT"
       # Outside Claude Code's sandbox, where the agent's home is read-only and pnpm can't install.
-      # Same user and egress list as the agent, and no token in this step.
+      # Same user and egress list as the agent.
       - name: The target's packages, as the agent user
         run: |
           sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI \
@@ -290,15 +229,16 @@ jobs:
           sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI,PLAYWRIGHT_BROWSERS_PATH \
             RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts stack "$REPORT" "$GITHUB_WORKSPACE/target"
       # A step's env can't change RUNNER_TEMP (GitHub keeps its own), and the agent user can't use the
-      # runner's, so sudo sets the agent's own temp folder for the command.
+      # runner's, so sudo sets the agent's own temp folder for the command. The credential goes in on a
+      # pipe, which gives it up once: a plan's token goes on to Claude Code unread as fd 3, so it's in
+      # no env the agent user can read.
       - name: Agent, as the agent user
         env:
-          HOTFIX_AUTH: subscription
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-        # The token goes in on stdin, which fix.ts hands to Claude Code unread as fd 3, so it's in
-        # no env the agent user can read.
+          HOTFIX_AUTH: ${{ needs.prepare.outputs.auth }}
+          ANTHROPIC_BASE_URL: ${{ env.WORKER_URL }}/anthropic
         run: |
-          printf '%s' "$CLAUDE_CODE_OAUTH_TOKEN" | sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI,PLAYWRIGHT_BROWSERS_PATH,HOTFIX_AUTH \
+          credential="$RUNNER_TEMP/hotfix-credential"
+          { cat "$credential"; rm "$credential"; } | sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI,PLAYWRIGHT_BROWSERS_PATH,HOTFIX_AUTH,ANTHROPIC_BASE_URL \
             RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts agent "$REPORT" "$GITHUB_WORKSPACE/target"
       # The gate runs the target's lint and tests, and git on a tree the agent wrote, so it runs as that user too.
       - name: Gate, as the agent user
@@ -320,7 +260,7 @@ jobs:
           sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI \
             RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts baselines "$REPORT" "$GITHUB_WORKSPACE/target"
       # checkout's post step runs git in target/ as the runner, so a core.fsmonitor the tests wrote
-      # into its .git/config would run next to the token. Moved out in one rename, nothing left
+      # into its .git/config would run next to the grant. Moved out in one rename, nothing left
       # running can race it, and the agent user can't write a new target/ into the workspace.
       - name: Stop the agent user and move the target out
         if: always()
@@ -334,7 +274,7 @@ jobs:
   # A fresh VM: reads the result from the Worker, applies the patch, gates it again and pushes.
   # It never runs the patched code.
   publish:
-    needs: [prepare, fix, fix-subscription]
+    needs: [prepare, fix]
     # prepare's read-token steps run after it sets go, so go alone isn't enough.
     if: always() && needs.prepare.result == 'success' && needs.prepare.outputs.go == 'true'
     runs-on: ubuntu-latest
@@ -394,7 +334,7 @@ jobs:
   # Anything above that crashed: mark the ticket failed so the Worker posts a Retry button.
   # Holds only the API secret and runs no code from the jobs that failed.
   failed:
-    needs: [prepare, fix, fix-subscription, publish]
+    needs: [prepare, fix, publish]
     if: failure() && (github.event.client_payload.ticket_id || inputs.ticket_id)
     runs-on: ubuntu-latest
     timeout-minutes: 5

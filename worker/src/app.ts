@@ -1,17 +1,11 @@
 import type { Target } from "@nwplus/hotfix-targets";
-import {
-  activeLead,
-  fixesOff,
-  isLead,
-  leadChannel,
-  targetForChannel,
-} from "@nwplus/hotfix-targets/helpers";
+import { fixesOff, isLead, targetForChannel } from "@nwplus/hotfix-targets/helpers";
 import {
   canMove,
   isState,
   numbered,
   OPEN_STATES,
-  pingOwners,
+  pingOwner,
   slackText,
   ticketBlocks,
   ticketNumber,
@@ -20,13 +14,7 @@ import { Hono } from "hono";
 import { type Blobs, baselineKey } from "./blobs.ts";
 import { canaryRoutes } from "./canary.ts";
 import { daily } from "./digest.ts";
-import {
-  type Dispatch,
-  type EnvironmentState,
-  GithubError,
-  type GithubReads,
-  INSTALLATION_TOKEN,
-} from "./github.ts";
+import { type Dispatch, INSTALLATION_TOKEN } from "./github.ts";
 import { grantRoutes, type OidcConfig, type ProxyConfig } from "./grants.ts";
 import { isMember, type Slack, safeEqual, verifyGithub, verifySlack } from "./slack.ts";
 import {
@@ -73,29 +61,25 @@ async function refreshLeadGroups(d: Deps, now: Date) {
   }
 }
 
-// The connected plans of people who still lead a target that isn't frozen.
-export async function loadPlanOwners(store: Store, targets: Target[]) {
-  const rows = await store.planOwnerRows();
-  return rows.map((r) => r.user).filter((u) => activeLead(targets, u));
-}
-
 export type Deps = {
   store: Store;
   slack: Slack;
   dispatch: Dispatch;
-  github: GithubReads;
   targets: Target[];
   secrets: {
     slackSigning: string;
     api: string;
     githubWebhook: string;
     slackToken: string;
+    // The club's API key, which any lead's press can run on. Empty turns the API buttons off.
     anthropic: string;
+    // The bot owner's own Claude token (setup step 8), handed only to a run they pressed for.
+    plan: string;
   };
   oidc: OidcConfig;
   proxy: ProxyConfig;
-  // Slack ids of the leads who've connected their own Claude plan. Empty turns the plan buttons off.
-  planOwners: string[];
+  // Whose plan that is, by Slack id. Null turns the plan buttons off.
+  planOwner: string | null;
   blobs: Blobs;
   defer: (p: Promise<unknown>) => void;
   fetcher?: typeof fetch;
@@ -138,9 +122,6 @@ const filesJson = (files: SlackFile[] = []) =>
   );
 
 const targetOf = (d: Deps, t: Pick<Ticket, "target">) => d.targets.find((x) => x.id === t.target);
-
-// A private repo never runs on the club's key, even when the Worker holds one.
-const apiOn = (d: Deps, t: Target | undefined) => !!d.secrets.anthropic && !t?.private;
 
 // The channel's own target, or the only live one when a QA thread sits in a general channel.
 function pickTarget(d: Deps, channel: string) {
@@ -198,7 +179,7 @@ async function note(d: Deps, t: Ticket, text: string, blocks?: unknown[]) {
   await d.slack.call("chat.postMessage", {
     channel: t.channel,
     thread_ts: t.thread_ts,
-    ...pingOwners(line.text, line.blocks, d.planOwners),
+    ...pingOwner(line.text, line.blocks, d.planOwner),
   });
 }
 
@@ -209,8 +190,8 @@ const button = (text: string, action_id: string, value: string) => ({
   value,
 });
 
-// A button any connected lead can press to run this on their own Claude plan. Pressing it is the
-// only way a subscription run starts.
+// The button the bot's owner presses to run this on their own Claude plan. Pressing it is the only way
+// a subscription run starts.
 export function planBlocks(text: string, value: string, kind: "fix" | "followup") {
   const label =
     kind === "fix" ? "Fix with my Claude plan" : "Run the follow-up with my Claude plan";
@@ -253,23 +234,20 @@ export async function drainQueue(d: Deps, target: Target) {
       x.auth !== "subscription" &&
       !fixesOff(target, x.area),
   )) {
-    // The API path can't run: with a plan owner set, the ticket waits with their button instead.
-    // That takes no run slot, so it happens before the limits below.
-    const noApi = !apiOn(d, target) || (over && !t.force);
-    if (noApi && d.planOwners.length) {
-      const text = apiOn(d, target)
+    // The API path can't run: with a plan set up, the ticket waits with its button instead. That
+    // takes no run slot, so it happens before the limits below.
+    const key = !!d.secrets.anthropic;
+    if ((!key || (over && !t.force)) && d.planOwner) {
+      const text = key
         ? "Today's budget is used up, so this waits for a person."
-        : "Fixes only run on a lead's Claude plan right now, so this waits for Fix with my Claude plan.";
+        : "The bot has no API key, so this waits for Fix with my Claude plan.";
       await d.store.updateTicket(t.id, { state: "routed" });
       await note(d, t, text, planBlocks(text, t.id, "fix"));
       continue;
     }
-    // Nothing could run it (a private target's prepare would only refuse), so it waits for a person.
-    if (!apiOn(d, target)) {
-      const text =
-        "Fixes only run on a lead's Claude plan right now, and no lead has one connected, so this waits for a person.";
+    if (!key) {
       await d.store.updateTicket(t.id, { state: "routed" });
-      await note(d, t, text);
+      await note(d, t, "The bot has no API key and no plan set up, so this waits for a person.");
       continue;
     }
     if (active >= MAX_RUNNING || branches >= MAX_BRANCHES) break;
@@ -287,7 +265,7 @@ async function tryFollowup(d: Deps, t: Ticket) {
   const pending = await d.store.getSetting(`followup_pending:${t.id}`);
   const target = targetOf(d, t);
   if (!pending || !target || t.state !== "pr_open" || fixesOff(target, t.area)) return null;
-  // A fix made on a Claude plan only follows up on a connected lead's own press.
+  // A fix made on the owner's plan only follows up on their own press.
   if (t.auth === "subscription") return "plan";
   const { paused, over } = await budgetState(d, target);
   if (paused) return "paused";
@@ -302,14 +280,14 @@ async function tryFollowup(d: Deps, t: Ticket) {
   return "started";
 }
 
-// The waiting reply on a plan-made fix gets the button a connected lead presses to run it. Once
-// until someone presses it: later replies ride along, since the follow-up reads the whole thread.
+// The waiting reply on a plan-made fix gets the button the plan's owner presses to run it. Once until
+// they press it: later replies ride along, since the follow-up reads the whole thread.
 async function askForPlan(d: Deps, t: Ticket) {
   const ts = await d.store.getSetting(`followup_pending:${t.id}`);
-  if (!ts || !d.planOwners.length) return;
+  if (!ts || !d.planOwner) return;
   if (await d.store.getSetting(`plan_asked:${t.id}`)) return;
   const text =
-    "This fix ran on a Claude plan, so its follow-ups only start when someone with a connected plan presses this.";
+    "This fix ran on a Claude plan, so its follow-ups only start when its owner presses this.";
   await note(d, t, text, planBlocks(text, `${t.id}|${ts}`, "followup"));
   await d.store.setSetting(`plan_asked:${t.id}`, ts);
 }
@@ -339,7 +317,7 @@ async function settlePost(d: Deps, t: Ticket, outcome: string) {
     channel: t.channel,
     ts: t.post_ts,
     text: slackText(t.summary),
-    blocks: ticketBlocks(t, [outcome], link, false, true, true, n),
+    blocks: ticketBlocks(t, { extra: [outcome], link, n }),
     unfurl_links: true,
   });
 }
@@ -359,12 +337,12 @@ export async function afterChange(d: Deps, before: Ticket, after: Ticket, outcom
   if (after.state === "failed") {
     const why = slackText(after.error ?? "the job failed");
     const off = !target || fixesOff(target, after.area);
-    const plan = d.planOwners.length && !off ? planBlocks("", after.id, "fix")[1] : null;
+    const plan = d.planOwner && !off ? planBlocks("", after.id, "fix")[1] : null;
     await note(d, after, `This one stopped: ${why}.`, [
       { type: "section", text: { type: "mrkdwn", text: `This one stopped: ${why}.` } },
       ...(plan ? [plan] : []),
       // Retry runs on the API, so it needs the Worker's key.
-      ...(off || !apiOn(d, target)
+      ...(off || !d.secrets.anthropic
         ? []
         : [
             {
@@ -617,8 +595,8 @@ async function onShortcut(d: Deps, p: Interaction, reply: (text: string) => Prom
   }
 }
 
-// The owner's own press, and nothing else, starts a run on their Claude plan. The press is recorded
-// so prepare can check it, and each one allows exactly one run.
+// The owner's own press, and nothing else, starts a run on their Claude plan. The press is recorded,
+// the run has to claim it to get the token, and each one allows exactly one run.
 async function onPlanButton(
   d: Deps,
   p: Interaction,
@@ -631,16 +609,15 @@ async function onPlanButton(
   if (!t || !target) return reply("That ticket is gone.");
   if (!OPEN_STATES.includes(t.state)) return reply(alreadyDone(t));
   if (fixesOff(target, t.area)) return reply(FIXES_OFF);
-  // Unlike Fix it anyway: on a target with no key, like a private one, plan runs are all there is.
+  // Unlike Fix it anyway: with no key, plan runs are all there is.
   if ((await d.store.getSetting(`paused:${target.id}`)) === "1")
     return reply("The bot is paused, so nothing starts until `/hotfix resume`.");
-  if (!d.planOwners.length) {
-    return reply("Nobody has connected a Claude plan yet. A lead can run `/hotfix connect`.");
-  }
-  // Only ever the presser's own plan: no pooling, and no fallback to anyone else's.
-  if (!d.planOwners.includes(p.user.id)) {
-    return reply("Connect your Claude plan first: run `/hotfix connect`.");
-  }
+  if (!d.planOwner) return reply("The bot has no Claude plan set up (setup step 8).");
+  // Anthropic's terms only let a plan do its owner's own work, so nobody else can spend it.
+  if (p.user.id !== d.planOwner)
+    return reply(
+      `This runs on <@${d.planOwner}>'s own Claude plan, so only they can press it. Open in Claude Code on the ticket's post runs it on yours.`,
+    );
   // Plan runs share the target's limit of 3 fix jobs at once with API runs.
   const open = await d.store.listTickets({ target: target.id, open: true });
   if (activeJobs(open) >= MAX_RUNNING) {
@@ -711,119 +688,11 @@ async function onPlanButton(
   return note(d, t, `<@${p.user.id}> started a fix on their Claude plan.`);
 }
 
-const TRY_AGAIN = "GitHub didn't answer, so I can't check. Try again in a minute.";
-const SEE_LINE =
-  "If you're sure you did it, the bot's GitHub token may not be able to see it. Ask a repo admin to check it.";
-const unreadable = (e: unknown) =>
-  e instanceof GithubError && (e.status === 401 || e.status === 403);
-// Logs the failure (message only), and tells a missing permission from an outage.
-function githubFailed(e: unknown, what: string, permission: string) {
-  console.error("github:", e instanceof Error ? e.message : "error");
-  if (!unreadable(e)) return TRY_AGAIN;
-  return `The bot's GitHub token can't read ${what}. A repo admin needs to give it ${permission} read permission.`;
-}
-const planEnv = (user: string) => `claude-plan-${user}`;
-const deleteLine = (d: Deps, user: string) =>
-  `gh secret delete CLAUDE_CODE_OAUTH_TOKEN --env ${planEnv(user)} --repo ${d.oidc.repo}`;
-
-type Reply = { text: string; blocks?: unknown[] };
-
-const section = (text: string) => ({ type: "section", text: { type: "mrkdwn", text } });
-
-async function connect(d: Deps, user: string): Promise<string | Reply> {
-  if (!activeLead(d.targets, user)) return "Only leads can connect a plan.";
-  const repo = d.oidc.repo;
-  const env = planEnv(user);
-  let state: EnvironmentState;
-  try {
-    state = await d.github.environment(env);
-  } catch (e) {
-    return githubFailed(e, "environments", "Actions");
-  }
-  const steps: object[] = [
-    section("*Step 1.* Make a token on your Claude plan, then copy it:\n```claude setup-token```"),
-  ];
-  if (state !== "main-only") {
-    steps.push(
-      section(
-        `*Step 2* (a repo admin runs this). Makes your environment, limited to \`main\`:\n\`\`\`gh api -X PUT repos/${repo}/environments/${env} -F "deployment_branch_policy[protected_branches]=false" -F "deployment_branch_policy[custom_branch_policies]=true"\ngh api -X POST repos/${repo}/environments/${env}/deployment-branch-policies -f name=main -f type=branch\`\`\``,
-      ),
-    );
-  }
-  steps.push(
-    section(
-      `*Step 3.* Store it. \`gh\` asks for the token, so it never goes in Slack:\n\`\`\`gh secret set CLAUDE_CODE_OAUTH_TOKEN --env ${env} --repo ${repo}\`\`\`\nStoring an environment secret needs admin on the repo. Without admin, run the same command with \`--no-store\` and send the value it prints to an admin, or use the environment's settings page on GitHub.`,
-    ),
-    { type: "actions", elements: [button("Check", "plan_check", user)] },
-  );
-  return { text: "Connect your Claude plan. Run these, then press Check.", blocks: steps };
-}
-
-function disconnect(
-  d: Deps,
-  user: string,
-  rows: { user: string; connected_at: string }[],
-): Reply | string {
-  const mine = activeLead(d.targets, user) ? rows : rows.filter((r) => r.user === user);
-  if (!mine.length) return "No plans are connected.";
-  const blocks = mine.flatMap((r) => [
-    {
-      ...section(`<@${r.user}> connected ${r.connected_at.slice(0, 10)}`),
-      accessory: button("Disconnect", "plan_disconnect", r.user),
-    },
-  ]);
-  return { text: "Connected plans.", blocks };
-}
-
-async function onPlanCheck(d: Deps, user: string, reply: (text: string) => Promise<unknown>) {
-  if (!activeLead(d.targets, user)) return reply("Only leads can connect a plan.");
-  const env = planEnv(user);
-  let state: EnvironmentState;
-  let updated: string | null = null;
-  try {
-    state = await d.github.environment(env);
-  } catch (e) {
-    return reply(githubFailed(e, "environments", "Actions"));
-  }
-  try {
-    if (state === "main-only")
-      updated = await d.github.secretUpdatedAt("CLAUDE_CODE_OAUTH_TOKEN", env);
-  } catch (e) {
-    return reply(githubFailed(e, "environment secrets", "Environments"));
-  }
-  if (state === "missing") return reply(`Step 2 isn't done: ${env} doesn't exist. ${SEE_LINE}`);
-  if (state === "open") return reply(`Step 2 isn't done: ${env} isn't limited to \`main\`.`);
-  if (!updated) return reply(`Step 3 isn't done: no token in ${env}. ${SEE_LINE}`);
-  const isNew = await d.store.addPlanOwner(user, updated);
-  await reply("Connected. Your plan can now run fixes when you press its button.");
-  const channel = isNew && leadChannel(d.targets, user);
-  if (channel)
-    await d.slack
-      .call("chat.postMessage", { channel, text: `<@${user}> connected their Claude plan.` })
-      .catch((e: unknown) => console.error("plan post:", e instanceof Error ? e.message : "error"));
-}
-
-async function onPlanDisconnect(
-  d: Deps,
-  user: string,
-  owner: string,
-  reply: (text: string) => Promise<unknown>,
-) {
-  if (owner !== user && !activeLead(d.targets, user))
-    return reply("Only leads can disconnect someone else's plan.");
-  if (!(await d.store.removePlanOwner(owner))) return reply(`<@${owner}>'s plan wasn't connected.`);
-  return reply(
-    `Disconnected <@${owner}>. To delete the token too, run:\n\`\`\`${deleteLine(d, owner)}\`\`\`\nAnd revoke the token in your Claude settings.`,
-  );
-}
-
 async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promise<unknown>) {
-  if (!(await allowed(d, p))) return reply(NOT_MEMBER);
   const action = p.actions?.[0];
-  if (!action) return;
-  if (action.action_id === "plan_check") return onPlanCheck(d, p.user.id, reply);
-  if (action.action_id === "plan_disconnect")
-    return onPlanDisconnect(d, p.user.id, action.value, reply);
+  // Slack reports a press on a link button too. The link did the work.
+  if (!action || action.action_id === "open_claude") return;
+  if (!(await allowed(d, p))) return reply(NOT_MEMBER);
   if (["fix_subscription", "followup_subscription", "redo_subscription"].includes(action.action_id))
     return onPlanButton(d, p, action, reply);
   const [id = "", ts = ""] = action.value.split(":");
@@ -852,7 +721,7 @@ async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promis
     if (!canMove(t.state, "queued"))
       return reply(`This ticket is ${t.state}, so there's nothing to start.`);
     // With no key the queue sends it back to the plan button, with its own note.
-    if (apiOn(d, target)) await note(d, t, `<@${user}> started a fix. A job is on its way.`);
+    if (d.secrets.anthropic) await note(d, t, `<@${user}> started a fix. A job is on its way.`);
     // A lead's Fix it anyway or Retry always runs on the API, even for a ticket the owner ran before.
     await d.store.setAuth(t.id, "api");
     await move(d, t, { state: "queued", force: action.action_id === "fix_anyway" ? 1 : t.force });
@@ -900,19 +769,12 @@ async function resume(d: Deps, target: Target) {
   for (const t of open) if (t.state === "pr_open") await tryFollowup(d, t);
 }
 
-async function command(
-  d: Deps,
-  text: string,
-  user: string,
-  channel: string,
-): Promise<string | Reply> {
+async function command(d: Deps, text: string, user: string, channel: string) {
   if (!(await isMember(d.slack, user))) return NOT_MEMBER;
   const own = pickTarget(d, channel);
   const targets = own ? [own] : d.targets;
   const words = text.trim().toLowerCase().split(/\s+/);
   if (words[0] === "status") return status(d, targets);
-  if (words[0] === "connect") return connect(d, user);
-  if (words[0] === "disconnect") return disconnect(d, user, await d.store.planOwnerRows());
   if (words[0] === "pause" || words[0] === "resume") {
     if (!own) return "Run this in a target's hotfix channel.";
     if (!isLead(own, user)) return "Only leads can pause the bot.";
@@ -922,7 +784,7 @@ async function command(
     d.defer(resume(d, own));
     return `Resumed ${own.name}. Anything parked while paused goes back in the queue.`;
   }
-  return "Try `/hotfix status`, `/hotfix pause`, `/hotfix resume`, `/hotfix connect` or `/hotfix disconnect`.";
+  return "Try `/hotfix status`, `/hotfix pause` or `/hotfix resume`.";
 }
 
 type Repo = { full_name?: string };
@@ -966,7 +828,7 @@ async function githubHook(d: Deps, event: string, p: Record<string, unknown>) {
 
 // Every 5 minutes: fail jobs past their time limit, resend lost dispatches, drain the queue and
 // waiting follow-ups, and start the watcher while a fix is out. Once a day at 17:00 UTC (9am in
-// Vancouver): the digest and the token reminder.
+// Vancouver): the digest.
 export async function tick(d: Deps, now = new Date()) {
   const ago = (ms: number) => new Date(now.getTime() - ms).toISOString();
   // A Slack error (no usergroups:read until the app is reinstalled) keeps the last saved copy, and
@@ -974,8 +836,9 @@ export async function tick(d: Deps, now = new Date()) {
   await refreshLeadGroups(d, now).catch((e: unknown) =>
     console.error("lead groups:", e instanceof Error ? e.message : "error"),
   );
-  // Past the jobs' own limits (prepare, a 90-minute plan run and publish). A follow-up or redo goes back to its open PR like every other crash
-  // path, and a fix gets Retry (no inputs: its prepare never finished, so it's a first fix).
+  // Past the jobs' own limits (prepare, the 90-minute fix job and publish). A follow-up or redo goes
+  // back to its open PR like every other crash path, and a fix gets Retry (no inputs: its prepare
+  // never finished, so it's a first fix).
   for (const t of await d.store.staleRunning(ago(130 * 60_000))) {
     const { mode } = JSON.parse(t.inputs ?? "{}") as { mode?: string };
     const state = mode === "followup" || mode === "redo" ? "pr_open" : "failed";
@@ -1108,13 +971,13 @@ export function createApp(d: Deps) {
     const body = await slackBody(c);
     if (body === null) return c.text("bad signature", 401);
     const f = new URLSearchParams(body);
-    const r = await command(
+    const text = await command(
       d,
       f.get("text") ?? "",
       f.get("user_id") ?? "",
       f.get("channel_id") ?? "",
     );
-    return c.json({ response_type: "ephemeral", ...(typeof r === "string" ? { text: r } : r) });
+    return c.json({ response_type: "ephemeral", text });
   });
 
   app.post("/github/webhooks", async (c) => {
@@ -1237,8 +1100,7 @@ export function createApp(d: Deps) {
     return c.body(null, 204);
   });
 
-  // prepare asks here before a subscription run: is there an unused press for this, by a lead who's
-  // still connected? The answer is the presser, the one plan the run may use.
+  // prepare asks here before a run on the owner's plan: is there an unused press of theirs for it?
   api.post("/tickets/:id/claim-press", async (c) => {
     const t = await d.store.getTicket(c.req.param("id"));
     const { run_id, kind } = await c.req.json<{ run_id?: string; kind?: string }>();
@@ -1247,15 +1109,15 @@ export function createApp(d: Deps) {
     }
     const since = new Date(Date.now() - 3_600_000).toISOString();
     const owner = await d.store.claimPress(t.id, kind, run_id, since);
-    if (!owner || !d.planOwners.includes(owner)) return c.text("no press by a connected plan", 409);
+    if (!owner || owner !== d.planOwner) return c.text("no press by the plan's owner", 409);
     await d.store.setPlanOwner(t.id, owner);
     return c.json({ owner });
   });
 
-  // For the jobs that post tickets: whether the plan buttons are on and whose they are (they get
-  // pinged), and whether the Worker holds the agent's key (api), which Fix it anyway and Retry run on.
+  // For the jobs that post tickets: whether the plan buttons are on and whose plan it is (they get
+  // pinged), and whether the Worker holds an API key, which Fix it anyway and Retry run on.
   api.get("/plans", (c) =>
-    c.json({ on: d.planOwners.length > 0, api: !!d.secrets.anthropic, owners: d.planOwners }),
+    c.json({ on: !!d.planOwner, api: !!d.secrets.anthropic, owner: d.planOwner }),
   );
 
   api.get("/state/:target", async (c) => {

@@ -15,6 +15,9 @@ OIDC_AUDIENCE = "hotfix-bot"
 # What the fix agent may call through /anthropic: its own model and the small one Claude Code uses.
 PROXY_MODELS = "claude-opus-5-5,claude-haiku-5-5"
 PROXY_MAX_TOKENS = "32000"
+# Whose Claude plan CLAUDE_PLAN_TOKEN is, by Slack member id (docs/setup.md step 8). Only their own
+# press starts a run on it.
+PLAN_OWNER = "U08QV6CJBGB"
 
 # Keeps what the Worker logs, like a button press or a note that failed after Slack got its 200.
 [observability]
@@ -33,10 +36,11 @@ id = "a7579e8d9ca14f9ea6ddefd19b6911dd"
 
 # One trigger: every 5 minutes it fails stuck jobs, resends lost dispatches, drains the queue and
 # starts the watcher while a fix is out, and once a day at 17:00 UTC (9am in Vancouver) it posts the
-# digest and the plan token reminders.
+# digest.
 [triggers]
 crons = ["*/5 * * * *"]
 
 # Secrets (wrangler secret put): SLACK_SIGNING_SECRET, SLACK_BOT_TOKEN, HOTFIX_API_SECRET,
-# GITHUB_WEBHOOK_SECRET, ANTHROPIC_API_KEY (the agent's calls go through /anthropic), and
-# GITHUB_APP_ID + GITHUB_APP_PRIVATE_KEY (or GITHUB_DISPATCH_TOKEN).
+# GITHUB_WEBHOOK_SECRET, GITHUB_APP_ID + GITHUB_APP_PRIVATE_KEY (or GITHUB_DISPATCH_TOKEN), and what
+# fixes run on: CLAUDE_PLAN_TOKEN (PLAN_OWNER's own plan), ANTHROPIC_API_KEY (the club's, for any
+# lead's press, metered through /anthropic), or both.

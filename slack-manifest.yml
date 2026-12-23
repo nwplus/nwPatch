@@ -22,8 +22,8 @@ features:
   slash_commands:
     - command: /hotfix
       url: https://WORKER_HOST/slack/commands
-      description: Tickets, spend, pause and resume, connect a Claude plan
-      usage_hint: status | pause | resume | connect | disconnect
+      description: Tickets, spend, pause and resume
+      usage_hint: status | pause | resume
       should_escape: false
 oauth_config:
   scopes:

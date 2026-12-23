@@ -1,8 +1,9 @@
 import type { Target } from "@nwplus/hotfix-targets";
+import { activeLead } from "@nwplus/hotfix-targets/helpers";
 import targets from "../gen/targets.gen.json";
-import { createApp, type Deps, loadPlanOwners, tick, withGroupLeads } from "./app.ts";
+import { createApp, type Deps, tick, withGroupLeads } from "./app.ts";
 import { kvBlobs } from "./blobs.ts";
-import { dispatcher, githubReads } from "./github.ts";
+import { dispatcher } from "./github.ts";
 import { slackClient } from "./slack.ts";
 import { D1Store } from "./store.ts";
 
@@ -18,7 +19,10 @@ type Env = {
   GITHUB_DISPATCH_TOKEN?: string;
   GITHUB_APP_ID?: string;
   GITHUB_APP_PRIVATE_KEY?: string;
-  ANTHROPIC_API_KEY: string;
+  ANTHROPIC_API_KEY?: string;
+  // The bot owner's own Claude plan (docs/setup.md step 8): their Slack id, and their token.
+  PLAN_OWNER: string;
+  CLAUDE_PLAN_TOKEN?: string;
   BOT_REF: string;
   OIDC_AUDIENCE: string;
   // Local runs only (.dev.vars), to stand in for GitHub's issuer. Never set in production.
@@ -34,7 +38,6 @@ async function deps(env: Env, ctx: ExecutionContext): Promise<Deps> {
     store,
     slack: slackClient(env.SLACK_BOT_TOKEN),
     dispatch: dispatcher(env, store),
-    github: githubReads(env, store),
     blobs: kvBlobs(env.BASELINES),
     targets: all,
     secrets: {
@@ -42,7 +45,8 @@ async function deps(env: Env, ctx: ExecutionContext): Promise<Deps> {
       api: env.HOTFIX_API_SECRET,
       githubWebhook: env.GITHUB_WEBHOOK_SECRET,
       slackToken: env.SLACK_BOT_TOKEN,
-      anthropic: env.ANTHROPIC_API_KEY,
+      anthropic: env.ANTHROPIC_API_KEY ?? "",
+      plan: env.CLAUDE_PLAN_TOKEN ?? "",
     },
     oidc: {
       audience: env.OIDC_AUDIENCE,
@@ -51,7 +55,8 @@ async function deps(env: Env, ctx: ExecutionContext): Promise<Deps> {
       workflow: "ticket.yml",
       jwksUrl: env.OIDC_JWKS_URL,
     },
-    planOwners: await loadPlanOwners(store, all),
+    // Off without a token, or once its owner leads nothing here anymore.
+    planOwner: env.CLAUDE_PLAN_TOKEN && activeLead(all, env.PLAN_OWNER) ? env.PLAN_OWNER : null,
     proxy: { models: env.PROXY_MODELS.split(","), maxTokens: Number(env.PROXY_MAX_TOKENS) },
     defer: (p) =>
       ctx.waitUntil(

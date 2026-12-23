@@ -9,14 +9,7 @@ const DIR = join(import.meta.dirname, "../../.github/workflows");
 
 // A job that runs the agent or the target's code may reference no secrets: every secret a job
 // references is loaded into its runner when the job starts, and a step with sudo can read it
-// from memory. The one exception is the owner's plan token, in the subscription job only, from
-// its environment, where the agent runs as a user without sudo.
-const PLAN_TOKEN = "CLAUDE_CODE_OAUTH_TOKEN";
-const PLAN_JOB = "fix-subscription";
-// The environment comes only from prepare's verified output: the presser, as the Worker confirmed.
-const PLAN_ENV = ["claude-plan-", "$", "{{ needs.prepare.outputs.plan_owner }}"].join("");
-const allowedIn = (job: string, def: Record<string, unknown>) =>
-  job === PLAN_JOB && def.environment === PLAN_ENV ? [PLAN_TOKEN] : [];
+// from memory. What it needs, the plan token included, it gets from the Worker with its grant.
 
 // The agent step, the gate (it runs the target's lint and tests), or Claude Code itself.
 const RUNS_UNTRUSTED = [
@@ -44,7 +37,9 @@ function untrustedJobsWithSecrets(wf: Workflow) {
     untrusted.push(name);
     // Workflow-level env reaches every job, so it counts here too.
     const found = [secretsIn(job), secretsIn(wf.env)];
-    const names = found.flatMap((f) => f.names).filter((n) => !allowedIn(name, job).includes(n));
+    const names = found.flatMap((f) => f.names);
+    // An environment's secrets are a repo admin's to add, so these jobs don't run in one either.
+    if (job.environment) names.push("(an environment)");
     if (names.length || found.some((f) => f.wholesale))
       bad.push({ job: name, secrets: names.length ? names : ["(all secrets)"] });
   }
@@ -73,42 +68,22 @@ describe("workflow secrets", () => {
     ).toEqual([]);
   });
 
-  it("keeps the plan token in the subscription job, through its environment, and nowhere else", () => {
-    const holders = workflows.flatMap(({ file, wf }) =>
-      Object.entries(wf.jobs)
-        .filter(([, job]) => secretsIn(job).names.includes(PLAN_TOKEN))
-        .map(([name, job]) => `${file}:${name}:${String(job.environment)}`),
-    );
-    expect(holders).toEqual([`ticket.yml:${PLAN_JOB}:${PLAN_ENV}`]);
+  // GitHub shows a stored token to every nwPatch admin who changes a workflow, so the owner's plan
+  // token isn't stored here at all: the Worker hands it to the run that claimed their press.
+  it("keeps the plan token out of GitHub, with one job for plan and API runs alike", () => {
+    for (const { file } of workflows)
+      expect(readFileSync(join(DIR, file), "utf8"), file).not.toMatch(
+        /CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_PLAN_TOKEN|claude-plan-/,
+      );
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
-    expect(untrustedJobsWithSecrets(ticket).untrusted).toEqual(["fix", PLAN_JOB]);
+    expect(untrustedJobsWithSecrets(ticket).untrusted).toEqual(["fix"]);
+    expect(ticket.jobs.fix?.if).toBe("needs.prepare.outputs.go == 'true'");
     // No per-plan concurrency group: the Worker's limit of 3 covers API and plan runs together.
-    expect(ticket.jobs[PLAN_JOB]?.concurrency).toBeUndefined();
-    // Nothing a caller controls (the dispatch payload, inputs) reaches the environment.
-    const plan = JSON.stringify([ticket.jobs[PLAN_JOB]?.environment, ticket.jobs[PLAN_JOB]?.if]);
-    expect(plan).not.toMatch(/client_payload|inputs\./);
-    const fromPayload = structuredClone(ticket);
-    (fromPayload.jobs[PLAN_JOB] as Record<string, unknown>).environment = [
-      "claude-plan-",
-      "$",
-      "{{ github.event.client_payload.owner }}",
-    ].join("");
-    expect(untrustedJobsWithSecrets(fromPayload).bad).toEqual([
-      { job: PLAN_JOB, secrets: [PLAN_TOKEN] },
-    ]);
-    // Without the environment, or in the API job, the same token counts as a leak.
-    const noEnv = structuredClone(ticket);
-    delete (noEnv.jobs[PLAN_JOB] as Record<string, unknown>).environment;
-    expect(untrustedJobsWithSecrets(noEnv).bad).toEqual([{ job: PLAN_JOB, secrets: [PLAN_TOKEN] }]);
-    const inFix = structuredClone(ticket);
-    (inFix.jobs.fix as Record<string, unknown>).env = { T: expr(`secrets.${PLAN_TOKEN}`) };
-    expect(untrustedJobsWithSecrets(inFix).bad).toEqual([{ job: "fix", secrets: [PLAN_TOKEN] }]);
-    const another = structuredClone(ticket);
-    (another.jobs[PLAN_JOB] as Record<string, unknown>).env = {
-      S: expr("secrets.SLACK_BOT_TOKEN"),
-    };
-    expect(untrustedJobsWithSecrets(another).bad).toEqual([
-      { job: PLAN_JOB, secrets: ["SLACK_BOT_TOKEN"] },
+    expect(ticket.jobs.fix?.concurrency).toBeUndefined();
+    const inEnv = structuredClone(ticket);
+    (inEnv.jobs.fix as Record<string, unknown>).environment = "claude-plan-U1";
+    expect(untrustedJobsWithSecrets(inEnv).bad).toEqual([
+      { job: "fix", secrets: ["(an environment)"] },
     ]);
   });
 
@@ -141,7 +116,7 @@ describe("workflow secrets", () => {
           .filter(([, job]) => has(job))
           .map(([name]) => `${file}:${name}`),
       );
-    // Never fix or fix-subscription: the agent gets Anthropic only through the Worker's proxy.
+    // Never fix: on the club's key the agent only reaches Anthropic through the Worker's proxy.
     expect(where((job) => secretsIn(job).names.includes("ANTHROPIC_API_KEY"))).toEqual(direct);
     expect(where((job) => federation.test(JSON.stringify(job)))).toEqual(direct);
     // Workflow-level env would reach every job.
@@ -187,13 +162,6 @@ describe("workflow secrets", () => {
     expect(caching(poisoned)).toEqual(["publish"]);
   });
 
-  it("never starts the API fix job for a private target", () => {
-    const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
-    expect(String(ticket.jobs.fix?.if)).toContain("needs.prepare.outputs.private != 'true'");
-    const outputs = (ticket.jobs.prepare as { outputs: Record<string, string> }).outputs;
-    expect(Object.keys(outputs)).toEqual(expect.arrayContaining(["private"]));
-  });
-
   // prepare runs no target code, so it mints the private target's read token and leaves it with
   // the Worker. The fix job takes it once, clones, and revokes it.
   it("mints a read-only token for a private target in prepare and hands it over in env", () => {
@@ -234,7 +202,7 @@ describe("workflow secrets", () => {
 
   it("clones a private target in fetch, not with a checkout step", () => {
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
-    const steps = ticket.jobs[PLAN_JOB]?.steps as {
+    const steps = ticket.jobs.fix?.steps as {
       name?: string;
       if?: string;
       uses?: string;
@@ -282,22 +250,20 @@ describe("workflow secrets", () => {
     expect(workflows.filter(({ wf }) => secretsIn(wf).names.includes("HOTFIX_PAT"))).toEqual([]);
   });
 
-  it("never gives the fix jobs the App's key or the read token", () => {
+  it("never gives the fix job the App's key or the read token", () => {
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
     const holders = (wf: Workflow) =>
-      ["fix", PLAN_JOB].filter((j) =>
-        /HOTFIX_APP_PRIVATE_KEY|READ_TOKEN/.test(JSON.stringify(wf.jobs[j])),
-      );
+      ["fix"].filter((j) => /HOTFIX_APP_PRIVATE_KEY|READ_TOKEN/.test(JSON.stringify(wf.jobs[j])));
     expect(holders(ticket)).toEqual([]);
     const planted = structuredClone(ticket);
-    (planted.jobs[PLAN_JOB]?.steps as { env?: object }[])[0] = {
+    (planted.jobs.fix?.steps as { env?: object }[])[0] = {
       env: { READ_TOKEN: expr("steps.read.outputs.token") },
     };
-    expect(holders(planted)).toEqual([PLAN_JOB]);
+    expect(holders(planted)).toEqual(["fix"]);
   });
 
   // GitHub keeps its own value for these whatever a workflow's env says (GITHUB_TOKEN is just a
-  // name), so the plan job's agent user once looked for the grant in the runner's temp folder.
+  // name), so the agent user once looked for the grant in the runner's temp folder.
   it("sets none of GitHub's own RUNNER_ or GITHUB_ variables in an env", () => {
     const own = /^RUNNER_|^GITHUB_(?!TOKEN$)/;
     const set = workflows.flatMap(({ file, wf }) =>
@@ -318,17 +284,14 @@ describe("workflow secrets", () => {
 
   it("installs the browser's own Chromium and WebKit wherever the agent runs", () => {
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
-    for (const name of ["fix", PLAN_JOB])
-      expect(JSON.stringify(ticket.jobs[name])).toMatch(
-        /playwright-mcp install-browser chromium webkit/,
-      );
+    expect(JSON.stringify(ticket.jobs.fix)).toMatch(
+      /playwright-mcp install-browser chromium webkit/,
+    );
   });
 
-  it("installs dnsmasq and ipset for the plan job's egress allowlist", () => {
+  it("installs dnsmasq and ipset for the fix job's egress allowlist", () => {
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
-    expect(JSON.stringify(ticket.jobs[PLAN_JOB])).toMatch(
-      /apt-get install[^"]*\bdnsmasq-base ipset\b/,
-    );
+    expect(JSON.stringify(ticket.jobs.fix)).toMatch(/apt-get install[^"]*\bdnsmasq-base ipset\b/);
   });
 
   // GitHub's image leaves /opt open to everyone, with the runner's node in it, so the agent's code could
@@ -354,7 +317,7 @@ describe("workflow secrets", () => {
       expect(run(open)).toBe(`the agent user can write to ${open}, which is on the runner's PATH`);
     // Both jobs that run the target's code go through it first.
     for (const [file, job] of [
-      ["ticket.yml", "fix-subscription"],
+      ["ticket.yml", "fix"],
       ["canary.yml", "canary"],
     ] as const) {
       const wf = workflows.find((w) => w.file === file)?.wf as Workflow;
@@ -366,10 +329,10 @@ describe("workflow secrets", () => {
   });
 
   // Yama's scope 1 lets only an ancestor attach, so a dev server the stack started earlier can't
-  // read the plan token out of the Agent step's memory.
-  it("limits ptrace to ancestors in the plan job before any target code runs", () => {
+  // read the credential out of the Agent step's memory.
+  it("limits ptrace to ancestors in the fix job before any target code runs", () => {
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
-    const steps = (ticket.jobs[PLAN_JOB]?.steps ?? []) as { name?: string; run?: string }[];
+    const steps = (ticket.jobs.fix?.steps ?? []) as { name?: string; run?: string }[];
     const at = (re: RegExp) => steps.findIndex((s) => re.test(s.run ?? ""));
     const yama = at(/^sudo sysctl -w kernel\.yama\.ptrace_scope=1$/m);
     expect(steps[yama]?.name).toBe("Tools the agent user can reach");
@@ -380,7 +343,7 @@ describe("workflow secrets", () => {
   // otherwise reach past the agent's allowlist. DNS is refused too, since a name can carry data.
   it("holds Postgres's uid to loopback with no DNS, before Postgres starts", () => {
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
-    const steps = (ticket.jobs[PLAN_JOB]?.steps ?? []) as { name?: string; run?: string }[];
+    const steps = (ticket.jobs.fix?.steps ?? []) as { name?: string; run?: string }[];
     const at = (re: RegExp) => steps.findIndex((s) => re.test(s.run ?? ""));
     const rules = at(/--uid-owner 70 /);
     expect(steps[rules]?.name).toBe("The agent user and its egress allowlist");
@@ -400,7 +363,7 @@ describe("workflow secrets", () => {
   it("gives the agent user its own temp folder through sudo", () => {
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
     // Commands sudo runs as the agent user, not ones aimed at it like pkill -u.
-    const runs = ((ticket.jobs[PLAN_JOB]?.steps as { run?: string }[]) ?? [])
+    const runs = ((ticket.jobs.fix?.steps as { run?: string }[]) ?? [])
       .map((s) => s.run ?? "")
       .filter((r) => /\bsudo (?:-\S+ )*-u "\$AGENT_USER"/.test(r));
     expect(runs).toHaveLength(5);
@@ -418,32 +381,30 @@ describe("workflow secrets", () => {
     const agents = Object.entries(ticket.jobs).filter(([, job]) =>
       /fix\.ts\s+agent\b/.test(JSON.stringify(job)),
     );
-    expect(agents.map(([name]) => name).sort()).toEqual(["fix", "fix-subscription"]);
+    expect(agents.map(([name]) => name)).toEqual(["fix"]);
     for (const [, job] of agents)
       expect(JSON.stringify(job)).toMatch(/apt-get install[^"]*\bbubblewrap socat\b/);
   });
 
   // Inside that sandbox the home folder is read-only, so the target's packages go in first, from a
-  // step of their own: as the agent user on a plan run, and never next to the plan token.
-  it("installs the target's packages before the agent, in a step without the plan token", () => {
+  // step of their own as the agent user, and with nothing Claude Code signs in with.
+  it("installs the target's packages before the agent, in a step without the credential", () => {
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
-    for (const name of ["fix", "fix-subscription"]) {
-      const steps = (ticket.jobs[name]?.steps ?? []) as { run?: string; env?: object }[];
-      const at = (re: RegExp) => steps.findIndex((s) => re.test(s.run ?? ""));
-      const install = at(/fix\.ts install\b/);
-      expect(install).toBeGreaterThan(-1);
-      expect(install).toBeLessThan(at(/fix\.ts agent\b/));
-      expect(JSON.stringify(steps[install])).not.toContain(PLAN_TOKEN);
-      if (name === PLAN_JOB) expect(steps[install]?.run).toContain('-u "$AGENT_USER"');
-    }
+    const steps = (ticket.jobs.fix?.steps ?? []) as { run?: string }[];
+    const at = (re: RegExp) => steps.findIndex((s) => re.test(s.run ?? ""));
+    const install = at(/fix\.ts install\b/);
+    expect(install).toBeGreaterThan(-1);
+    expect(install).toBeLessThan(at(/fix\.ts agent\b/));
+    expect(steps[install]?.run).not.toContain("credential");
+    expect(steps[install]?.run).toContain('-u "$AGENT_USER"');
   });
 
   // checkout's post step runs git as the runner in target/, which would run a core.fsmonitor the
-  // target's tests wrote into target/.git/config, next to the plan token in memory. One rename out
+  // target's tests wrote into target/.git/config, next to the runner's grant. One rename out
   // of the workspace, so nothing the agent user left running can race it.
-  it("stops the agent user and moves the target out after the plan job's gate, whatever happened", () => {
+  it("stops the agent user and moves the target out after the gate, whatever happened", () => {
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
-    const steps = (ticket.jobs[PLAN_JOB]?.steps ?? []) as { run?: string; if?: string }[];
+    const steps = (ticket.jobs.fix?.steps ?? []) as { run?: string; if?: string }[];
     const at = (re: RegExp) => steps.findIndex((s) => re.test(s.run ?? ""));
     const gone = at(/^\[ ! -e target \] \|\| sudo mv target "\$RUNNER_TEMP\/target-done"$/m);
     expect(steps[gone]?.run).toContain('sudo pkill -KILL -u "$AGENT_USER" || true');
@@ -458,7 +419,7 @@ describe("workflow secrets", () => {
   it("runs a stack target's Postgres, dev servers and e2e baselines without printing the platform", () => {
     type Step = { if?: string; uses?: string; with?: Record<string, unknown>; run?: string };
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
-    const job = ticket.jobs[PLAN_JOB] as { "timeout-minutes": number; steps: Step[] };
+    const job = ticket.jobs.fix as { "timeout-minutes": number; steps: Step[] };
     expect(job["timeout-minutes"]).toBe(90);
     const at = (cmd: string) =>
       job.steps.findIndex((s) => new RegExp(`fix\\.ts ${cmd}\\b`).test(s.run ?? ""));
@@ -558,16 +519,18 @@ describe("workflow secrets", () => {
     }
   });
 
-  it("sends the plan token to the agent on a pipe, never through sudo's env", () => {
+  it("sends the credential to the agent on a pipe, once, and never through sudo's env", () => {
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
-    const steps = (ticket.jobs[PLAN_JOB]?.steps ?? []) as { run?: string }[];
-    const agent = steps.find((s) => /fix\.ts agent\b/.test(s.run ?? ""));
-    expect(agent?.run).toMatch(
-      /^printf '%s' "\$CLAUDE_CODE_OAUTH_TOKEN" \| sudo -n -H -u "\$AGENT_USER" /,
+    const steps = (ticket.jobs.fix?.steps ?? []) as { run?: string }[];
+    const uses = steps.filter((s) => s.run?.includes("credential"));
+    expect(uses).toHaveLength(1);
+    expect(uses[0]?.run).toMatch(
+      /^credential="\$RUNNER_TEMP\/hotfix-credential"\n\{ cat "\$credential"; rm "\$credential"; \} \| sudo -n -H -u "\$AGENT_USER" /,
     );
+    expect(uses[0]?.run).toMatch(/fix\.ts agent\b/);
     for (const s of steps) {
-      expect(s.run?.match(/--preserve-env=(\S+)/)?.[1] ?? "").not.toContain(PLAN_TOKEN);
-      // -E or a bare --preserve-env would hand the agent user the step's whole env, token included.
+      expect(s.run?.match(/--preserve-env=(\S+)/)?.[1] ?? "").not.toMatch(/TOKEN|KEY|credential/i);
+      // -E or a bare --preserve-env would hand the agent user the step's whole env.
       expect(s.run ?? "").not.toMatch(/\bsudo\b[^\n]*\s(?:-[A-Za-z]*E\b|--preserve-env(?!=))/);
     }
   });

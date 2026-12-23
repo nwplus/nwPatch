@@ -4,7 +4,7 @@ import type { Deps } from "./app.ts";
 import { INSTALLATION_TOKEN } from "./github.ts";
 import { verifyOidc } from "./grants.ts";
 
-// canary.yml runs the plan job's steps on a target's base branch, with no ticket and no agent. Its
+// canary.yml runs the fix job's steps on a target's base branch, with no ticket and no agent. Its
 // token job mints a read token with the jobs App and leaves it here, like prepare. Its canary job
 // holds no secrets: its OIDC token takes that token once, and what broke goes to the target's
 // channel from here, since the run's log is public.

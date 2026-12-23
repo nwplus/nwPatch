@@ -41,7 +41,7 @@ export type Claims = {
   runner_environment?: string;
 };
 
-// A plan run's 90 minutes, plus 5.
+// The fix job's 90 minutes, plus 5.
 export const GRANT_MS = (90 + 5) * 60_000;
 const ISSUER = "https://token.actions.githubusercontent.com";
 const enc = new TextEncoder();
@@ -383,6 +383,18 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
     return c.json({ token });
   });
 
+  // The owner's own Claude token, for a run on their plan. The run has to have claimed a press of
+  // theirs, which only their click in Slack makes, so nothing else that reaches here gets it. Once.
+  app.get("/grant/plan-token", async (c) => {
+    const x = await lookup(bearer(c.req.header("authorization")));
+    if (!x) return c.text("unauthorized", 401);
+    const by = await d.store.pressBy(x.t.id, x.g.run_id);
+    if (!d.secrets.plan || !by || by !== d.planOwner) return c.text("no press for this run", 403);
+    if (!(await d.store.lease(`plan_token:${x.g.hash}`, x.g.expires, Date.now())))
+      return c.text("this run already took it", 429);
+    return c.json({ token: d.secrets.plan });
+  });
+
   // Where the fix job leaves its re-recorded e2e baselines for publish. KV, capped by count and size.
   app.put("/grant/baselines/*", async (c) => {
     const x = await lookup(bearer(c.req.header("authorization")));
@@ -434,7 +446,7 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
         status,
       );
     if (!x) return error(401, "no valid hotfix grant");
-    // A plan run calls Anthropic with the lead's own token, never through here.
+    // A plan run calls Anthropic with its owner's own token, never through here.
     if (x.t.auth === "subscription") return error(403, "plan runs don't use the club's key");
     const target = d.targets.find((t) => t.id === x.t.target);
     if (!x.t.force && (await d.store.getSetting(`paused:${x.t.target}`)) === "1")
