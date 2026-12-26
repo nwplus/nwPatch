@@ -34,7 +34,7 @@ Use `pnpm run deploy`, not `pnpm deploy`: the second is pnpm's own command. `wra
 
 Members can't create repos or Apps in the nwplus org, so an org owner does this. Do the switch to `nwplus/nwPatch` first (every App token step uses `owner: ${{ github.repository_owner }}`, which is `nwplus` only from there).
 
-1. Create the public repo `nwplus/nwPatch`, with Mackenzie and a second maintainer as admins. Push this repo to it.
+1. Create the public repo `nwplus/nwPatch`, with Mackenzie as an admin. Push this repo to it.
 2. The Worker App (Settings, Developer settings, GitHub Apps, owned by the org). Install it on `nwplus/nwPatch` only.
    - Repository permissions: Contents read and write (to start jobs), Metadata read.
    - Webhook: off.
